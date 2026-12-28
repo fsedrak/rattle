@@ -53,7 +53,10 @@ def Instr.valid : Instr → Bool
   | .orderedImm9 sz opc _ _ _ => memOpValid sz 0#1 opc false
   | .atomic _ _ _ _ o3 opc _ _ => o3 == 0#1 || opc == 0#3
   | .vecImm q op _ cm _ _ => cm != 15#4 || op == 0#1 || q == 1#1
-  | .vecLogic .. => true
+  | .vecLogic .. | .vecCount .. => true
+  | .vecToScalar i5 _ _ => i5 &&& 15#5 != 0#5
+  | .vecAcross q u sz o _ _ =>
+      (o == 3#5 || o == 27#5 && u == 0#1) && sz != 3#2 && (sz != 2#2 || q == 1#1)
   | .vecCopy q op i5 i4 _ _ =>
       (i5 &&& 15#5) != 0#5 &&
       if op == 1#1 then q == 1#1
@@ -130,6 +133,10 @@ def classify (w : BitVec 32) : Option Instr :=
     some (.vecLogic (f 30 1) (f 29 1) (f 22 2) rm rn rd)
   else if is 0x9FE08400 0x0E000400 then
     some (.vecCopy (f 30 1) (f 29 1) rm (f 11 4) rn rd)
+  else if is 0xFFE0FC00 0x5E000400 then some (.vecToScalar rm rn rd)
+  else if is 0xBFFFFC00 0x0E205800 then some (.vecCount (f 30 1) rn rd)
+  else if is 0x9F3E0C00 0x0E300800 then
+    some (.vecAcross (f 30 1) (f 29 1) (f 22 2) (f 12 5) rn rd)
   else if is 0x7F36FC00 0x1E260000 then
     some (.fmovGeneral sf (f 22 2) (f 19 1) (f 16 1) rn rd)
   else if is 0xFF3FFC00 0x1E204000 then some (.fmovReg (f 22 2) rn rd)

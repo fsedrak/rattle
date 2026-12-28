@@ -63,6 +63,10 @@ def encode : Instr → BitVec 32
       0#1 ++ q ++ u ++ 0b01110#5 ++ sz ++ 1#1 ++ rm ++ 0b000111#6 ++ rn ++ rd
   | .vecCopy q op i5 i4 rn rd =>
       0#1 ++ q ++ op ++ 0b01110000#8 ++ i5 ++ 0#1 ++ i4 ++ 1#1 ++ rn ++ rd
+  | .vecToScalar i5 rn rd => 0b01011110000#11 ++ i5 ++ 0b000001#6 ++ rn ++ rd
+  | .vecCount q rn rd => 0#1 ++ q ++ 0b00111000100000010110#20 ++ rn ++ rd
+  | .vecAcross q u sz o rn rd =>
+      0#1 ++ q ++ u ++ 0b01110#5 ++ sz ++ 0b11000#5 ++ o ++ 0b10#2 ++ rn ++ rd
   | .fmovGeneral sf ft top toV rn rd =>
       sf ++ 0b0011110#7 ++ ft ++ 0b10#2 ++ top ++ 0b11#2 ++ toV ++ 0#6 ++ rn ++ rd
   | .fmovReg ft rn rd => 0b00011110#8 ++ ft ++ 0b100000010000#12 ++ rn ++ rd

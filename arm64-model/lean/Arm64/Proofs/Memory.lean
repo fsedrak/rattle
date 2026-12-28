@@ -91,4 +91,44 @@ theorem read_write_same {m : Memory} {a : Addr} {n : Nat} {v : BitVec (8 * n)} (
       rw [show 8 + (i - 8) = i by omega]
       simp only [show i - 8 < 8 * n by omega, decide_true, Bool.true_and]
 
+/-- A read gives the number whose bytes are in memory. -/
+theorem read_of_bytes {m : Memory} {a : Addr} {n : Nat} {v : BitVec (8 * n)}
+    (h : ∀ k, k < n → m.byte (a + BitVec.ofNat 64 k) = v.extractLsb' (8 * k) 8) :
+    m.read a n = v := by
+  induction n generalizing a with
+  | zero => exact (BitVec.eq_nil v).symm
+  | succ n ih =>
+    have first : m.byte a = v.extractLsb' 0 8 := by simpa using h 0 (by omega)
+    have rest : m.read (a + 1#64) n = (v >>> 8).setWidth (8 * n) := by
+      refine ih fun k hk => ?_
+      have := h (k + 1) (by omega)
+      rw [BitVec.ofNat_add, BitVec.add_comm (BitVec.ofNat 64 k), ← BitVec.add_assoc] at this
+      rw [this]
+      apply BitVec.eq_of_getLsbD_eq
+      intro i hi
+      simp only [BitVec.getLsbD_extractLsb', BitVec.getLsbD_setWidth, BitVec.getLsbD_ushiftRight]
+      rw [show 8 * (k + 1) + i = 8 + (8 * k + i) by omega]
+      simp [show 8 * k + i < 8 * n by omega]
+    simp only [read, first, rest]
+    apply BitVec.eq_of_getLsbD_eq
+    intro i hi
+    rw [BitVec.getLsbD_append]
+    split
+    · next h => simp [h]
+    · next h =>
+      simp only [BitVec.getLsbD_setWidth, BitVec.getLsbD_ushiftRight]
+      rw [show 8 + (i - 8) = i by omega]
+      simp only [show i - 8 < 8 * n by omega, decide_true, Bool.true_and]
+
+/-- `allows` from the right of each byte. -/
+theorem allows_of {m : Memory} {p : Perm → Bool} {a : Addr} {n : Nat}
+    (h : ∀ i, i < n → p (m.perm (a + BitVec.ofNat 64 i)) = true) : m.allows p a n = true := by
+  induction n generalizing a with
+  | zero => rfl
+  | succ n ih =>
+    simp only [allows, Bool.and_eq_true]
+    refine ⟨by simpa using h 0 (by omega), ih fun i hi => ?_⟩
+    have := h (i + 1) (by omega)
+    rwa [BitVec.ofNat_add, BitVec.add_comm (BitVec.ofNat 64 i), ← BitVec.add_assoc] at this
+
 end Arm64.Memory

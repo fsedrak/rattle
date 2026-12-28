@@ -55,6 +55,7 @@ def classes : Array (String × UInt64 × UInt64) := #[
   ("orderedImm9", 0x3F200C00, 0x19000000), ("atomic", 0x3F200C00, 0x38200000),
   ("compareSwap", 0x3FA07C00, 0x08A07C00), ("vecImm", 0x9FF80C00, 0x0F000400),
   ("vecLogic", 0x9F20FC00, 0x0E201C00), ("vecCopy", 0x9FE08400, 0x0E000400),
+  ("vecToScalar", 0xFFE0FC00, 0x5E000400), ("vecCount", 0xBFFFFC00, 0x0E205800), ("vecAcross", 0x9F3E0C00, 0x0E300800),
   ("fmovGeneral", 0x7F36FC00, 0x1E260000), ("fmovReg", 0xFF3FFC00, 0x1E204000)]
 
 def codeBase : Nat := 0x10000000000

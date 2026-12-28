@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 name = "arm64"
-defaultTargets = ["Arm64", "Example", "arm64-check"]
+defaultTargets = ["Arm64", "Example", "arm64-check", "arm64-run"]
 leanOptions = { autoImplicit = false }
 
 [[lean_lib]]
@@ -10,6 +10,10 @@ globs = ["Arm64.*"]
 [[lean_exe]]
 name = "arm64-check"
 root = "Check"
+
+[[lean_exe]]
+name = "arm64-run"
+root = "Run"
 
 [[lean_lib]]
 name = "Example"

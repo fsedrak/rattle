@@ -262,6 +262,11 @@ def setLane (x : BitVec 128) (i : Nat) {w : Nat} (e : BitVec w) : BitVec 128 :=
 def dup {w : Nat} (e : BitVec w) : BitVec 128 :=
   (List.range (128 / w)).foldl (init := 0#128) fun x i => setLane x i e
 
+/-- The sum of the lanes of `w` bits in the low `total` bits of `x`, each extended to `n` bits. -/
+def sumLanes (signed : Bool) (x : BitVec 128) (total w n : Nat) : BitVec n :=
+  (List.range (total / w)).foldl (init := 0#n) fun sum i =>
+    sum + if signed then (lane x w i).signExtend n else (lane x w i).setWidth n
+
 /-- The base-2 logarithm of the bytes of an element, and its number, from `imm5`. -/
 def laneOf (imm5 : BitVec 5) : Nat × Nat :=
   let size := trailingZeros imm5
@@ -432,6 +437,18 @@ def execPlain : Instr → Sem Unit
   | .vecLogic q u size rm rn rd => do
     setVec rd (half q (vecLogicResult u size (← vec 128 rd) (← vec 128 rn) (← vec 128 rm)))
   | .vecCopy q op imm5 imm4 rn rd => execVecCopy q op imm5 imm4 rn rd
+  | .vecToScalar imm5 rn rd => do
+    let (size, i) := laneOf imm5
+    setVec rd (lane (← vec 128 rn) (8 * 2 ^ size) i)
+  | .vecCount q rn rd => do
+    let x ← vec 128 rn
+    setVec rd <| half q <| (List.range 16).foldl (init := 0#128) fun r i =>
+      setLane r i (unaryResult 7#6 (lane x 8 i))
+  | .vecAcross q u size opcode rn rd => do
+    let w := 8 * 2 ^ size.toNat
+    let long := opcode = 3#5
+    setVec rd (sumLanes (long ∧ u = 0#1) (← vec 128 rn) (if q = 1#1 then 128 else 64) w
+      (if long then 2 * w else w))
   | .fmovGeneral sf _ top toVec rn rd =>
     if top = 1#1 then
       if toVec = 1#1 then do setVec rd (setLane (← vec 128 rd) 1 (← reg 64 rn))

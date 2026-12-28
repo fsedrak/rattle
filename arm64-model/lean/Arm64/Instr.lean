@@ -96,6 +96,12 @@ inductive Instr
   | vecLogic (q u : BitVec 1) (size : BitVec 2) (rm rn rd : Reg)
   /-- DUP, INS, SMOV, UMOV -/
   | vecCopy (q op : BitVec 1) (imm5 : BitVec 5) (imm4 : BitVec 4) (rn rd : Reg)
+  /-- DUP of an element to a scalar -/
+  | vecToScalar (imm5 : BitVec 5) (rn rd : Reg)
+  /-- CNT -/
+  | vecCount (q : BitVec 1) (rn rd : Reg)
+  /-- ADDV, SADDLV, UADDLV -/
+  | vecAcross (q u : BitVec 1) (size : BitVec 2) (opcode : BitVec 5) (rn rd : Reg)
   /-- FMOV between a general and a vector register -/
   | fmovGeneral (sf : BitVec 1) (ftype : BitVec 2) (top toVec : BitVec 1) (rn rd : Reg)
   /-- FMOV between vector registers -/

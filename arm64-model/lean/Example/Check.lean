@@ -1,5 +1,6 @@
 -- SPDX-License-Identifier: Apache-2.0
 import Arm64
+import Example.Hello
 import Example.Sum
 
 /-! The build fails here if the assumptions of the example cannot be met, if the model does not run
@@ -37,6 +38,25 @@ theorem runs : (fun r : Machine × Option Stop × Nat =>
       (26#64, 0x4000#64, some .fetchAbort) := by
   decide +kernel
 
+/-- `hello_correct` speaks of something: the file can be started, and it takes at least one step. -/
+theorem hello_starts : ∃ p, MacOS.Started helloFile image 0#64 p ∧ ∃ r, p.step {} = some r := by
+  have start := MacOS.launch_started parsed (by decide +kernel)
+  obtain ⟨c, r, can⟩ := hello_correct.goesOn start (.refl _) rfl
+  refine ⟨_, start, ?_⟩
+  revert can
+  generalize e : (MacOS.launch helloFile image).machine.step = result
+  have first : (MacOS.launch helloFile image).machine.step.toBool = true := by decide +kernel
+  intro _
+  cases result with
+  | error _ =>
+    rw [e] at first
+    cases first
+  | ok t => exact ⟨_, by simp only [MacOS.Process.step, e, start.running]; rfl⟩
+
+/-- info: 'Arm64.Example.hello_correct' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in #print axioms hello_correct
+/-- info: 'Arm64.Example.hello_starts' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in #print axioms hello_starts
 /-- info: 'Arm64.Example.sum_correct' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs in #print axioms sum_correct
 /-- info: 'Arm64.Example.called_ok' depends on axioms: [propext, Quot.sound] -/
