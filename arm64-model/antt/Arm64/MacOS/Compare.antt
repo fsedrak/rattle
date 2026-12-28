@@ -1,0 +1,92 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- Loads and runs whole files, for the cases that `arm64-run --antt` of `../../../lean/Run.lean` makes
+-- with the Lean version. Lists are packed into numbers, 64 bits for each element, the first lowest.
+from Arm64.Compare use Flags-toNat, digit
+from Arm64.MacOS.Launch use launch, permAt
+from Arm64.MacOS.MachO use File, Image, Segment, parse
+from Arm64.MacOS.Process use Choice, Event, Process, Reply, Status, step
+from Arm64.State use Flags-ofBits
+use X86.Base.Bits
+from X86.Init use
+    Bool, List, Nat, Option, [], addNat, divNat, eqNat, false, modNat, mulNat, none, some, suc,
+    zero, if◌then◌else◌, ◌#◌, ◌&&◌, ◌*◌, ◌++◌, ◌+◌, ◌/◌, ◌==◌, ◌^◌, ◌∷◌
+use X86.Std.List
+
+-- `f` with another byte in one place
+unfoldable pub patched : File → (place byte : Nat) → File
+patched f place byte = record {
+  size = f.size;
+  byte = λ i. if i == place then byte # 8 else f.byte i;
+}
+
+unfoldable pub packed : List Nat → Nat
+packed l = List.foldr (λ d rest. d + 2 ^ 64 * rest) 0 l
+
+unfoldable pub Bool-toNat : Bool → Nat
+Bool-toNat b = if b then 1 else 0
+
+unfoldable pub Segment-numbers : Segment → List Nat
+Segment-numbers s = [ s.start, s.size, s.fileStart, s.fileSize,
+    Bool-toNat s.perm.read + 2 * Bool-toNat s.perm.write + 4 * Bool-toNat s.perm.exec ]
+
+-- 0 if the file is refused
+unfoldable pub Option-image : Option Image → Nat
+Option-image none = 0
+Option-image (some i) =
+    1 + 2 * packed (i.entry ∷ List.length i.segments ∷ List.flatMap Segment-numbers i.segments)
+
+unfoldable pub replyOf : (kind errno : Nat) → Reply
+replyOf zero errno = Reply.done
+replyOf (suc zero) errno = Reply.fails (errno # 64)
+replyOf (suc (suc _)) errno = Reply.kills
+
+-- Of six numbers: X18, X1, the errno, the bytes sent, the kind of reply, and the flags
+unfoldable pub choice : Nat → Choice
+choice c = record {
+  x18 = digit 64 c 0;
+  x1 = digit 64 c 1;
+  sent = Bits.toNat (digit 64 c 3);
+  reply = replyOf (Bits.toNat (digit 64 c 4)) (Bits.toNat (digit 64 c 2));
+  flags = Flags-ofBits (Bits.toNat (digit 64 c 5) # 4);
+}
+
+unfoldable pub Status-toNat : Status → Nat
+Status-toNat Status.running = 0
+Status-toNat Status.killed = 1
+Status-toNat (Status.exited b) = 2 + Bits.toNat b
+
+unfoldable pub Event-numbers : Event → List Nat
+Event-numbers e = Bits.toNat e.fd ∷ List.length e.bytes ∷ List.map Bits.toNat e.bytes
+
+-- Takes a step for each choice. If the model has no step for one, that must be the last. `out` is what
+-- the events so far come to.
+unfoldable pub walk :
+    (n : Nat) → Process → (choices : Nat) (out : List Nat) → Option (List Nat × Process)
+walk zero p choices out = some (out, p)
+walk (suc n) p choices out = elim (step p (choice choices)) [
+  | none ↦ if n == 0 then some (out, p) else none
+  | some r ↦ walk n r.1 (choices / 2 ^ 384) (out ++ List.flatMap Event-numbers r.0)
+]
+
+unfoldable pub Process-toNat : Process → Nat
+Process-toNat p = packed (
+    Status-toNat p.status
+    ∷ Bits.toNat p.machine.regs.pc
+    ∷ Flags-toNat p.machine.regs.flags
+    ∷ List.map (λ r. Bits.toNat (p.machine.regs.x (r # 5))) (List.range 32))
+
+-- Whether `n` choices lead from the start of the file to these events and this state
+unfoldable pub travels : File → (n choices out last : Nat) → Bool
+travels f n choices out last = elim (parse f) [
+  | none ↦ false
+  | some image ↦ elim (walk n (launch f image) choices []) [
+    | none ↦ false
+    | some r ↦ packed r.0 == out && Process-toNat r.1 == last
+  ]
+]
+
+-- `unfolding Arm64.Unfold.all all` evaluates a case.
+unfoldable pub all : Unit {0}
+unfolding launch permAt patched packed Bool-toNat Segment-numbers Option-image replyOf choice
+    Status-toNat Event-numbers walk Process-toNat travels
+all = tt

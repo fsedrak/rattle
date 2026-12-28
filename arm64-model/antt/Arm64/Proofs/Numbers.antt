@@ -1,0 +1,87 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- Facts of arithmetic on which the proofs about bit vectors rest.
+from Prim.Native.Nat use bit_and, min, suc, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌
+from native.Bits use
+    bit_and-div-two-pow, bit_and-le_left, bit_and-mod-two-pow, bit_and-two-pow-sub-one, two-pow-pos
+from native.Nat use
+    div-add-mod', div-div-eq-div-mul, div-le_self, lt_of_le_of_lt, mod-eq_of_lt, mod-lt, mod-mod,
+    mul-add-mod_self_right, mul-le-mul_right, mul-suc, mul_comm, pow-add
+from std.Path use ap, ap₂, subst, sym, ◌∙◌, ◌≡◌
+
+below_product : (d b q r : ℕ) → d < r → b < q → d * q + b < r * q
+below_product d b q r hd hb = omega (mul-le-mul_right q hd)
+
+regroup : (z a b c d q r : ℕ) → a * q + b ≡ z → c * r + d ≡ a → z ≡ c * (r * q) + (d * q + b)
+regroup z a b c d q r e f = rw (← e, ← f) omega
+
+-- The digits of `z` below `r * q`, in two parts
+split_mod : (z q r : ℕ) → 0 < q → 0 < r → z / q % r * q + z % q ≡ z % (r * q)
+split_mod z q r hq hr = sym (
+    ap (◌% (r * q)) (regroup z (z / q) (z % q) _ _ q r (div-add-mod' z q) (div-add-mod' (z / q) r))
+    ∙ mul-add-mod_self_right (z / q / r) (r * q) (z / q % r * q + z % q)
+    ∙ mod-eq_of_lt (below_product _ _ q r (mod-lt (z / q) hr) (mod-lt z hq)))
+
+pub split_bits : (z m n : ℕ) → z / 2 ^ m % 2 ^ n * 2 ^ m + z % 2 ^ m ≡ z % 2 ^ (n + m)
+split_bits z m n =
+    split_mod z (2 ^ m) (2 ^ n) (two-pow-pos m) (two-pow-pos n) ∙ ap (z %◌) (sym (pow-add 2 n m))
+
+pub joined : (n m lo w p q : ℕ)
+    → p ≡ w / 2 ^ (lo + m) % 2 ^ n
+    → q ≡ w / 2 ^ lo % 2 ^ m
+    → (p * 2 ^ m + q) % 2 ^ (n + m) ≡ w / 2 ^ lo % 2 ^ (n + m)
+joined n m lo w p q hp hq =
+    ap (◌% 2 ^ (n + m)) (
+      ap₂ (λ a b. a * 2 ^ m + b)
+        (hp
+          ∙ ap (◌% 2 ^ n)
+              (ap (w /◌) (pow-add 2 lo m) ∙ sym (div-div-eq-div-mul w (2 ^ lo) (2 ^ m))))
+        hq
+      ∙ split_bits (w / 2 ^ lo) m n)
+    ∙ mod-mod (w / 2 ^ lo) (2 ^ (n + m))
+
+pub quotient : (w lo : ℕ) {b : ℕ} → w < b → w / 2 ^ lo < b
+quotient w lo h = lt_of_le_of_lt (div-le_self w (2 ^ lo)) h
+
+pub all_bits : (w : ℕ) → w < 2 ^ 32 → w / 2 ^ 0 % 2 ^ 32 ≡ w
+all_bits w h = omega
+
+-- Bits of `w` that a mask of ones covers
+pub fixed_bits : (n lo w mask value c : ℕ)
+    → w < 2 ^ 32
+    → bit_and w mask % 2 ^ 32 ≡ value
+    → mask / 2 ^ lo % 2 ^ n ≡ 2 ^ n - 1
+    → value / 2 ^ lo % 2 ^ n ≡ c
+    → c ≡ w / 2 ^ lo % 2 ^ n
+fixed_bits n lo w mask value c small h m v =
+    sym v
+    ∙ ap (λ x. x / 2 ^ lo % 2 ^ n)
+        (sym h ∙ mod-eq_of_lt (lt_of_le_of_lt (bit_and-le_left w mask) small))
+    ∙ ap (◌% 2 ^ n) (bit_and-div-two-pow lo w mask)
+    ∙ bit_and-mod-two-pow n (w / 2 ^ lo) (mask / 2 ^ lo)
+    ∙ ap (bit_and (w / 2 ^ lo % 2 ^ n)) m
+    ∙ bit_and-two-pow-sub-one n (w / 2 ^ lo % 2 ^ n)
+    ∙ mod-mod (w / 2 ^ lo) (2 ^ n)
+
+-- The first byte and the rest of a number of `suc n` bytes
+pub bytes_suc : (n : ℕ) → 2 ^ (8 * suc n) ≡ 2 ^ (8 * n) * 256
+bytes_suc n = ap (2 ^◌) (mul-suc 8 n) ∙ pow-add 2 (8 * n) 8
+
+pub cons_lt : (n r b : ℕ) → r < 2 ^ (8 * n) → b < 256 → r * 256 + b < 2 ^ (8 * suc n)
+cons_lt n r b hr hb = subst (r * 256 + b <◌) (sym (bytes_suc n)) (below_product r b 256 _ hr hb)
+
+pub tail_lt : (n v : ℕ) → v < 2 ^ (8 * suc n) → v / 256 < 2 ^ (8 * n)
+tail_lt n v h = omega (subst (v <◌) (bytes_suc n) h)
+
+pub min_eight : (n : ℕ) → min 8 (8 * suc n) ≡ 8
+min_eight n = omega
+
+pub mod_twice : (n x : ℕ) → x < 2 ^ (8 * suc n) → x % 2 ^ (8 * n + 8) % 2 ^ (8 * suc n) ≡ x
+mod_twice n x h =
+    ap (λ e. x % 2 ^ e % 2 ^ (8 * suc n)) (sym (mul-suc 8 n))
+    ∙ ap (◌% 2 ^ (8 * suc n)) (mod-eq_of_lt h)
+    ∙ mod-eq_of_lt h
+
+pub byte_suc : (v k : ℕ) → v / 2 ^ (8 * suc k) % 256 ≡ v / 256 / 2 ^ (8 * k) % 256
+byte_suc v k =
+    ap (λ d. v / d % 256) (bytes_suc k ∙ mul_comm (2 ^ (8 * k)) 256)
+    ∙ ap (◌% 256) (sym (div-div-eq-div-mul v 256 (2 ^ (8 * k))))

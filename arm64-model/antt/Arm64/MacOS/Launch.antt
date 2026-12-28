@@ -1,0 +1,142 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- A process in which a file has just started. It shows that `Started` can be met.
+from Arm64.MacOS.MachO use File, Image, Segment, byteAt, byteIn, low, parse, segmentAt
+from Arm64.MacOS.Process use Process, Started, Status, stackBytes
+from Arm64.MacOS.Safe use blt_of_lt
+from Arm64.State use Perm, put
+from Prim.Native.Nat use ◌<◌, ◌≤◌
+from X86.Init use
+    BitVec, Bool, List, Nat, Option, addBits, addNat, eqBits, false, modNat, none, refl, some,
+    subBits, subNat, suc, true, if◌then◌else◌, ◌#◌, ◌&&◌, ◌+◌, ◌-◌, ◌^◌, ◌∷◌, ◌≡◌
+from X86.Proofs.Basics use and_left, and_right, by_option
+use X86.Std.BitVec
+use X86.Std.List
+use X86.Std.Nat
+use X86.Std.Option
+from std.Option use none-ne-some, some-injective
+from std.Path use ap, ap₂, sym, ◌∙◌
+
+abbrev pub stackTop : Nat
+stackTop = 0x160000000000
+
+-- The rights at an address: those of its segment, or of the stack.
+unfoldable pub permAt : Option Segment → Nat → Perm
+permAt (some s) a = s.perm
+permAt none a =
+    if Nat.ble (stackTop - stackBytes) a && Nat.blt a stackTop
+    then record { read = true; write = true; exec = false }
+    else record { read = false; write = false; exec = false }
+
+-- No slide, empty registers, and nothing in memory but the image and a stack of zeros.
+unfoldable pub launch : File → Image → Process
+launch f image = record {
+  status = Status.running;
+  machine = record {
+    regs = record {
+      x = put (λ _. 0 # 64) (31 # 5) (stackTop # 64);
+      v = λ _. 0 # 128;
+      pc = image.entry # 64;
+      flags = record { n = false; z = false; c = false; v = false };
+    };
+    mem = record {
+      byte = λ a. Option.getD (byteAt image f (BitVec.toNat a)) (0 # 8);
+      perm = λ a. permAt (segmentAt image (BitVec.toNat a)) (BitVec.toNat a);
+    };
+  };
+}
+
+-- What `find?` gives passes the test, and any that all pass.
+find_sound : {α : Type 0} (p q : α → Bool) (l : List α) (a : α)
+    → List.find? p l ≡ some a
+    → List.all l q ≡ true
+    → (p a ≡ true) × (q a ≡ true)
+find_sound p q List.[] a e h = absurd (none-ne-some a e)
+find_sound p q (x ∷ l) a e h = go (p x) refl e λ r. find_sound p q l a r (and_right _ _ h)
+  where
+    go : (b : Bool)
+        → p x ≡ b
+        → elim b [ true ↦ some x | false ↦ List.find? p l ] ≡ some a
+        → (List.find? p l ≡ some a → (p a ≡ true) × (q a ≡ true))
+        → (p a ≡ true) × (q a ≡ true)
+    go true t e rest =
+        let same = some-injective x a e in (ap p (sym same) ∙ t, ap q (sym same) ∙ and_left _ _ h)
+    go false t e rest = rest e
+
+inside : (image : Image) (a : Nat) (s : Segment)
+    → low image.segments ≡ true
+    → segmentAt image a ≡ some s
+    → a < 2 ^ 40
+unfolding low segmentAt
+inside image a s h e =
+    let (here, below) = find_sound _ _ image.segments s e h in
+    omega (Nat.le_of_ble (suc a) (s.start + s.size) (and_right (Nat.ble s.start a) _ here),
+      Nat.le_of_ble _ _ below)
+
+outside :
+    (image : Image) (a : Nat) → low image.segments ≡ true → 2 ^ 40 ≤ a → segmentAt image a ≡ none
+outside image a h far =
+    by_option (segmentAt image a) (λ e. e) λ s e. absurd (apart (inside image a s h e) far)
+  where
+    apart : a < 2 ^ 40 → 2 ^ 40 ≤ a → ⊥
+    apart p q = omega
+
+with_byte : (f : File) (image : Image) (a : Nat) (b : BitVec 8)
+    → low image.segments ≡ true
+    → byteAt image f a ≡ some b
+    → a < 2 ^ 40
+unfolding byteAt
+with_byte f image a b h e =
+    by_option (segmentAt image a)
+      (λ n.
+        absurd (none-ne-some b (sym (ap (λ o. Option.bind o λ s. byteIn f s (a - s.start)) n) ∙ e)))
+      λ s q. inside image a s h q
+
+at_zero : (a : Nat) → a < 2 ^ 40 → BitVec.toNat (0 # 64 + a # 64) ≡ a
+unfolding BitVec.add BitVec.ofNat BitVec.toNat
+at_zero a h = omega h
+
+under : (i : Nat) → i < stackBytes → BitVec.toNat (stackTop # 64 - suc i # 64) ≡ stackTop - suc i
+unfolding BitVec.sub BitVec.ofNat BitVec.toNat
+under i h = omega h
+
+-- `launch` is a start that `Correct` is about. `parse` accepts no segment that ends higher.
+pub launch_started : (f : File) (image : Image)
+    → parse f ≡ some image
+    → low image.segments ≡ true
+    → Started f image (0 # 64) (launch f image)
+unfolding launch put permAt BitVec.add BitVec.ofNat BitVec.toNat
+launch_started f image parsed small = record {
+  parsed = parsed;
+  running = refl;
+  slideAligned = refl;
+  slideLow = omega;
+  loaded = record {
+    perm =
+        λ a s e. ap₂ permAt (ap (segmentAt image) (at_zero a (inside image a s small e)) ∙ e) refl;
+    byte = λ a b e.
+        ap (λ o. Option.getD o (0 # 8))
+          (ap (byteAt image f) (at_zero a (with_byte f image a b small e)) ∙ e);
+  };
+  pc = BitVec.ext _ _ omega;
+  stackAligned = refl;
+  stackLow = (omega, omega);
+  stack = λ i h.
+      ap₂ permAt (ap (segmentAt image) (under i h) ∙ outside image _ small (omega h)) (under i h)
+      ∙ λ j.
+          if Nat.ble_of_le (stackTop - stackBytes) (stackTop - suc i) (omega h) j
+            && blt_of_lt (stackTop - suc i) stackTop omega j
+          then record { read = true; write = true; exec = false }
+          else record { read = false; write = false; exec = false };
+  apart = λ i a h here e.
+      by_option (segmentAt image a) (λ n. absurd (missing (segmentAt image a) n here))
+        λ s q.
+          collide i a h (inside image a s small q)
+            (sym (under i h) ∙ ap BitVec.toNat e ∙ at_zero a (inside image a s small q));
+}
+  where
+    missing : (o : Option Segment) → o ≡ none → Option.isSome o ≡ true → ⊥
+    missing none n t = grind
+    missing (some s) n t = none-ne-some s (sym n)
+
+    collide : (i a : Nat) → i < stackBytes → a < 2 ^ 40 → stackTop - suc i ≡ a → ⊥
+    collide i a p q r = omega

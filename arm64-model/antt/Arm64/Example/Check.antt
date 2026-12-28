@@ -1,0 +1,103 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- The assumptions of the examples can be met, and the model runs them.
+from Arm64.Example.Hello use image, parsed
+from Arm64.Example.HelloFile use helloFile
+from Arm64.Example.Sum use Called, code
+from Arm64.MacOS.Launch use launch, launch_started, permAt
+from Arm64.MacOS.Process use Process, Started, plainChoice, step
+from Arm64.Machine use Machine, Stop, runFor
+use Arm64.Proofs.Run
+from Arm64.Proofs.Run use wordAt
+from Arm64.Proofs.Words use all_at
+from Arm64.State use allows, put, read
+from Prim.Native.Nat use ◌<◌
+use X86.Base.Bits
+from X86.Init use
+    Bool, Nat, [], addBits, addNat, divNat, eqBits, eqNat, eqOption, false, modNat, mulNat, refl,
+    some, subNat, true, if◌then◌else◌, ◌#◌, ◌%◌, ◌&&◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌==◌, ◌∷◌, ◌≡◌
+from X86.Proofs.Basics use eq_of_beq
+use X86.Std.BitVec
+use X86.Std.List
+use X86.Std.Nat
+use X86.Std.Option
+from std.Option use some-injective
+from std.Path use sym, ◌∙◌
+
+-- `sum` at 0x1000 and the array 3, 5, 7, 11 at 0x2000. The caller goes on at 0x4000.
+unfoldable pub called : Machine
+called = record {
+  regs = record {
+    x = put (put (put (λ _. 0 # 64) (0 # 5) (0x2000 # 64)) (1 # 5) (4 # 64)) (30 # 5) (0x4000 # 64);
+    v = λ _. 0 # 128;
+    pc = 0x1000 # 64;
+    flags = record { n = false; z = false; c = false; v = false };
+  };
+  mem = record {
+    byte = λ a.
+        let k = BitVec.toNat a in
+        if Nat.blt k 0x2000
+        then Bits.slice (List.getD code ((k - 0x1000) / 4) (0 # 32)) (8 * (k % 4)) 8
+        else if k % 8 == 0 then List.getD [ 3 # 8, 5 # 8, 7 # 8, 11 # 8 ] ((k - 0x2000) / 8) (0 # 8)
+        else 0 # 8;
+    perm = λ a.
+        let k = BitVec.toNat a in
+        if Nat.ble 0x1000 k && Nat.blt k 0x1020
+        then record { read = true; write = false; exec = true }
+        else if Nat.ble 0x2000 k && Nat.blt k 0x2020
+        then record { read = true; write = false; exec = false }
+        else record { read = false; write = false; exec = false };
+  };
+}
+
+abbrev wordRight : Nat → Bool
+wordRight i = List.get? code i == some (read called.mem (wordAt (0x1000 # 64) i) 4)
+
+words_right : List.all (List.range 8) wordRight ≡ true
+unfolding Arm64.Unfold.all called wordAt
+words_right = refl
+
+abbrev wordRuns : Nat → Bool
+wordRuns i = allows called.mem (λ p. p.exec) (wordAt (0x1000 # 64) i) 4
+
+words_run : List.all (List.range 8) wordRuns ≡ true
+unfolding Arm64.Unfold.all called wordAt
+words_run = refl
+
+abbrev mayRead : Nat → Bool
+mayRead i = allows called.mem (λ p. p.read) (0x2000 # 64 + (8 * i) # 64) 8
+
+may_read : List.all (List.range 4) mayRead ≡ true
+unfolding Arm64.Unfold.all called
+may_read = refl
+
+pub called_ok : Called called (0x1000 # 64) (0x2000 # 64) 4
+unfolding Arm64.Unfold.all called
+called_ok = record {
+  loaded = record {
+    aligned = refl;
+    low = omega;
+    words = λ i w e.
+        some-injective _ _
+          (sym (eq_of_beq _ _ (all_at wordRight 8 i words_right (Run.get?_lt code i w e))) ∙ e);
+    rights = λ i lt. all_at wordRuns 8 i words_run lt;
+  };
+  pc = refl;
+  x0 = refl;
+  x1 = refl;
+  fits = omega;
+  readable = λ i lt. all_at mayRead 4 i may_read lt;
+}
+
+-- The model runs the code to its end, where it may not fetch from the caller.
+pub runs :
+    ((runFor 100 called).0.regs.x (0 # 5) ≡ 26 # 64)
+    × (((runFor 100 called).0.regs.pc ≡ 0x4000 # 64)
+        × ((runFor 100 called).1 ≡ some Stop.fetchAbort))
+unfolding Arm64.Unfold.all called
+runs = (refl, (refl, refl))
+
+-- `hello_correct` of `Hello` speaks of something: the file can be started, and it takes at least one step.
+pub hello_starts :
+    (p : Process) × (Started helloFile image (0 # 64) p × Option.isSome (step p plainChoice) ≡ true)
+unfolding Arm64.Unfold.all launch permAt helloFile image
+hello_starts = (launch helloFile image, (launch_started helloFile image parsed refl, refl))

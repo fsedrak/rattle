@@ -1,0 +1,88 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- One processor that runs user code by itself: no other processor, device or interrupt changes its
+-- memory or registers.
+from Arm64.Decode use decode
+use Arm64.Exec
+from Arm64.Instr use Instr
+from Arm64.Prog use Exit, Prog, Req
+use Arm64.State
+from Arm64.State use Addr, Memory, Regs
+use X86.Base.Bits
+from X86.Init use
+    BitVec, Nat, Option, eqBits, none, some, suc, zero, !◌, if◌then◌else◌, ◌!=◌, ◌#◌, ◌&&◌, ◌≡◌
+
+pub record Machine : Type 0 where
+  pub regs : Regs
+  pub mem : Memory
+
+-- Why a machine takes no step. The model does not say what a data abort leaves in memory or in the
+-- registers that a load would have written: processors may have done a part of the instruction.
+pub data Stop : Type 0 where
+  -- The instruction ends in the kernel, or is one that the model leaves out.
+  exit : (x : Exit) → Stop
+  -- The model has no instruction for this word.
+  unmodelled : (word : BitVec 32) → Stop
+  -- The program may not read or write these bytes.
+  dataAbort : (a : Addr) (bytes : Nat) → Stop
+  -- The program may not run code at PC.
+  fetchAbort : Stop
+  pcAlignment : Stop
+
+-- Lean's `Except Stop`.
+pub data Result (α : Type 0) : Type 0 where
+  ok : (a : α) → Result α
+  error : (e : Stop) → Result α
+
+-- Runs a tree of requests.
+unfoldable pub Prog-run : {α : Type 0} → Memory → Prog α → Result (α × Memory)
+Prog-run m (Prog.ret a) = Result.ok (a, m)
+Prog-run m (Prog.exit x) = Result.error (Stop.exit x)
+Prog-run m (Prog.ask (Req.load a n _) k) =
+    if State.allows m (λ p. p.read) a n
+    then Prog-run m (k (State.read m a n))
+    else Result.error (Stop.dataAbort a n)
+Prog-run m (Prog.ask (Req.store a n v _) k) =
+    if State.allows m (λ p. p.write) a n
+    then Prog-run (State.write m a n v) (k tt)
+    else Result.error (Stop.dataAbort a n)
+Prog-run m (Prog.ask (Req.modify a n f _) k) =
+    if State.allows m (λ p. p.read) a n && State.allows m (λ p. p.write) a n
+    then Prog-run (State.write m a n (f (State.read m a n))) (k (State.read m a n))
+    else Result.error (Stop.dataAbort a n)
+Prog-run m (Prog.ask (Req.barrier _ _) k) = Prog-run m (k tt)
+
+unfoldable pub Result-map : {α β : Type 0} → (α → β) → Result α → Result β
+Result-map f (Result.ok a) = Result.ok (f a)
+Result-map f (Result.error e) = Result.error e
+
+-- Runs `i` as the instruction at PC.
+unfoldable pub run : Machine → Instr → Result Machine
+run s i = Result-map (λ r. record { regs = r.0.1; mem = r.1 }) (Prog-run s.mem (Exec.exec i s.regs))
+
+-- Runs the instruction that `word` decodes to, if any.
+unfoldable pub runWord : Machine → BitVec 32 → Option Instr → Result Machine
+runWord s word none = Result.error (Stop.unmodelled word)
+runWord s word (some i) = run s i
+
+-- Fetches, decodes and runs one instruction.
+unfoldable pub step : Machine → Result Machine
+step s =
+    let pc : Addr = s.regs.pc in
+    let word : BitVec 32 = State.read s.mem pc 4 in
+    if Bits.slice pc 0 2 != 0 # 2 then Result.error Stop.pcAlignment
+    else if Bits.slice pc 56 8 != 0 # 8 then Result.error (Stop.exit Exit.stuck)
+    else if ! (State.allows s.mem (λ p. p.exec) pc 4) then Result.error Stop.fetchAbort
+    else runWord s word (decode word)
+
+-- `t` follows from `s` in any number of steps.
+pub data Steps : Machine → Machine → Type 0 where
+  done : (s : Machine) → Steps s s
+  next : {s t u : Machine} (first : step s ≡ Result.ok t) (rest : Steps t u) → Steps s u
+
+-- Runs at most `fuel` steps. Returns the last state, why it stopped if it did, and the steps left.
+unfoldable pub runFor : Nat → Machine → Machine × Option Stop × Nat
+runFor zero s = (s, none, 0)
+runFor (suc fuel) s = elim (step s) [
+  | Result.ok t ↦ runFor fuel t
+  | Result.error e ↦ (s, some e, suc fuel)
+]

@@ -1,0 +1,77 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- What an instruction may ask of the rest of the machine. As in `x86-model`, an instruction is a tree
+-- of requests, so the same meaning can later run on a memory shared by several processors.
+from Arm64.State use Addr, Regs
+from X86.Init use BitVec, Bool, Nat, false, mulNat, ◌*◌
+
+-- What an access orders. The machine of `Machine` runs one processor, which cannot see it.
+pub record Order : Type 0 where
+  pub acquire : Bool
+  pub release : Bool
+  -- An acquire that may pass earlier releases, as LDAPR is.
+  pub weak : Bool
+
+unfoldable pub plain : Order
+plain = record { acquire = false; release = false; weak = false }
+
+pub data Req : Type 0 where
+  load : (a : Addr) (bytes : Nat) (order : Order) → Req
+  store : (a : Addr) (bytes : Nat) (v : BitVec (8 * bytes)) (order : Order) → Req
+  -- Replaces the old value by `f` of it in one indivisible step, and answers the old one.
+  modify :
+      (a : Addr) (bytes : Nat) (f : BitVec (8 * bytes) → BitVec (8 * bytes)) (order : Order) → Req
+  -- DSB, DMB or ISB, with its fields
+  barrier : (crm : BitVec 4) (op2 : BitVec 3) → Req
+
+abbrev pub Req-Ans : Req → Type 0
+Req-Ans (Req.load _ n _) = BitVec (8 * n)
+Req-Ans (Req.modify _ n _ _) = BitVec (8 * n)
+Req-Ans (Req.store _ _ _ _) = Unit {0}
+Req-Ans (Req.barrier _ _) = Unit {0}
+
+-- How an instruction ends other than by going on to the next one.
+pub data Exit : Type 0 where
+  -- A call to the kernel. PC is still at the SVC.
+  svc : (imm16 : BitVec 16) → Exit
+  brk : (imm16 : BitVec 16) → Exit
+  -- The base was SP, which was not a multiple of 16.
+  spAlignment : Exit
+  -- An atomic or ordered access crossed a multiple of 16.
+  alignment : (a : Addr) → Exit
+  -- The model makes no claim about what the processor does.
+  stuck : Exit
+
+pub data Prog (α : Type 0) : Type 0 where
+  ret : (a : α) → Prog α
+  exit : (x : Exit) → Prog α
+  ask : (q : Req) (k : Req-Ans q → Prog α) → Prog α
+
+unfoldable pub Prog-bind : {α β : Type 0} → Prog α → (α → Prog β) → Prog β
+Prog-bind (Prog.ret a) f = f a
+Prog-bind (Prog.exit x) _ = Prog.exit x
+Prog-bind (Prog.ask q k) f = Prog.ask q λ a. Prog-bind (k a) f
+
+-- The meaning of an instruction.
+abbrev pub Sem : Type 0 → Type 0
+Sem α = Regs → Prog (α × Regs)
+
+unfoldable pub pure : {α : Type 0} → α → Sem α
+pure a = λ s. Prog.ret (a, s)
+
+unfoldable pub ◌>>=◌ : {α β : Type 0} → Sem α → (α → Sem β) → Sem β
+◌>>=◌ m f = λ s. Prog-bind (m s) λ x. f x.0 x.1
+
+abbrev pub ◌>>◌ : {β : Type 0} → Sem (Unit {0}) → Sem β → Sem β
+◌>>◌ m k = ◌>>=◌ m λ _. k
+
+unfoldable pub regs : Sem Regs
+regs = λ s. Prog.ret (s, s)
+
+unfoldable pub modifyRegs : (Regs → Regs) → Sem (Unit {0})
+modifyRegs f = λ s. Prog.ret (tt, f s)
+
+unfoldable pub leave : {α : Type 0} → Exit → Sem α
+leave x = λ _. Prog.exit x
+
+unfoldable pub request : (q : Req) → Sem (Req-Ans q)
+request q = λ s. Prog.ask q λ a. Prog.ret (a, s)

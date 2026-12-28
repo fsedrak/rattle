@@ -1,0 +1,92 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- Runs a case of `../../test/run.sh` on this version of the model, and compares the end with what the
+-- Lean version gives. Registers and memory are packed into numbers, the first in the lowest digits.
+from Arm64.Decode use decode
+from Arm64.Machine use Machine, Result, Stop
+from Arm64.Prog use Exit
+from Arm64.State use Flags, Flags-ofBits
+use X86.Base.Bits
+from X86.Init use
+    BitVec, Bool, Nat, addNat, divNat, eqNat, false, modNat, mulNat, subNat, suc, true, zero,
+    if◌then◌else◌, ◌#◌, ◌%◌, ◌&&◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌==◌, ◌^◌
+use X86.Std.List
+use X86.Std.Nat
+use X86.Std.Option
+
+-- Digit `i` of `n`, of `w` bits
+unfoldable pub digit : (w n i : Nat) → BitVec w
+digit w n i = (n / 2 ^ (w * i)) # w
+
+-- The number whose digits are `f 0` to `f (n - 1)`
+unfoldable pub pack : (w n : Nat) → (Nat → BitVec w) → Nat
+pack w n f = List.foldr (λ i rest. Bits.toNat (f i) + 2 ^ w * rest) 0 (List.range n)
+
+unfoldable pub inside : (a from to : Nat) → Bool
+inside a from to = Nat.ble from a && Nat.blt a to
+
+unfoldable pub Flags-toNat : Flags → Nat
+Flags-toNat f =
+    (if f.n then 8 else 0)
+    + (if f.z then 4 else 0)
+    + (if f.c then 2 else 0)
+    + (if f.v then 1 else 0)
+
+abbrev pub window : Nat
+window = 0x20000003F00
+
+-- The state in which a case starts, as `Case.machine` of `../../lean/Check.lean`.
+unfoldable pub start : (pc word x v flags mem : Nat) → Machine
+start pc word x v flags mem = record {
+  regs = record {
+    x = λ r. digit 64 x (Bits.toNat r);
+    v = λ r. digit 128 v (Bits.toNat r);
+    pc = pc # 64;
+    flags = Flags-ofBits (flags # 4);
+  };
+  mem = record {
+    byte = λ a.
+        let a : Nat = Bits.toNat a in
+        if inside a window (window + 256) then digit 8 mem (a - window)
+        else if inside a pc (pc + 4) then digit 8 word (a - pc)
+        else if inside a (pc + 16) (pc + 48) then digit 8 mem (a - pc - 16)
+        else 0 # 8;
+    perm = λ a.
+        let a : Nat = Bits.toNat a in
+        if inside a 0x20000000000 0x20000004000
+        then record { read = true; write = true; exec = false }
+        else if inside a (pc - 16) (pc + 48) then record { read = true; write = false; exec = true }
+        else record { read = false; write = false; exec = false };
+  };
+}
+
+-- What `Except.ok` and each `Stop` are in the cases
+unfoldable pub Stop-toNat : Stop → Nat
+Stop-toNat (Stop.exit Exit.stuck) = 1
+Stop-toNat (Stop.exit Exit.spAlignment) = 2
+Stop-toNat (Stop.exit (Exit.alignment a)) = 3 + 16 * Bits.toNat a
+Stop-toNat (Stop.exit (Exit.svc i)) = 4 + 16 * Bits.toNat i
+Stop-toNat (Stop.exit (Exit.brk i)) = 5 + 16 * Bits.toNat i
+Stop-toNat (Stop.unmodelled w) = 6 + 16 * Bits.toNat w
+Stop-toNat (Stop.dataAbort a n) = 7 + 16 * (Bits.toNat a + 2 ^ 64 * n)
+Stop-toNat Stop.fetchAbort = 8
+Stop-toNat Stop.pcAlignment = 9
+
+unfoldable pub ends : Result Machine → Nat → Bool
+ends (Result.error e) n = Stop-toNat e == n
+ends (Result.ok _) _ = false
+
+unfoldable pub goesTo : Result Machine → (pc x v flags mem : Nat) → Bool
+goesTo (Result.error _) _ _ _ _ _ = false
+goesTo (Result.ok t) pc x v flags mem =
+    Bits.toNat t.regs.pc == pc
+    && pack 64 32 (λ r. t.regs.x (r # 5)) == x
+    && pack 128 32 (λ r. t.regs.v (r # 5)) == v
+    && Flags-toNat t.regs.flags == flags
+    && pack 8 256 (λ i. t.mem.byte ((window + i) # 64)) == mem
+
+-- Whether the words of which `known` has a digit 1 are those that `decode` knows
+unfoldable pub knows : (count words known : Nat) → Bool
+knows zero words known = true
+knows (suc n) words known =
+    (if Option.isSome (decode (words # 32)) then 1 else 0) == known % 2
+    && knows n (words / 2 ^ 32) (known / 2)

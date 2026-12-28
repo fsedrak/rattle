@@ -1,0 +1,179 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- A process of macOS with one thread, from the first instruction of `main` to its end. It has two
+-- system calls, `write` and `exit`. What the model does not decide, such as how many bytes a write
+-- takes, is a `Choice`, and a program is correct only if it is for every choice.
+from Arm64.MacOS.MachO use File, Image, In, guard, pageBytes, parse, segmentAt
+use Arm64.Machine
+from Arm64.Machine use Machine, Result, Stop
+from Arm64.Prog use Exit
+from Arm64.State use Addr, Flags, Memory, allows, put
+from Prim.Native.Nat use ◌<◌, ◌≤◌
+use X86.Base.Bits
+from X86.Init use
+    BitVec, Bool, List, Nat, Option, [], addBits, addNat, eqBits, eqNat, false, modNat, mulNat,
+    none, some, subBits, suc, true, !◌, if◌then◌else◌, ◌#◌, ◌%◌, ◌&&◌, ◌++◌, ◌+◌, ◌-◌, ◌==◌, ◌^◌,
+    ◌∷◌, ◌≡◌, ◌≢◌
+use X86.Std.BitVec
+use X86.Std.List
+use X86.Std.Nat
+use X86.Std.Option
+
+-- How a write ends. Bytes may be out even if it then fails.
+pub data Reply : Type 0 where
+  done : Reply
+  fails : (errno : BitVec 64) → Reply
+  -- The signal SIGPIPE ends the process, as nobody can read what it writes.
+  kills : Reply
+
+pub record Choice : Type 0 where
+  -- macOS clears X18 whenever it interrupts a program, so X18 may change at each step.
+  pub x18 : BitVec 64
+  -- The bytes that a write has put out
+  pub sent : Nat
+  pub reply : Reply
+  -- X1 and the flags N, Z and V after a system call
+  pub x1 : BitVec 64
+  pub flags : Flags
+
+unfoldable pub plainChoice : Choice
+plainChoice = record {
+  x18 = 0 # 64;
+  sent = 0;
+  reply = Reply.done;
+  x1 = 0 # 64;
+  flags = record { n = false; z = false; c = false; v = false };
+}
+
+pub data Status : Type 0 where
+  running : Status
+  -- With the byte that the parent process sees.
+  exited : (status : BitVec 8) → Status
+  killed : Status
+
+-- Bytes that went to a file descriptor.
+pub record Event : Type 0 where
+  pub fd : BitVec 32
+  pub bytes : List (BitVec 8)
+
+pub record Process : Type 0 where
+  pub machine : Machine
+  pub status : Status
+
+unfoldable pub bytesAt : Memory → Addr → Nat → List (BitVec 8)
+bytesAt m a n = List.map (λ i. m.byte (a + i # 64)) (List.range n)
+
+-- `s` with any value in X18.
+unfoldable pub withX18 : Machine → BitVec 64 → Machine
+withX18 s v = record s { regs = record s.regs { x = put s.regs.x (18 # 5) v } }
+
+-- `s` when a system call returns. The carry flag tells of an error.
+unfoldable pub returned : Machine → Choice → (x0 : BitVec 64) (error : Bool) → Machine
+returned s c x0 error = record s {
+  regs = record s.regs {
+    x = put (put (put s.regs.x (0 # 5) x0) (1 # 5) c.x1) (18 # 5) c.x18;
+    pc = s.regs.pc + 4 # 64;
+    flags = record c.flags { c = error };
+  };
+}
+
+-- What a write leaves, by its reply.
+unfoldable pub answered : Machine → Choice → List Event → Reply → Option (List Event × Process)
+answered s c out Reply.done =
+    some (out, record { machine = returned s c (c.sent # 64) false; status = Status.running })
+answered s c out (Reply.fails errno) =
+    guard (! (errno == 0 # 64) && Nat.blt (BitVec.toNat errno) 4096)
+      (some (out, record { machine = returned s c errno true; status = Status.running }))
+answered s c out Reply.kills = some (out, record { machine = s; status = Status.killed })
+
+-- `write(x0, x1, x2)`. The model leaves out buffers that the program may not read, and sizes that
+-- macOS refuses.
+unfoldable pub write : Machine → Choice → Option (List Event × Process)
+write s c =
+    let a : Addr = s.regs.x (1 # 5) in
+    let n : Nat = BitVec.toNat (s.regs.x (2 # 5)) in
+    guard
+      (Nat.blt n (2 ^ 31)
+        && Nat.ble (BitVec.toNat a + n) (2 ^ 47)
+        && allows s.mem (λ p. p.read) a n)
+      (guard (Nat.ble c.sent n) (
+        answered s c
+          [ record { fd = Bits.zext 32 (s.regs.x (0 # 5)); bytes = bytesAt s.mem a c.sent } ]
+          c.reply))
+
+-- The system call that X16 names
+unfoldable pub call : Machine → Choice → Option (List Event × Process)
+call s c =
+    if s.regs.x (16 # 5) == 1 # 64
+    then some ([], record { machine = s; status = Status.exited (Bits.zext 8 (s.regs.x (0 # 5))) })
+    else if s.regs.x (16 # 5) == 4 # 64 then write s c
+    else none
+
+unfoldable pub continue : Machine → Choice → Result Machine → Option (List Event × Process)
+continue s c (Result.ok t) =
+    some ([], record { machine = withX18 t c.x18; status = Status.running })
+continue s c (Result.error (Stop.exit (Exit.svc k))) = if k == 0x80 # 16 then call s c else none
+continue s c (Result.error _) = none
+
+-- One instruction or system call, for a choice. `none` if the process has ended, the choice is not
+-- possible, or the model makes no claim, as for faults and all other system calls.
+unfoldable pub step : Process → Choice → Option (List Event × Process)
+step p c = elim p.status [
+  | Status.running ↦ continue p.machine c (Arm64.Machine.step p.machine)
+  | _ ↦ none
+]
+
+-- `q` follows from `p` in so many steps, with these events.
+pub data Runs : Process → Nat → List Event → Process → Type 0 where
+  done : (p : Process) → Runs p 0 [] p
+  next :
+      {p q r : Process} {c : Choice} {n : Nat} {e es : List Event} (first : step p c ≡ some (e, q))
+      (rest : Runs q n es r)
+      → Runs p (suc n) (e ++ es) r
+
+-- The stack below SP that a program surely has.
+abbrev pub stackBytes : Nat
+stackBytes = 65536
+
+-- dyld has just called `main` of the file, which is loaded `slide` bytes above its addresses.
+-- Nothing is assumed of the other registers and the rest of memory.
+pub record Started (f : File) (image : Image) (slide : Addr) (p : Process) : Type 0 where
+  pub parsed : parse f ≡ some image
+  pub running : p.status ≡ Status.running
+  pub slideAligned : BitVec.toNat slide % pageBytes ≡ 0
+  -- The image is below the end of user memory, as it is below 2^40 before the slide.
+  pub slideLow : BitVec.toNat slide < 2 ^ 46
+  pub loaded : In image f slide p.machine.mem
+  pub pc : p.machine.regs.pc ≡ slide + image.entry # 64
+  pub stackAligned : BitVec.toNat (p.machine.regs.x (31 # 5)) % 16 ≡ 0
+  pub stackLow :
+      (stackBytes ≤ BitVec.toNat (p.machine.regs.x (31 # 5)))
+      × (BitVec.toNat (p.machine.regs.x (31 # 5)) < 2 ^ 47)
+  pub stack : (i : Nat)
+      → i < stackBytes
+      → p.machine.mem.perm (p.machine.regs.x (31 # 5) - suc i # 64)
+        ≡ record { read = true; write = true; exec = false }
+  -- The stack is outside the image.
+  pub apart : (i a : Nat)
+      → i < stackBytes
+      → Option.isSome (segmentAt image a) ≡ true
+      → p.machine.regs.x (31 # 5) - suc i # 64 ≢ slide + a # 64
+
+-- However macOS loads the file and answers its calls, the program never leaves what the model
+-- describes, ends after a bounded number of steps, and `post` holds of its status and output.
+pub record Correct (f : File) (post : Status → List Event → Type 0) : Type 0 where
+  pub loadable : Option.isSome (parse f) ≡ true
+  pub goesOn :
+      (image : Image) (slide : Addr) (p : Process) (n : Nat) (es : List Event) (q : Process)
+      → Started f image slide p
+      → Runs p n es q
+      → q.status ≡ Status.running
+      → (c : Choice) × Option.isSome (step q c) ≡ true
+  pub ends : (image : Image) (slide : Addr) (p : Process)
+      → Started f image slide p
+      → (most : Nat) × ((n : Nat) (es : List Event) (q : Process) → Runs p n es q → n ≤ most)
+  pub result :
+      (image : Image) (slide : Addr) (p : Process) (n : Nat) (es : List Event) (q : Process)
+      → Started f image slide p
+      → Runs p n es q
+      → q.status ≢ Status.running
+      → post q.status es

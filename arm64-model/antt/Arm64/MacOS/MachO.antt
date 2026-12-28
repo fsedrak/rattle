@@ -1,0 +1,199 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- Executable files of macOS (Mach-O), and what of them is in memory when a program starts. `parse`
+-- takes only files for which dyld has nothing to do but map them and load libSystem: no pointers to
+-- fix up, no other library, no initializers and no thread-local variables.
+from Arm64.State use Addr, Memory, Perm
+from X86.Init use
+    BitVec, Bool, List, Nat, Option, [], addBits, addNat, divNat, eqBool, eqNat, false, modNat,
+    mulNat, none, some, subNat, suc, true, zero, !◌, if◌then◌else◌, ◌#◌, ◌%◌, ◌&&◌, ◌*◌, ◌++◌, ◌+◌,
+    ◌-◌, ◌/◌, ◌==◌, ◌^◌, ◌||◌, ◌∷◌, ◌≡◌
+use X86.Std.BitVec
+use X86.Std.List
+use X86.Std.Nat
+use X86.Std.Option
+
+pub record File : Type 0 where
+  pub size : Nat
+  -- The byte at an offset below `size`
+  pub byte : Nat → BitVec 8
+
+-- The little-endian number of `n` bytes at an offset.
+unfoldable pub number : File → Nat → Nat → Nat
+number f at zero = 0
+number f at (suc n) = BitVec.toNat (f.byte at) + 256 * number f (at + 1) n
+
+unfoldable pub u32 : File → Nat → Nat
+u32 f at = number f at 4
+
+unfoldable pub u64 : File → Nat → Nat
+u64 f at = number f at 8
+
+unfoldable pub testBit : Nat → Nat → Bool
+testBit n i = n / 2 ^ i % 2 == 1
+
+-- Whether the bytes `text` and a zero are at an offset.
+unfoldable pub says : File → Nat → List Nat → Bool
+says f at [] = BitVec.toNat (f.byte at) == 0
+says f at (c ∷ text) = BitVec.toNat (f.byte at) == c && says f (at + 1) text
+
+-- The file whose bytes are those of a number, lowest first. The size keeps the power small.
+unfoldable pub File-ofNat : (size n : Nat) → File
+File-ofNat size n = record {
+  size = size;
+  byte = λ i. if Nat.blt i size then (n / 2 ^ (8 * i)) # 8 else 0 # 8;
+}
+
+abbrev pub pageBytes : Nat
+pageBytes = 16384
+
+-- A run of pages, at addresses before the slide.
+pub record Segment : Type 0 where
+  pub start : Nat
+  pub size : Nat
+  pub fileStart : Nat
+  pub fileSize : Nat
+  pub perm : Perm
+
+pub record Image : Type 0 where
+  pub segments : List Segment
+  -- The address of `main`, before the slide
+  pub entry : Nat
+
+unfoldable pub guard : {α : Type 0} → Bool → Option α → Option α
+guard b x = if b then x else none
+
+unfoldable pub Perm-is : Perm → (read write exec : Bool) → Bool
+Perm-is p r w x = p.read == r && p.write == w && p.exec == x
+
+-- LC_SEGMENT_64, or `none` if it needs more than mapping.
+unfoldable pub parseSegment : File → (at size : Nat) → Option Segment
+parseSegment f at size =
+    let prot : Nat = u32 f (at + 60) in
+    let sections : Nat = u32 f (at + 64) in
+    let s : Segment = record {
+      start = u64 f (at + 24);
+      size = u64 f (at + 32);
+      fileStart = u64 f (at + 40);
+      fileSize = u64 f (at + 48);
+      -- dyld makes segments with the flag SG_READ_ONLY read-only before the program starts.
+      perm = record {
+        read = testBit prot 0;
+        write = testBit prot 1 && ! (testBit (u32 f (at + 68)) 4);
+        exec = testBit prot 2;
+      };
+    } in
+    guard (size == 72 + 80 * sections) (
+      guard (s.start % pageBytes == 0 && s.size % pageBytes == 0 && s.fileStart % pageBytes == 0) (
+        guard (Nat.ble s.fileSize s.size && Nat.ble (s.fileStart + s.fileSize) f.size) (
+          -- Of the types of sections, these are plain bytes, zeros, and constants that the linker
+          -- merged.
+          guard
+            (List.all (List.range sections)
+              λ i. List.contains [ 0, 1, 2, 3, 4, 14 ] (u32 f (at + 72 + 80 * i + 64) % 256))
+            (some s))))
+
+-- LC_DYLD_CHAINED_FIXUPS with nothing to fix.
+unfoldable pub noFixups : File → Nat → Bool
+noFixups f at =
+    let body : Nat = u32 f (at + 8) in
+    let starts : Nat = body + u32 f (body + 4) in
+    u32 f (body + 16) == 0
+    && Nat.ble (u32 f starts) 16
+    && List.all (List.range (u32 f starts)) λ i. u32 f (starts + 4 + 4 * i) == 0
+
+-- What the load commands say.
+pub record Commands : Type 0 where
+  pub segments : List Segment
+  pub main : Option Nat
+
+-- "/usr/lib/dyld" and "/usr/lib/libSystem.B.dylib"
+abbrev pub dyld : List Nat
+dyld = [ 47, 117, 115, 114, 47, 108, 105, 98, 47, 100, 121, 108, 100 ]
+
+abbrev pub libSystem : List Nat
+libSystem = [ 47, 117, 115, 114, 47, 108, 105, 98, 47, 108, 105, 98, 83, 121, 115, 116, 101, 109,
+    46, 66, 46, 100, 121, 108, 105, 98 ]
+
+-- One load command. Those that say nothing about memory are passed over, and others refused.
+unfoldable pub parseCommand : File → (at size : Nat) → Commands → Option Commands
+parseCommand f at size c =
+    let k : Nat = u32 f at in
+    if k == 0x19
+    then Option.map (λ s. record c { segments = c.segments ++ [ s ] }) (parseSegment f at size)
+    -- LC_MAIN
+    else if k == 0x80000028
+    then guard (! (Option.isSome c.main)) (some (record c { main = some (u64 f (at + 8)) }))
+    -- LC_DYLD_CHAINED_FIXUPS
+    else if k == 0x80000034 then guard (noFixups f at) (some c)
+    -- LC_LOAD_DYLINKER
+    else if k == 0x0E then guard (says f (at + u32 f (at + 8)) dyld) (some c)
+    -- LC_LOAD_DYLIB
+    else if k == 0x0C then guard (says f (at + u32 f (at + 8)) libSystem) (some c)
+    -- Symbols, exports, UUID, build and source version, function starts, data in code, signature
+    else if List.contains [ 0x02, 0x0B, 0x80000033, 0x1B, 0x32, 0x2A, 0x26, 0x29, 0x1D ] k
+    then some c
+    else none
+
+unfoldable pub parseCommands : File → (count at last : Nat) → Commands → Option Commands
+parseCommands f zero at last c = guard (at == last) (some c)
+parseCommands f (suc count) at last c =
+    let size : Nat = u32 f (at + 4) in
+    guard (Nat.ble 8 size && Nat.ble (at + size) last)
+      (Option.bind (parseCommand f at size c) λ c. parseCommands f count (at + size) last c)
+
+-- Whether each segment ends before the next one starts.
+unfoldable pub ascending : List Segment → Bool
+ascending [] = true
+ascending [ s ] = true
+ascending (s ∷ t ∷ rest) = Nat.ble (s.start + s.size) t.start && ascending (t ∷ rest)
+
+-- Whether each segment ends below 2^40.
+unfoldable pub low : List Segment → Bool
+low l = List.all l λ s. Nat.ble (s.start + s.size) (2 ^ 40)
+
+-- What the load commands come to
+unfoldable pub build : (last : Nat) → Commands → Option Image
+build last c =
+    guard (ascending c.segments)
+      -- __PAGEZERO, which keeps the lowest addresses free, is not mapped.
+      let segments : List Segment =
+          List.filter (λ s. ! (Perm-is s.perm false false false) || ! (s.fileSize == 0))
+            c.segments in
+        Option.bind (List.head? segments) λ text.
+          guard
+            (text.fileStart == 0 && Nat.ble last text.fileSize && Perm-is text.perm true false true)
+            (guard (low segments) (
+              Option.map (λ main. record { segments = segments; entry = text.start + main })
+                c.main))
+
+-- The image of an executable for arm64, or `none` for any file that the model leaves out.
+unfoldable pub parse : File → Option Image
+parse f = guard (u32 f 0 == 0xFEEDFACF && u32 f 4 == 0x0100000C && u32 f 8 % 2 ^ 24 == 0) (
+    -- MH_EXECUTE, MH_PIE
+    guard (u32 f 12 == 2 && testBit (u32 f 24) 21)
+      let last : Nat = 32 + u32 f 20 in
+        guard (Nat.ble last f.size) (
+          Option.bind (parseCommands f (u32 f 16) 32 last (record { segments = []; main = none }))
+            (build last)))
+
+-- The segment that has the address `a`, before the slide.
+unfoldable pub segmentAt : Image → Nat → Option Segment
+segmentAt image a =
+    List.find? (λ s. Nat.ble s.start a && Nat.blt a (s.start + s.size)) image.segments
+
+-- The byte at offset `i` of a segment
+unfoldable pub byteIn : File → Segment → Nat → Option (BitVec 8)
+byteIn f s i =
+    if Nat.blt i s.fileSize then some (f.byte (s.fileStart + i))
+    else if Nat.ble ((s.fileSize + pageBytes - 1) / pageBytes * pageBytes) i then some (0 # 8)
+    else none
+
+-- The byte at `a`: from the file, or zero. `none` outside the image and between the end of what the
+-- file gives and the end of that page, where the model makes no claim.
+unfoldable pub byteAt : Image → File → Nat → Option (BitVec 8)
+byteAt image f a = Option.bind (segmentAt image a) λ s. byteIn f s (a - s.start)
+
+-- `m` holds the image, moved up by `slide`.
+pub record In (image : Image) (f : File) (slide : Addr) (m : Memory) : Type 0 where
+  pub perm : (a : Nat) (s : Segment) → segmentAt image a ≡ some s → m.perm (slide + a # 64) ≡ s.perm
+  pub byte : (a : Nat) (b : BitVec 8) → byteAt image f a ≡ some b → m.byte (slide + a # 64) ≡ b

@@ -1,8 +1,8 @@
 #!/bin/bash
 # SPDX-License-Identifier: Apache-2.0
 # Compiles the two proved examples again. The machine code of `sum` must be the `code` of
-# lean/Example/Sum.lean, and the whole file of `hello` that of lean/Example/HelloFile.lean.
-# With --update, writes HelloFile.lean anew. Its proof may then need changes.
+# lean/Example/Sum.lean and antt/Arm64/Example/Sum.antt, and the whole file of `hello` that of the two
+# files HelloFile. With --update, writes those anew. Their proofs may then need changes.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 work=$(mktemp -d)
@@ -15,13 +15,18 @@ sed -n 's/.*0x\([0-9A-F]*\)#32[],] *-- .*/\1/p; s/.*0x\([0-9A-F]*\)#32\]  -- .*/
   lean/Example/Sum.lean | uniq > "$work/proved"
 [[ -s "$work/proved" ]] && diff "$work/compiled" "$work/proved" ||
   { echo "This clang makes other code, which the proof says nothing about."; exit 1; }
+sed -n 's/^  0x\([0-9A-F]*\) # 32,* *-- .*/\1/p' antt/Arm64/Example/Sum.antt | diff "$work/proved" - ||
+  { echo "The two versions of the proof are about other code."; exit 1; }
 echo "The $(wc -l < "$work/proved" | tr -d ' ') instructions in the executable are the ones that are proved."
 
 clang -Os -Wall -o "$work/hello" example/hello.c
 python3 test/embed.py "$work/hello" hello > "$work/HelloFile.lean"
-[[ ${1:-} != --update ]] || cp "$work/HelloFile.lean" lean/Example/HelloFile.lean
-cmp "$work/HelloFile.lean" lean/Example/HelloFile.lean ||
-  { echo "This clang makes another file of hello.c, which the proof says nothing about."; exit 1; }
+python3 test/embed.py "$work/hello" hello --antt > "$work/HelloFile.antt"
+for file in lean/Example/HelloFile.lean antt/Arm64/Example/HelloFile.antt; do
+  [[ ${1:-} != --update ]] || cp "$work/$(basename "$file")" "$file"
+  cmp "$work/$(basename "$file")" "$file" ||
+    { echo "This clang makes another file of hello.c, which the proof says nothing about."; exit 1; }
+done
 echo "The $(wc -c < "$work/hello" | tr -d ' ') bytes of the executable hello are the ones that are proved."
 
 # The three ends that the theorem allows

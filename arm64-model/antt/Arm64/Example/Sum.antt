@@ -1,0 +1,301 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- The machine code that Apple clang 21 makes of `sum` in `../../../example/sum.c` with -O1 is correct:
+-- for every array and length, wherever the code is loaded, it returns the sum of the array to its
+-- caller and leaves memory and the other registers alone.
+from Arm64.Decode use decode
+from Arm64.Exec use holds
+from Arm64.Instr use Instr
+from Arm64.Instr.Instr use
+    addSubImm, addSubReg, branchCond, branchReg, compareBranch, logicReg, memImm9, moveWide
+from Arm64.Machine use Machine, Result, run, step
+from Arm64.Proofs.Memory use plus_zero, toNat_slice
+use Arm64.Proofs.Run
+from Arm64.Proofs.Run use
+    CodeAt, Reaches, Reaches-after, Reaches-here, Reaches-trans, addSub_sub, addSub_z, holds_ne,
+    jumped, put_other, subtracted, wordAt, wordAt_next, wrote, wrote2
+from Arm64.Proofs.Words use add_comm, ofNat_nonzero, ofNat_plus, ofNat_sub, toNat_plus
+from Arm64.State use Addr, Memory, Reg, allows, put, read
+from Prim.Native.Nat use ◌<◌, ◌≤◌
+use X86.Base.Bits
+from X86.Init use
+    BitVec, Bool, List, Nat, [], addBits, addNat, divNat, eqBits, false, inl, inr, modNat, mulNat,
+    refl, some, subBits, subNat, suc, true, zero, !◌, if◌then◌else◌, ◌#◌, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌,
+    ◌==◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌⊎◌
+use X86.Std.BitVec
+use X86.Std.List
+from std.Path use ap, ap₂, subst, sym, ◌∙◌
+
+-- `_sum`, as the executable has it.
+abbrev pub code : List (BitVec 32)
+code = [
+  0xD2800008 # 32,  -- mov  x8, #0
+  0xB40000A1 # 32,  -- cbz  x1, 6
+  0xF8408409 # 32,  -- ldr  x9, [x0], #8
+  0x8B080128 # 32,  -- add  x8, x9, x8
+  0xF1000421 # 32,  -- subs x1, x1, #1
+  0x54FFFFA1 # 32,  -- b.ne 2
+  0xAA0803E0 # 32,  -- mov  x0, x8
+  0xD65F03C0 # 32,  -- ret
+]
+
+-- Element `i` of the array of 64-bit numbers at `a`.
+unfoldable pub element : Memory → Addr → Nat → BitVec 64
+element m a i = read m (a + (8 * i) # 64) 8
+
+-- The sum of the first `n` elements, modulo 2^64.
+unfoldable pub total : Memory → Addr → Nat → BitVec 64
+total m a zero = 0 # 64
+total m a (suc n) = total m a n + element m a n
+
+-- `sum(a, n)` has just been called.
+pub record Called (s : Machine) (entry a : Addr) (n : Nat) : Type 0 where
+  pub loaded : CodeAt s.mem entry code
+  pub pc : s.regs.pc ≡ entry
+  pub x0 : s.regs.x (0 # 5) ≡ a
+  pub x1 : s.regs.x (1 # 5) ≡ n # 64
+  -- The array ends below the addresses that have a tag.
+  pub fits : BitVec.toNat a + 8 * n ≤ 2 ^ 56
+  pub readable : (i : Nat) → i < n → allows s.mem (λ p. p.read) (a + (8 * i) # 64) 8 ≡ true
+
+-- `t` differs from `s` only in PC, the flags, and the registers that `sum` uses.
+pub record Keeps (s t : Machine) : Type 0 where
+  pub mem : t.mem ≡ s.mem
+  pub v : t.regs.v ≡ s.regs.v
+  pub x : (r : Reg) → r ≢ 0 # 5 → r ≢ 1 # 5 → r ≢ 8 # 5 → r ≢ 9 # 5 → t.regs.x r ≡ s.regs.x r
+
+-- The state at the top of the loop, with `i` elements added and more to come.
+record Loop (s : Machine) (entry a : Addr) (n i : Nat) (t : Machine) : Type 0 where
+  keeps : Keeps s t
+  more : i < n
+  pc : t.regs.pc ≡ wordAt entry 2
+  x0 : t.regs.x (0 # 5) ≡ a + (8 * i) # 64
+  x1 : t.regs.x (1 # 5) ≡ (n - i) # 64
+  x8 : t.regs.x (8 # 5) ≡ total s.mem a i
+
+-- The loop is over.
+record Over (s : Machine) (entry a : Addr) (n : Nat) (t : Machine) : Type 0 where
+  keeps : Keeps s t
+  pc : t.regs.pc ≡ wordAt entry 6
+  x8 : t.regs.x (8 # 5) ≡ total s.mem a n
+
+-- One step at word `i`
+at : (s t : Machine) (entry : Addr) (i : Nat) (w : BitVec 32) (instr : Instr)
+    → CodeAt s.mem entry code
+    → s.regs.pc ≡ wordAt entry i
+    → List.get? code i ≡ some w
+    → decode w ≡ some instr
+    → run s instr ≡ Result.ok t
+    → step s ≡ Result.ok t
+at s t entry i w instr loaded pc inside known e =
+    Run.step_code s entry code i w instr loaded pc inside known ∙ e
+
+the_same : (n : Nat) → n ≡ n - 0
+the_same n = omega
+
+enter : (s : Machine) (entry a : Addr) (n : Nat)
+    → Called s entry a n
+    → Reaches s λ t. Loop s entry a n 0 t ⊎ Over s entry a n t
+unfolding Arm64.Unfold.all wordAt wrote jumped total
+enter s entry a n h =
+    let s1 : Machine = wrote s (8 # 5) (0 # 64) in
+    let pc : s.regs.pc ≡ wordAt entry 0 = h.pc ∙ sym (plus_zero entry) in
+    let pc1 : s1.regs.pc ≡ wordAt entry 1 = wordAt_next entry 0 s.regs.pc pc in
+    let keeps : (off : BitVec 64) → Keeps s (jumped s1 off) = λ off. record {
+      mem = refl;
+      v = refl;
+      x = λ r _ _ h8 _. put_other s.regs.x (8 # 5) (0 # 64) r h8;
+    } in
+    let first : step s ≡ Result.ok s1 =
+      at s _ entry 0 _ (moveWide (1 # 1) (2 # 2) (0 # 2) (0 # 16) (8 # 5)) h.loaded pc refl refl
+        (Run.run_movz s (0 # 16) (8 # 5) refl) in
+    let second : (z : Bool)
+        → (n # 64 == 0 # 64) ≡ z
+        → step s1 ≡ Result.ok (jumped s1 (if z then 20 # 64 else 4 # 64)) =
+      λ z e.
+        at s1 _ entry 1 _ (compareBranch (1 # 1) (0 # 1) (5 # 19) (1 # 5)) h.loaded pc1 refl refl (
+          Run.run_cbz s1 (5 # 19) (1 # 5) refl
+          ∙ ap (λ c. Result.ok (jumped s1 (if c then 20 # 64 else 4 # 64)))
+              (ap (◌== 0 # 64) h.x1 ∙ e)) in
+    elim n as (λ m. n ≡ m → Reaches s λ t. Loop s entry a n 0 t ⊎ Over s entry a n t) [
+      | zero ↦ λ e. Reaches-after first (
+          Reaches-after (second true (ap (λ k. k # 64 == 0 # 64) e)) (
+            Reaches-here (inr (record {
+              keeps = keeps (20 # 64);
+              pc = Run.hop entry 1 6 20 _ pc1 refl;
+              x8 = ap (total s.mem a) (sym e);
+            }))))
+      | suc m ↦ λ e. Reaches-after first (
+          Reaches-after (second false (ofNat_nonzero n omega (omega h.fits))) (
+            Reaches-here (inl (record {
+              keeps = keeps (4 # 64);
+              more = omega;
+              pc = Run.hop entry 1 2 4 _ pc1 refl;
+              x0 = h.x0 ∙ sym (plus_zero a);
+              x1 = h.x1 ∙ ap (λ k. k # 64) (the_same n);
+              x8 = refl;
+            }))))
+    ]
+      refl
+
+-- The bits of an address in the array that would be a tag
+untagged : (a : Addr) (n i : Nat)
+    → BitVec.toNat a + 8 * n ≤ 2 ^ 56
+    → i < n
+    → Bits.slice (a + (8 * i) # 64) 56 8 ≡ 0 # 8
+unfolding BitVec.ofNat BitVec.toNat
+untagged a n i fits h = BitVec.ext _ _ (
+    toNat_slice (a + (8 * i) # 64) 56 8 refl
+    ∙ ap (λ k. k / 2 ^ 56 % 2 ^ 8) (toNat_plus a (8 * i) (omega (fits, h)))
+    ∙ high _ fits h)
+  where
+    high : (b : Nat) → b + 8 * n ≤ 2 ^ 56 → i < n → (b + 8 * i) / 2 ^ 56 % 2 ^ 8 ≡ 0
+    high b f h = omega (f, h)
+
+again : (s t : Machine) (entry a : Addr) (n i : Nat)
+    → Called s entry a n
+    → Loop s entry a n i t
+    → Reaches t λ u. Loop s entry a n (suc i) u ⊎ Over s entry a n u
+unfolding Arm64.Unfold.all wordAt wrote wrote2 jumped subtracted total element
+again s t entry a n i h l =
+    let p : Addr = a + (8 * i) # 64 in
+    let e : BitVec 64 = element s.mem a i in
+    let more = l.more in
+    let small : n < 2 ^ 61 = omega h.fits in
+    let loaded : CodeAt t.mem entry code =
+      subst (λ m. CodeAt m entry code) (sym l.keeps.mem) h.loaded in
+    let t1 : Machine =
+      wrote2 t (9 # 5) (read t.mem (t.regs.x (0 # 5)) 8) (0 # 5) (t.regs.x (0 # 5) + 8 # 64) in
+    let t2 : Machine = wrote t1 (8 # 5) (t1.regs.x (9 # 5) + t1.regs.x (8 # 5)) in
+    let t3 : Machine = subtracted t2 (1 # 5) (t2.regs.x (1 # 5)) (1 # 64) in
+    let pc1 : t1.regs.pc ≡ wordAt entry 3 = wordAt_next entry 2 t.regs.pc l.pc in
+    let pc2 : t2.regs.pc ≡ wordAt entry 4 = wordAt_next entry 3 _ pc1 in
+    let pc3 : t3.regs.pc ≡ wordAt entry 5 = wordAt_next entry 4 _ pc2 in
+    let one : step t ≡ Result.ok t1 =
+      at t _ entry 2 _ (memImm9 (3 # 2) (0 # 1) (1 # 2) (8 # 9) (1 # 2) (0 # 5) (9 # 5)) loaded l.pc
+        refl refl
+        (Run.run_ldrPost t (8 # 9) (0 # 5) (9 # 5) refl refl
+          (ap (λ b. Bits.slice b 56 8) l.x0 ∙ untagged a n i h.fits more)
+          (ap₂ (λ m b. allows m (λ q. q.read) b 8) l.keeps.mem l.x0 ∙ h.readable i more)) in
+    let two : step t1 ≡ Result.ok t2 =
+      at t1 _ entry 3 _ (addSubReg (1 # 1) (0 # 1) (0 # 1) (0 # 2) (8 # 5) (0 # 6) (9 # 5) (8 # 5))
+        loaded pc1 refl refl (Run.run_add t1 (8 # 5) (9 # 5) (8 # 5) refl refl refl) in
+    let three : step t2 ≡ Result.ok t3 =
+      at t2 _ entry 4 _ (addSubImm (1 # 1) (1 # 1) (1 # 1) (0 # 1) (1 # 12) (1 # 5) (1 # 5)) loaded
+        pc2 refl refl (Run.run_subsImm t2 (1 # 12) (1 # 5) (1 # 5) refl) in
+    let left : t.regs.x (1 # 5) - 1 # 64 ≡ (n - suc i) # 64 =
+      ap (◌- 1 # 64) l.x1
+      ∙ ofNat_sub (n - i) 1 (omega more) (omega small)
+      ∙ ap (λ k. k # 64) (less n i) in
+    let ends : (z : Bool) → ((n - suc i) # 64 == 0 # 64) ≡ z → holds (1 # 4) t3.regs.flags ≡ ! z =
+      λ z q.
+        holds_ne t3.regs.flags
+        ∙ ap (λ c. ! c)
+            (addSub_z (1 # 1) (t.regs.x (1 # 5)) (1 # 64)
+              ∙ ap (◌== 0 # 64) (addSub_sub (t.regs.x (1 # 5)) (1 # 64) ∙ left)
+              ∙ q) in
+    let four : (z : Bool)
+        → ((n - suc i) # 64 == 0 # 64) ≡ z
+        → step t3 ≡ Result.ok (jumped t3 (if ! z then 0xFFFFFFFFFFFFFFF4 # 64 else 4 # 64)) =
+      λ z q. at t3 _ entry 5 _ (branchCond (0x7FFFD # 19) (0 # 1) (1 # 4)) loaded pc3 refl refl (
+        Run.run_branchCond t3 (0x7FFFD # 19) (0 # 1) (1 # 4)
+        ∙ ap (λ c. Result.ok (jumped t3 (if c then 0xFFFFFFFFFFFFFFF4 # 64 else 4 # 64)))
+            (ends z q)) in
+    let run : (z : Bool)
+        → ((n - suc i) # 64 == 0 # 64) ≡ z
+        → (P : Machine → Type 0) → P (jumped t3 (if ! z then 0xFFFFFFFFFFFFFFF4 # 64 else 4 # 64))
+        → Reaches t P =
+      λ z q P k.
+        Reaches-after one
+          (Reaches-after two (Reaches-after three (Reaches-after (four z q) (Reaches-here k)))) in
+    let keeps : (off : BitVec 64) → Keeps s (jumped t3 off) = λ off. record {
+      mem = l.keeps.mem;
+      v = l.keeps.v;
+      x = λ r h0 h1 h8 h9.
+          put_other t2.regs.x (1 # 5) (t3.regs.x (1 # 5)) r h1
+          ∙ put_other t1.regs.x (8 # 5) (t2.regs.x (8 # 5)) r h8
+          ∙ put_other (put t.regs.x (9 # 5) (t1.regs.x (9 # 5))) (0 # 5) (t1.regs.x (0 # 5)) r h0
+          ∙ put_other t.regs.x (9 # 5) (t1.regs.x (9 # 5)) r h9
+          ∙ l.keeps.x r h0 h1 h8 h9;
+    } in
+    let value : read t.mem (t.regs.x (0 # 5)) 8 ≡ e = ap₂ (λ m b. read m b 8) l.keeps.mem l.x0 in
+    let sum : t3.regs.x (8 # 5) ≡ total s.mem a (suc i) =
+      ap₂ (λ x y. x + y) value l.x8 ∙ add_comm e (total s.mem a i) in
+    elim (last_or n i more) [
+      | inl q ↦ run true (ap (λ k. k # 64 == 0 # 64) (gone n i q)) _ (
+          inr (record {
+            keeps = keeps (4 # 64);
+            pc = Run.hop entry 5 6 4 _ pc3 refl;
+            x8 = sum ∙ ap (total s.mem a) (sym q);
+          }))
+      | inr q ↦ run false (ofNat_nonzero (n - suc i) (omega q) (omega small)) _ (
+          inl (record {
+            keeps = keeps (0xFFFFFFFFFFFFFFF4 # 64);
+            more = q;
+            pc = Run.hop entry 5 2 0xFFFFFFFFFFFFFFF4 _ pc3 refl;
+            x0 = ap (◌+ 8 # 64) l.x0 ∙ ofNat_plus a (8 * i) 8 (8 * suc i) omega;
+            x1 = left;
+            x8 = sum;
+          }))
+    ]
+  where
+    gone : (n i : Nat) → n ≡ suc i → n - suc i ≡ 0
+    gone n i q = omega
+
+    less : (n i : Nat) → n - i - 1 ≡ n - suc i
+    less n i = omega
+
+    last_or : (n i : Nat) → i < n → (n ≡ suc i) ⊎ (suc i < n)
+    last_or n i h = omega
+
+loop : (s : Machine) (entry a : Addr) (n : Nat)
+    → Called s entry a n
+    → (k i : Nat) (t : Machine) → n - i ≤ k
+    → Loop s entry a n i t
+    → Reaches t (Over s entry a n)
+loop s entry a n h zero i t bound l = absurd (none l.more bound)
+  where
+    none : i < n → n - i ≤ 0 → ⊥
+    none p q = omega
+loop s entry a n h (suc k) i t bound l = Reaches-trans (again s t entry a n i h l) λ u r. elim r [
+  | inl l' ↦ loop s entry a n h k (suc i) u (omega bound) l'
+  | inr o ↦ Reaches-here o
+]
+
+-- What the caller of `sum(a, n)` gets back
+pub record Summed (s : Machine) (a : Addr) (n : Nat) (t : Machine) : Type 0 where
+  pub pc : t.regs.pc ≡ s.regs.x (30 # 5)
+  pub x0 : t.regs.x (0 # 5) ≡ total s.mem a n
+  pub keeps : Keeps s t
+
+-- `sum(a, n)` returns to its caller with the sum in X0. It writes no memory, and no register but
+-- X0, X1, X8, X9 and the flags, which a call may change under Arm's calling convention.
+pub sum_correct :
+    (s : Machine) (entry a : Addr) (n : Nat) → Called s entry a n → Reaches s (Summed s a n)
+unfolding Arm64.Unfold.all wordAt wrote
+sum_correct s entry a n h =
+    Reaches-trans
+      (Reaches-trans (enter s entry a n h)
+        λ t r. elim r [ inl l ↦ loop s entry a n h n 0 t omega l | inr o ↦ Reaches-here o ])
+      λ u o.
+        let loaded : CodeAt u.mem entry code =
+          subst (λ m. CodeAt m entry code) (sym o.keeps.mem) h.loaded in
+        let u1 : Machine = wrote u (0 # 5) (u.regs.x (8 # 5)) in
+        Reaches-after
+          (at u u1 entry 6 _
+            (logicReg (1 # 1) (1 # 2) (0 # 2) (0 # 1) (8 # 5) (0 # 6) (31 # 5) (0 # 5)) loaded o.pc
+            refl refl (Run.run_mov u (8 # 5) (0 # 5) refl refl))
+          (Reaches-after
+            (at u1 _ entry 7 _ (branchReg (2 # 2) (30 # 5)) loaded (wordAt_next entry 6 _ o.pc) refl
+              refl (Run.run_ret u1))
+            (Reaches-here (record {
+              pc =
+                  o.keeps.x (30 # 5) (Run.apart _ _ refl) (Run.apart _ _ refl) (Run.apart _ _ refl)
+                    (Run.apart _ _ refl);
+              x0 = o.x8;
+              keeps = record {
+                mem = o.keeps.mem;
+                v = o.keeps.v;
+                x = λ r h0 h1 h8 h9.
+                    put_other u.regs.x (0 # 5) (u.regs.x (8 # 5)) r h0 ∙ o.keeps.x r h0 h1 h8 h9;
+              };
+            })))

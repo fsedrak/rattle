@@ -1,0 +1,658 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- A whole program, from the bytes of its file to its exit. `helloFile` is the Mach-O executable that
+-- Apple clang 21 makes of `../../../example/hello.c` with -Os. It prints a text and exits with 0. If a
+-- write fails it exits with 1, having printed only a beginning of the text, which is also all that is
+-- out if the process is killed because nobody reads. It always ends.
+from Arm64.Example.HelloFile use helloFile
+from Arm64.Exec use holds
+from Arm64.Instr use addSubImm, addSubReg, adr, branchCond, condSelect, logicReg, moveWide
+from Arm64.MacOS.MachO use Image, In, Segment, byteAt, parse, segmentAt
+from Arm64.MacOS.Process use Correct, Event, Process, Started, Status, bytesAt, returned, withX18
+from Arm64.MacOS.Safe use
+    Safe, Safe-at, Safe-exit, Safe-more, Safe-write, append_assoc, append_nil, blt_of_lt,
+    correct_of_safe, going, step_svc
+from Arm64.Machine use Machine, Result
+from Arm64.Proofs.Memory use allows_of, plus_zero, read_of_bytes
+use Arm64.Proofs.Run
+from Arm64.Proofs.Run use CodeAt, compared, get?_lt, jumped, subtracted, wordAt, wordAt_next, wrote
+from Arm64.Proofs.Words use
+    all_at, false_true, ofNat_nonzero, ofNat_plus, ofNat_sub, toNat_page, toNat_plus
+from Arm64.State use Addr, Memory, allows
+from Prim.Native.Nat use ◌<◌, ◌≤◌
+use X86.Base.Bits
+from X86.Init use
+    BitVec, Bool, List, Nat, [], addBits, addNat, divNat, eqBits, eqBool, eqList, eqNat, eqOption,
+    false, inl, inr, modNat, mulNat, refl, some, subBits, subNat, suc, true, zero, !◌,
+    if◌then◌else◌, ~~~◌, ◌#◌, ◌%◌, ◌&&&◌, ◌&&◌, ◌*◌, ◌++◌, ◌+◌, ◌-◌, ◌/◌, ◌==◌, ◌^◌, ◌∈◌, ◌∷◌, ◌≡◌,
+    ◌⊎◌
+from X86.Proofs.Basics use by_cases, eq_of_beq, map_congr_left
+use X86.Std.BitVec
+use X86.Std.List
+use X86.Std.Nat
+use X86.Std.Option
+from std.Option use some-injective
+from std.Path use ap, ap₂, subst, sym, ◌∙◌
+
+-- "Hello from a proved arm64 program!" and a newline
+unfoldable pub text : List (BitVec 8)
+text = [ 72 # 8, 101 # 8, 108 # 8, 108 # 8, 111 # 8, 32 # 8, 102 # 8, 114 # 8, 111 # 8, 109 # 8,
+    32 # 8, 97 # 8, 32 # 8, 112 # 8, 114 # 8, 111 # 8, 118 # 8, 101 # 8, 100 # 8, 32 # 8, 97 # 8,
+    114 # 8, 109 # 8, 54 # 8, 52 # 8, 32 # 8, 112 # 8, 114 # 8, 111 # 8, 103 # 8, 114 # 8, 97 # 8,
+    109 # 8, 33 # 8, 10 # 8 ]
+
+-- The events are writes to standard output, `out` in all.
+abbrev pub Printed : List Event → List (BitVec 8) → Type 0
+Printed es out = ((e : Event) → e ∈ es → e.fd ≡ 1 # 32) × List.flatMap (λ e. e.bytes) es ≡ out
+
+-- `out` is a beginning of the text.
+abbrev pub Beginning : List (BitVec 8) → Type 0
+Beginning out = (rest : List (BitVec 8)) × out ++ rest ≡ text
+
+abbrev pub Ended : Status → List (BitVec 8) → Type 0
+Ended (Status.exited code) out = ((code ≡ 0 # 8) × (out ≡ text)) ⊎ ((code ≡ 1 # 8) × Beginning out)
+Ended Status.killed out = Beginning out
+Ended Status.running out = ⊥
+
+abbrev pub helloPost : Status → List Event → Type 0
+helloPost status es = (out : List (BitVec 8)) × (Printed es out × Ended status out)
+
+-- ## The file
+
+unfoldable pub image : Image
+image = record {
+  segments = [
+    record {
+      start = 0x100000000;
+      size = 0x4000;
+      fileStart = 0;
+      fileSize = 0x4000;
+      perm = record { read = true; write = false; exec = true };
+    },
+    record {
+      start = 0x100004000;
+      size = 0x4000;
+      fileStart = 0x4000;
+      fileSize = 488;
+      perm = record { read = true; write = false; exec = false };
+    },
+  ];
+  entry = 0x100000378;
+}
+
+abbrev pub main : List (BitVec 32)
+main = [
+  0x90000008 # 32,  --  0 adrp  x8, text
+  0x910F3108 # 32,  --  1 add   x8, x8, text
+  0x52800462 # 32,  --  2 mov   w2, #35
+  0x52800090 # 32,  --  3 mov   w16, #4
+  0x52800020 # 32,  --  4 mov   w0, #1
+  0xAA0803E1 # 32,  --  5 mov   x1, x8
+  0xD4001001 # 32,  --  6 svc   #0x80
+  0xDA9F3000 # 32,  --  7 csinv x0, x0, xzr, lo
+  0xF100001F # 32,  --  8 cmp   x0, #0
+  0x5400010D # 32,  --  9 b.le  17
+  0x8B000108 # 32,  -- 10 add   x8, x8, x0
+  0xEB000042 # 32,  -- 11 subs  x2, x2, x0
+  0x54FFFEE1 # 32,  -- 12 b.ne  3
+  0xD2800000 # 32,  -- 13 mov   x0, #0
+  0x52800030 # 32,  -- 14 mov   w16, #1
+  0xD4001001 # 32,  -- 15 svc   #0x80
+  0xD4200020 # 32,  -- 16 brk   #1
+  0x52800020 # 32,  -- 17 mov   w0, #1
+  0x52800030 # 32,  -- 18 mov   w16, #1
+  0xD4001001 # 32,  -- 19 svc   #0x80
+]
+
+pub parsed : parse helloFile ≡ some image
+unfolding Arm64.Unfold.all helloFile image
+parsed = refl
+
+-- What of the image the proof needs, at addresses before the slide: the code and the text
+abbrev codeByte : Nat → Bool
+codeByte j =
+    byteAt image helloFile (0x100000378 + j)
+    == some (Bits.slice (List.getD main (j / 4) (0 # 32)) (8 * (j % 4)) 8)
+
+code_in_file : List.all (List.range 80) codeByte ≡ true
+unfolding Arm64.Unfold.all helloFile image
+code_in_file = refl
+
+abbrev textByte : Nat → Bool
+textByte j = byteAt image helloFile (0x1000003CC + j) == some (List.getD text j (0 # 8))
+
+text_in_file : List.all (List.range 35) textByte ≡ true
+unfolding Arm64.Unfold.all helloFile image text
+text_in_file = refl
+
+-- What `n` bytes from the `i`th add to the first `i`
+abbrev partsAt : Nat → Nat → Bool
+partsAt i n =
+    List.take i text ++ List.map (λ k. List.getD text (i + k) (0 # 8)) (List.range n)
+    == List.take (i + n) text
+
+abbrev allParts : Nat → Bool
+allParts i = List.all (List.range (36 - i)) (partsAt i)
+
+text_parts : List.all (List.range 36) allParts ≡ true
+unfolding Arm64.Unfold.all text
+text_parts = refl
+
+mem_range : (start n k : Nat) → k ∈ List.range' start n → (start ≤ k) × (k < start + n)
+mem_range start zero k m = elim m [ ]
+mem_range start (suc n) k ◌∈◌.head = (omega, omega)
+mem_range start (suc n) k (◌∈◌.tail m) =
+    let r = mem_range (suc start) n k m in (omega r.0, omega r.1)
+
+-- An address in the first segment
+in_text : (a : Nat)
+    → 0x100000000 ≤ a
+    → a < 0x100004000
+    → (s : Segment) × ((segmentAt image a ≡ some s)
+        × (s.perm ≡ record { read = true; write = false; exec = true }))
+unfolding segmentAt image
+in_text a lo hi =
+    (record {
+      start = 0x100000000;
+      size = 0x4000;
+      fileStart = 0;
+      fileSize = 0x4000;
+      perm = record { read = true; write = false; exec = true };
+    },
+      (λ j. elim (Nat.ble_of_le 0x100000000 a lo j && blt_of_lt a 0x100004000 hi j) [
+        | true ↦ List.head? image.segments
+        | false ↦
+            List.find? (λ s. Nat.ble s.start a && Nat.blt a (s.start + s.size))
+              (List.drop 1 image.segments)
+      ],
+      refl))
+
+-- Where `main` and the text are.
+abbrev pub entry : Addr → Addr
+entry slide = slide + 0x100000378 # 64
+
+abbrev pub textAt : Addr → Addr
+textAt slide = slide + 0x1000003CC # 64
+
+perm_text : (slide : Addr) (m : Memory) (a : Nat)
+    → In image helloFile slide m
+    → 0x100000000 ≤ a
+    → a < 0x100004000
+    → m.perm (slide + a # 64) ≡ record { read = true; write = false; exec = true }
+perm_text slide m a h lo hi = let t = in_text a lo hi in h.perm a t.0 t.1.0 ∙ t.1.1
+
+in_code : (slide : Addr) (i k : Nat)
+    → wordAt (entry slide) i + k # 64 ≡ slide + (0x100000378 + (4 * i + k)) # 64
+unfolding wordAt BitVec.add BitVec.ofNat BitVec.toNat
+in_code slide i k = BitVec.ext _ _ omega
+
+code_loaded : (slide : Addr) (m : Memory)
+    → In image helloFile slide m
+    → BitVec.toNat slide % 16384 ≡ 0
+    → BitVec.toNat slide < 2 ^ 46
+    → CodeAt m (entry slide) main
+code_loaded slide m h aligned low =
+    let start = toNat_plus slide 0x100000378 (omega low) in
+    record {
+      aligned = omega (start, aligned);
+      low = omega (start, low);
+      words = λ i w e.
+          let lt : i < 20 = get?_lt main i w e in
+          read_of_bytes 4 m (wordAt (entry slide) i) w λ k hk.
+            ap m.byte (in_code slide i k)
+            ∙ h.byte (0x100000378 + (4 * i + k)) _
+                (eq_of_beq _ _ (all_at codeByte 80 (4 * i + k) code_in_file (omega (lt, hk))))
+            ∙ ap₂ (λ d r. Bits.slice (List.getD main d (0 # 32)) (8 * r) 8) (quot i k hk)
+                (rem i k hk)
+            ∙ ap (λ o. Bits.slice (Option.getD o (0 # 32)) (8 * k) 8) e;
+      rights = λ i lt.
+          allows_of m (λ p. p.exec) (wordAt (entry slide) i) 4
+            λ k hk.
+              ap (λ a. (m.perm a).exec) (in_code slide i k)
+              ∙ ap (λ p. p.exec) (perm_text slide m _ h omega (omega (lt, hk)));
+    }
+  where
+    quot : (i k : Nat) → k < 4 → (4 * i + k) / 4 ≡ i
+    quot i k h = omega
+
+    rem : (i k : Nat) → k < 4 → (4 * i + k) % 4 ≡ k
+    rem i k h = omega
+
+in_string : (slide : Addr) (i k : Nat)
+    → textAt slide + i # 64 + k # 64 ≡ slide + (0x1000003CC + (i + k)) # 64
+unfolding BitVec.add BitVec.ofNat BitVec.toNat
+in_string slide i k = BitVec.ext _ _ omega
+
+text_loaded : (slide : Addr) (m : Memory) (i n : Nat)
+    → In image helloFile slide m
+    → i + n ≤ 35
+    → bytesAt m (textAt slide + i # 64) n
+      ≡ List.map (λ k. List.getD text (i + k) (0 # 8)) (List.range n)
+unfolding bytesAt
+text_loaded slide m i n h le = map_congr_left _ _ (List.range n) λ k e.
+    ap m.byte (in_string slide i k)
+    ∙ h.byte (0x1000003CC + (i + k)) _ (
+        eq_of_beq _ _ (all_at textByte 35 (i + k) text_in_file (omega (le, (mem_range 0 n k e).1))))
+
+grows : (i n : Nat)
+    → i + n ≤ 35
+    → List.take i text ++ List.map (λ k. List.getD text (i + k) (0 # 8)) (List.range n)
+      ≡ List.take (i + n) text
+grows i n le =
+    eq_of_beq _ _
+      (all_at (partsAt i) (36 - i) n (all_at allParts 36 i text_parts (omega le)) (omega le))
+
+-- ## The program
+
+-- Writes to standard output so far have put out the first `i` bytes of the text.
+abbrev Past : List Event → Nat → Type 0
+Past es i = Printed es (List.take i text)
+
+mem_append : {α : Type 0} (l : List α) (x a : α) → a ∈ l ++ [ x ] → (a ∈ l) ⊎ (a ≡ x)
+mem_append [] x a ◌∈◌.head = inr refl
+mem_append [] x a (◌∈◌.tail m) = elim m [ ]
+mem_append (y ∷ l) x a ◌∈◌.head = inl ◌∈◌.head
+mem_append (y ∷ l) x a (◌∈◌.tail m) = elim (mem_append l x a m) [
+  | inl h ↦ inl (◌∈◌.tail h)
+  | inr h ↦ inr h
+]
+
+flatMap_append : {α β : Type 0} (f : α → List β) (l : List α) (x : α)
+    → List.flatMap f (l ++ [ x ]) ≡ List.flatMap f l ++ f x
+flatMap_append f [] x = append_nil (f x)
+flatMap_append f (y ∷ l) x = ap (f y ++◌) (flatMap_append f l x) ∙ append_assoc (f y) _ (f x)
+
+printed_more : (es : List Event) (i n : Nat) (b : List (BitVec 8))
+    → Past es i
+    → i + n ≤ 35
+    → b ≡ List.map (λ k. List.getD text (i + k) (0 # 8)) (List.range n)
+    → Past (es ++ [ record { fd = 1 # 32; bytes = b } ]) (i + n)
+printed_more es i n b past le e =
+    (λ x m. elim (mem_append es _ x m) [ inl h ↦ past.0 x h | inr h ↦ ap (λ x. x.fd) h ],
+      flatMap_append (λ x. x.bytes) es _ ∙ ap₂ (λ p q. p ++ q) past.1 e ∙ grows i n le)
+
+begins : (i : Nat) → Beginning (List.take i text)
+begins i = (List.drop i text, split i text)
+  where
+    split : (i : Nat) (l : List (BitVec 8)) → List.take i l ++ List.drop i l ≡ l
+    split zero l = refl
+    split (suc i) [] = refl
+    split (suc i) (x ∷ l) = ap (x ∷◌) (split i l)
+
+exits_well : (slide : Addr) (n : Nat) (s : Machine) (es : List Event)
+    → CodeAt s.mem (entry slide) main
+    → s.regs.pc ≡ wordAt (entry slide) 13
+    → Printed es text
+    → Safe helloPost (suc (suc (suc n))) (going s) es
+unfolding Arm64.Unfold.all wrote
+exits_well slide n s es loaded pc past =
+    let l : Addr = entry slide in
+    let pc1 = wordAt_next l 13 _ pc in
+    let pc2 = wordAt_next l 14 _ pc1 in
+    Safe-at helloPost _ s _ es l main 13 _ (moveWide (1 # 1) (2 # 2) (0 # 2) (0 # 16) (0 # 5))
+      loaded pc refl refl (Run.run_movz s (0 # 16) (0 # 5) refl)
+      λ v.
+        let s1 : Machine = withX18 (wrote s (0 # 5) (0 # 64)) v in
+        Safe-at helloPost _ s1 _ es l main 14 _ (moveWide (0 # 1) (2 # 2) (0 # 2) (1 # 16) (16 # 5))
+          loaded pc1 refl refl (Run.run_movz32 s1 (1 # 16) (16 # 5) refl)
+          λ w.
+            let s2 : Machine = withX18 (wrote s1 (16 # 5) (1 # 64)) w in
+            Safe-exit helloPost n s2 es (step_svc s2 l main 15 _ loaded pc2 refl refl) refl
+              (text, (past, inl (refl, refl)))
+
+exits_badly : (slide : Addr) (n : Nat) (s : Machine) (es : List Event) (i : Nat)
+    → CodeAt s.mem (entry slide) main
+    → s.regs.pc ≡ wordAt (entry slide) 17
+    → Past es i
+    → Safe helloPost (suc (suc (suc n))) (going s) es
+unfolding Arm64.Unfold.all wrote
+exits_badly slide n s es i loaded pc past =
+    let l : Addr = entry slide in
+    let pc1 = wordAt_next l 17 _ pc in
+    let pc2 = wordAt_next l 18 _ pc1 in
+    Safe-at helloPost _ s _ es l main 17 _ (moveWide (0 # 1) (2 # 2) (0 # 2) (1 # 16) (0 # 5))
+      loaded pc refl refl (Run.run_movz32 s (1 # 16) (0 # 5) refl)
+      λ v.
+        let s1 : Machine = withX18 (wrote s (0 # 5) (1 # 64)) v in
+        Safe-at helloPost _ s1 _ es l main 18 _ (moveWide (0 # 1) (2 # 2) (0 # 2) (1 # 16) (16 # 5))
+          loaded pc1 refl refl (Run.run_movz32 s1 (1 # 16) (16 # 5) refl)
+          λ w.
+            let s2 : Machine = withX18 (wrote s1 (16 # 5) (1 # 64)) w in
+            Safe-exit helloPost n s2 es (step_svc s2 l main 19 _ loaded pc2 refl refl) refl
+              (List.take i text, (past, inr (refl, begins i)))
+
+-- The program gives up when a write returned this: a number that is not above zero.
+stop : BitVec 64 → Bool
+stop x = ! ((Bits.msb x == false) && ! (x == 0 # 64))
+
+-- After CSINV: X0 is the count of the last write, or -1.
+compares : (slide : Addr) (n : Nat) (s : Machine) (es : List Event) (x : BitVec 64)
+    → CodeAt s.mem (entry slide) main
+    → s.regs.pc ≡ wordAt (entry slide) 8
+    → s.regs.x (0 # 5) ≡ x
+    → (stop x ≡ true
+        → (t : Machine) → t.mem ≡ s.mem
+        → t.regs.pc ≡ wordAt (entry slide) 17
+        → Safe helloPost n (going t) es)
+    → (stop x ≡ false
+        → (t : Machine) → t.mem ≡ s.mem
+        → t.regs.x (0 # 5) ≡ x
+        → t.regs.x (2 # 5) ≡ s.regs.x (2 # 5)
+        → t.regs.x (8 # 5) ≡ s.regs.x (8 # 5)
+        → t.regs.pc ≡ wordAt (entry slide) 10
+        → Safe helloPost n (going t) es)
+    → Safe helloPost (suc (suc n)) (going s) es
+unfolding Arm64.Unfold.all compared jumped stop
+compares slide n s es x loaded pc x0 bad good =
+    let l : Addr = entry slide in
+    Safe-at helloPost _ s (compared s (s.regs.x (0 # 5))) es l main 8 _
+      (addSubImm (1 # 1) (1 # 1) (1 # 1) (0 # 1) (0 # 12) (0 # 5) (31 # 5)) loaded pc refl refl
+      (Run.run_cmpZero s (0 # 5))
+      λ v.
+        let s1 : Machine = withX18 (compared s (s.regs.x (0 # 5))) v in
+        let pc1 : s1.regs.pc ≡ wordAt l 9 = wordAt_next l 8 _ pc in
+        let flags : holds (13 # 4) s1.regs.flags ≡ stop x =
+          Run.holds_leZero (s.regs.x (0 # 5)) ∙ ap stop x0 in
+        let next : (b : Bool)
+            → stop x ≡ b
+            → ((w : BitVec 64)
+                → Safe helloPost n (going (withX18 (jumped s1 (if b then 32 # 64 else 4 # 64)) w))
+                    es)
+            → Safe helloPost (suc n) (going s1) es =
+          λ b e k.
+            Safe-at helloPost n s1 (jumped s1 (if b then 32 # 64 else 4 # 64)) es l main 9 _
+              (branchCond (8 # 19) (0 # 1) (13 # 4)) loaded pc1 refl refl
+              (Run.run_branchCond s1 (8 # 19) (0 # 1) (13 # 4)
+                ∙ ap (λ c. Result.ok (jumped s1 (if c then 32 # 64 else 4 # 64))) (flags ∙ e))
+              k in
+        by_cases (stop x) (λ e. next true e λ w. bad e _ refl (Run.hop l 9 17 32 _ pc1 refl))
+          λ e. next false e λ w. good e _ refl x0 refl refl (Run.hop l 9 10 4 _ pc1 refl)
+
+address : (slide : Addr) (i : Nat)
+    → BitVec.toNat slide < 2 ^ 46
+    → i ≤ 35
+    → BitVec.toNat (textAt slide + i # 64) ≡ BitVec.toNat slide + (0x1000003CC + i)
+unfolding BitVec.add BitVec.ofNat BitVec.toNat
+address slide i low le = omega (low, le)
+
+some_out : (sent : Nat) → stop (sent # 64) ≡ false → 0 < sent
+unfolding stop Bits.msb Bits.bit BitVec.ofNat BitVec.toNat BitVec.getLsbD BitVec.◌>>>◌
+some_out zero e = absurd (false_true (sym e))
+some_out (suc n) e = omega
+
+-- The top of the loop, when `i` bytes are out. `k` bounds the times it comes back here.
+loop : (slide : Addr) (k left i : Nat) (s : Machine) (es : List Event)
+    → left ≤ k
+    → i + left ≡ 35
+    → 0 < left
+    → BitVec.toNat slide < 2 ^ 46
+    → In image helloFile slide s.mem
+    → CodeAt s.mem (entry slide) main
+    → s.regs.pc ≡ wordAt (entry slide) 3
+    → s.regs.x (8 # 5) ≡ textAt slide + i # 64
+    → s.regs.x (2 # 5) ≡ left # 64
+    → Past es i
+    → Safe helloPost (12 * left + 3) (going s) es
+unfolding Arm64.Unfold.all wrote subtracted jumped stop text
+loop slide zero left i s es bound total more low h loaded pc x8 x2 past =
+    absurd (none left bound more)
+  where
+    none : (left : Nat) → left ≤ 0 → 0 < left → ⊥
+    none left p q = omega
+loop slide (suc k) left i s es bound total more low h loaded pc x8 x2 past =
+    let l : Addr = entry slide in
+    let a : Addr = textAt slide + i # 64 in
+    let r : Nat = 12 * (left - 1) + 3 in
+    let s1 : BitVec 64 → Machine = λ u. withX18 (wrote s (16 # 5) (4 # 64)) u in
+    let pc1 = wordAt_next l 3 _ pc in
+    let s2 : (u v : BitVec 64) → Machine = λ u v. withX18 (wrote (s1 u) (0 # 5) (1 # 64)) v in
+    let pc2 = wordAt_next l 4 _ pc1 in
+    let s3 : (u v w : BitVec 64) → Machine =
+      λ u v w. withX18 (wrote (s2 u v) (1 # 5) ((s2 u v).regs.x (8 # 5))) w in
+    let pc3 = wordAt_next l 5 _ pc2 in
+    let pc4 = wordAt_next l 6 _ pc3 in
+    let pc5 = wordAt_next l 7 _ pc4 in
+    Safe-more helloPost (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc r))))))))))
+      (12 * left + 3) (going s) es
+      (Safe-at helloPost _ s _ es l main 3 _ (moveWide (0 # 1) (2 # 2) (0 # 2) (4 # 16) (16 # 5))
+        loaded pc refl refl (Run.run_movz32 s (4 # 16) (16 # 5) refl)
+        λ u.
+          Safe-at helloPost _ (s1 u) _ es l main 4 _
+            (moveWide (0 # 1) (2 # 2) (0 # 2) (1 # 16) (0 # 5)) loaded pc1 refl refl
+            (Run.run_movz32 (s1 u) (1 # 16) (0 # 5) refl)
+            λ v.
+              Safe-at helloPost _ (s2 u v) _ es l main 5 _
+                (logicReg (1 # 1) (1 # 2) (0 # 2) (0 # 1) (8 # 5) (0 # 6) (31 # 5) (1 # 5)) loaded
+                pc2 refl refl (Run.run_mov (s2 u v) (8 # 5) (1 # 5) refl refl)
+                λ w.
+                  Safe-write helloPost (suc (suc (suc (suc (suc (suc r)))))) left (s3 u v w) es
+                    (step_svc (s3 u v w) l main 6 _ loaded pc3 refl refl) refl x2 (omega total)
+                    (fits (BitVec.toNat slide) i left _
+                      (ap BitVec.toNat x8 ∙ address slide i low (omega total)) low total)
+                    (ap (λ b. allows s.mem (λ p. p.read) b left) x8
+                      ∙ allows_of s.mem (λ p. p.read) a left
+                          λ j hj.
+                            ap (λ b. (s.mem.perm b).read) (in_string slide i j)
+                            ∙ ap (λ p. p.read)
+                                (perm_text slide s.mem _ h omega (omega (total, hj))))
+                    λ sent le.
+                      let out : List Event = es ++ [
+                        record { fd = 1 # 32; bytes = bytesAt s.mem (s.regs.x (8 # 5)) sent },
+                      ] in
+                      let now : Past out (i + sent) =
+                        printed_more es i sent _ past (omega (total, le)) (
+                          ap (λ b. bytesAt s.mem b sent) x8
+                          ∙ text_loaded slide s.mem i sent h (omega (total, le))) in
+                      (λ c.
+                          let s4 : Machine = returned (s3 u v w) c (sent # 64) false in
+                          Safe-at helloPost _ s4 (wrote s4 (0 # 5) (sent # 64)) out l main 7 _
+                            (condSelect (1 # 1) (1 # 1) (31 # 5) (3 # 4) (0 # 1) (0 # 5) (0 # 5))
+                            loaded pc4 refl refl
+                            (Run.run_csinv s4 (3 # 4) (0 # 5) (0 # 5) refl refl)
+                            λ y.
+                              compares slide (suc (suc (suc r)))
+                                (withX18 (wrote s4 (0 # 5) (sent # 64)) y) out (sent # 64) loaded
+                                pc5 refl
+                                (λ _ t tm tpc.
+                                  exits_badly slide r t out (i + sent)
+                                    (subst (λ m. CodeAt m l main) (sym tm) loaded) tpc now)
+                                λ g t tm t0 t2 t8 tpc.
+                                  let hs : In image helloFile slide t.mem =
+                                    subst (In image helloFile slide) (sym tm) h in
+                                  let code : CodeAt t.mem l main =
+                                    subst (λ m. CodeAt m l main) (sym tm) loaded in
+                                  let positive = some_out sent g in
+                                  let t3 : BitVec 64 → Machine = λ e.
+                                    withX18 (wrote t (8 # 5) (t.regs.x (8 # 5) + t.regs.x (0 # 5)))
+                                      e in
+                                  let q1 = wordAt_next l 10 _ tpc in
+                                  let t4 : (e f : BitVec 64) → Machine = λ e f.
+                                    withX18
+                                      (subtracted (t3 e) (2 # 5) (t.regs.x (2 # 5))
+                                        (t.regs.x (0 # 5)))
+                                      f in
+                                  let q2 = wordAt_next l 11 _ q1 in
+                                  let rest : t.regs.x (2 # 5) - t.regs.x (0 # 5)
+                                      ≡ (left - sent) # 64 =
+                                    ap₂ (λ b c. b - c) (t2 ∙ x2) t0
+                                    ∙ ofNat_sub left sent le (omega total) in
+                                  let on : (e f : BitVec 64) (z : Bool)
+                                      → ((left - sent) # 64 == 0 # 64) ≡ z
+                                      → ((o : BitVec 64)
+                                          → Safe helloPost r
+                                              (going (
+                                                withX18
+                                                  (jumped (t4 e f) (
+                                                    if ! z
+                                                    then 0xFFFFFFFFFFFFFFDC # 64
+                                                    else 4 # 64))
+                                                  o))
+                                              out)
+                                      → Safe helloPost (suc r) (going (t4 e f)) out =
+                                    λ e f z q k.
+                                      Safe-at helloPost r (t4 e f) _ out l main 12 _
+                                        (branchCond (0x7FFF7 # 19) (0 # 1) (1 # 4)) code q2 refl
+                                        refl
+                                        (Run.run_branchCond (t4 e f) (0x7FFF7 # 19) (0 # 1) (1 # 4)
+                                          ∙ ap
+                                              (λ c. Result.ok (
+                                                jumped (t4 e f)
+                                                  (if c then 0xFFFFFFFFFFFFFFDC # 64 else 4 # 64)))
+                                              (Run.holds_ne (t4 e f).regs.flags
+                                                ∙ ap (λ c. ! c)
+                                                    (Run.addSub_z (1 # 1) (t.regs.x (2 # 5))
+                                                        (t.regs.x (0 # 5))
+                                                      ∙ ap (◌== 0 # 64) (
+                                                          Run.addSub_sub (t.regs.x (2 # 5))
+                                                            (t.regs.x (0 # 5))
+                                                          ∙ rest)
+                                                      ∙ q)))
+                                        k in
+                                  Safe-at helloPost _ t _ out l main 10 _
+                                    (addSubReg (1 # 1) (0 # 1) (0 # 1) (0 # 2) (0 # 5) (0 # 6)
+                                      (8 # 5) (8 # 5))
+                                    code tpc refl refl
+                                    (Run.run_add t (0 # 5) (8 # 5) (8 # 5) refl refl refl)
+                                    λ e.
+                                      Safe-at helloPost _ (t3 e) _ out l main 11 _
+                                        (addSubReg (1 # 1) (1 # 1) (1 # 1) (0 # 2) (0 # 5) (0 # 6)
+                                          (2 # 5) (2 # 5))
+                                        code q1 refl refl
+                                        (Run.run_subs (t3 e) (0 # 5) (2 # 5) (2 # 5) refl refl refl)
+                                        λ f. elim (all_or left sent le) [
+                                          | inl q ↦
+                                              on e f true
+                                                (ap (λ k. k # 64 == 0 # 64) (gone left sent q))
+                                                λ o.
+                                                  Safe-more helloPost 3 r _ out
+                                                    (exits_well slide 0 _ out code
+                                                      (Run.hop l 12 13 4 _ q2 refl) (now.0,
+                                                        now.1
+                                                          ∙ ap (λ k. List.take k text)
+                                                            (whole i left sent total q)))
+                                                    omega
+                                          | inr q ↦
+                                              on e f false
+                                                (ofNat_nonzero (left - sent) (omega q)
+                                                  (omega total))
+                                                λ o.
+                                                  Safe-more helloPost (12 * (left - sent) + 3) r _
+                                                    out
+                                                    (loop slide k (left - sent) (i + sent) _ out
+                                                      (omega (bound, positive, q))
+                                                      (omega (total, le)) (omega q) low hs code
+                                                      (Run.hop l 12 3 0xFFFFFFFFFFFFFFDC _ q2 refl)
+                                                      (ap₂ (λ b c. b + c) (t8 ∙ x8) t0
+                                                        ∙ ofNat_plus (textAt slide) i sent
+                                                            (i + sent) refl)
+                                                      rest now)
+                                                    (omega (positive, q))
+                                        ],
+                        λ c errno.
+                          let s4 : Machine = returned (s3 u v w) c errno true in
+                          Safe-at helloPost _ s4 (wrote s4 (0 # 5) (Bits.allOnes 64)) out l main 7 _
+                            (condSelect (1 # 1) (1 # 1) (31 # 5) (3 # 4) (0 # 1) (0 # 5) (0 # 5))
+                            loaded pc4 refl refl
+                            (Run.run_csinv s4 (3 # 4) (0 # 5) (0 # 5) refl refl)
+                            λ y.
+                              compares slide (suc (suc (suc r)))
+                                (withX18 (wrote s4 (0 # 5) (Bits.allOnes 64)) y) out
+                                (Bits.allOnes 64) loaded pc5 refl
+                                (λ _ t tm tpc.
+                                  exits_badly slide r t out (i + sent)
+                                    (subst (λ m. CodeAt m l main) (sym tm) loaded) tpc now)
+                                λ g. absurd (minus_one g),
+                        (List.take (i + sent) text, (now, begins (i + sent)))))
+      (omega more)
+  where
+    fits : (b i left x : Nat)
+        → x ≡ b + (0x1000003CC + i)
+        → b < 2 ^ 46
+        → i + left ≡ 35
+        → x + left ≤ 2 ^ 47
+    fits b i left x e low t = omega (e, low, t)
+
+    gone : (left sent : Nat) → left ≡ sent → left - sent ≡ 0
+    gone left sent q = omega
+
+    whole : (i left sent : Nat) → i + left ≡ 35 → left ≡ sent → i + sent ≡ 35
+    whole i left sent t q = omega
+
+    all_or : (left sent : Nat) → sent ≤ left → (left ≡ sent) ⊎ (sent < left)
+    all_or left sent h = omega
+
+    minus_one : stop (Bits.allOnes 64) ≡ false → ⊥
+    minus_one g = false_true (sym g)
+
+-- ADRP and ADD give the address of the text.
+page : (slide pc : Addr)
+    → BitVec.toNat slide % 16384 ≡ 0
+    → BitVec.toNat slide < 2 ^ 46
+    → pc ≡ entry slide
+    → (pc &&& ~~~ (0xFFF # 64)) + Bits.zext 64 (0x3CC # 12) ≡ textAt slide + 0 # 64
+unfolding BitVec.add BitVec.ofNat BitVec.toNat Bits.zext BitVec.setWidth
+page slide pc aligned low e = BitVec.ext _ _ (
+    ap (λ k. (k + 0x3CC) % 2 ^ 64) (toNat_page pc)
+    ∙ sums (BitVec.toNat slide) _ (ap BitVec.toNat e ∙ toNat_plus slide 0x100000378 (omega low))
+        aligned low)
+  where
+    sums : (b p : Nat)
+        → p ≡ b + 0x100000378
+        → b % 16384 ≡ 0
+        → b < 2 ^ 46
+        → (p / 2 ^ 12 * 2 ^ 12 + 0x3CC) % 2 ^ 64 ≡ ((b + 0x1000003CC) % 2 ^ 64 + 0) % 2 ^ 64
+    sums b p e a l = omega (e, a, l)
+
+from_start : (slide : Addr) (s : Machine)
+    → BitVec.toNat slide % 16384 ≡ 0
+    → BitVec.toNat slide < 2 ^ 46
+    → In image helloFile slide s.mem
+    → s.regs.pc ≡ entry slide
+    → Safe helloPost 426 (going s) []
+unfolding Arm64.Unfold.all wrote wordAt
+from_start slide s aligned low h pc =
+    let l : Addr = entry slide in
+    let loaded : CodeAt s.mem l main = code_loaded slide s.mem h aligned low in
+    let pc0 : s.regs.pc ≡ wordAt l 0 = pc ∙ sym (plus_zero l) in
+    let pc1 = wordAt_next l 0 _ pc0 in
+    let pc2 = wordAt_next l 1 _ pc1 in
+    let pc3 = wordAt_next l 2 _ pc2 in
+    Safe-at helloPost _ s _ [] l main 0 _ (adr (1 # 1) (0 # 2) (0 # 19) (8 # 5)) loaded pc0 refl
+      refl (Run.run_adrp s (8 # 5) refl)
+      λ u.
+        let s1 : Machine = withX18 (wrote s (8 # 5) (s.regs.pc &&& ~~~ (0xFFF # 64))) u in
+        Safe-at helloPost _ s1 _ [] l main 1 _
+          (addSubImm (1 # 1) (0 # 1) (0 # 1) (0 # 1) (0x3CC # 12) (8 # 5) (8 # 5)) loaded pc1 refl
+          refl (Run.run_addImm s1 (0x3CC # 12) (8 # 5) (8 # 5))
+          λ v.
+            let s2 : Machine =
+              withX18
+                (wrote s1 (8 # 5) ((s.regs.pc &&& ~~~ (0xFFF # 64)) + Bits.zext 64 (0x3CC # 12)))
+                v in
+            Safe-at helloPost _ s2 _ [] l main 2 _
+              (moveWide (0 # 1) (2 # 2) (0 # 2) (35 # 16) (2 # 5)) loaded pc2 refl refl
+              (Run.run_movz32 s2 (35 # 16) (2 # 5) refl)
+              λ w.
+                loop slide 35 35 0 (withX18 (wrote s2 (2 # 5) (35 # 64)) w) [] omega refl omega low
+                  h loaded pc3 (page slide s.regs.pc aligned low pc) refl (λ e m. elim m [ ], refl)
+
+main_safe : (file : Image) (slide : Addr) (p : Process)
+    → Started helloFile file slide p
+    → Safe helloPost 426 p []
+unfolding image
+main_safe file slide p start =
+    let same : file ≡ image = some-injective _ _ (sym start.parsed ∙ parsed) in
+    subst (λ q. Safe helloPost 426 q [])
+      (λ j. record { machine = p.machine; status = sym start.running j })
+      (from_start slide p.machine start.slideAligned start.slideLow
+        (subst (λ f. In f helloFile slide p.machine.mem) same start.loaded)
+        (start.pc ∙ ap (λ f. slide + f.entry # 64) same))
+
+-- However macOS loads `helloFile` and answers its writes, the program ends within 426 steps, and:
+--
+-- * it exits with 0 and has printed the text, or
+-- * it exits with 1 and has printed a beginning of the text, or
+-- * it was killed at a write, and has printed a beginning of the text.
+--
+-- It writes nothing to other descriptors, and never faults or leaves the model.
+pub hello_correct : Correct helloFile helloPost
+hello_correct = correct_of_safe helloFile helloPost 426 (ap Option.isSome parsed) main_safe

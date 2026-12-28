@@ -1,0 +1,583 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- What each instruction means. PC still points at the instruction while it runs.
+from Arm64.Bitmask use bitmask, vecImmediate
+from Arm64.Instr use Instr
+from Arm64.Instr.Instr use
+    addSubCarry, addSubExt, addSubImm, addSubReg, adr, atomic, barrier, binary, bitfield, branch,
+    branchCond, branchReg, brk, compareBranch, compareSwap, condCompare, condSelect, extract,
+    fmovGeneral, fmovReg, hint, loadAcquirePc, loadLiteral, logicImm, logicReg, memImm12, memImm9,
+    memReg, minMaxImm, moveWide, multiply, ordered, orderedImm9, pair, svc, testBranch, unary,
+    vecAcross, vecCopy, vecCount, vecImm, vecLogic, vecToScalar
+from Arm64.Prog use
+    Exit, Order, Req, Sem, leave, modifyRegs, plain, pure, regs, request, ◌>>=◌, ◌>>◌
+use Arm64.State
+from Arm64.State use Addr, Flags, Flags-ofBits, Reg
+use X86.Base.Bits
+from X86.Init use
+    BitVec, Bool, Nat, addBits, addNat, divBits, divNat, eqBits, eqBool, eqNat, false, modNat,
+    mulBits, mulNat, subBits, subNat, suc, true, !◌, if◌then◌else◌, ~~~◌, ◌!=◌, ◌#◌, ◌%◌, ◌&&&◌,
+    ◌&&◌, ◌*◌, ◌+++◌, ◌+◌, ◌-◌, ◌/◌, ◌<<<◌, ◌==◌, ◌>>>◌, ◌^^^◌, ◌^◌, ◌|||◌, ◌||◌
+use X86.Std.BitVec
+use X86.Std.List
+use X86.Std.Nat
+use X86.Std.Option
+
+abbrev pub Act : Type 0
+Act = Sem (Unit {0})
+
+-- ## Registers
+
+-- The low `n` bits of register `r`, where 31 is zero.
+unfoldable pub reg : (n : Nat) → Reg → Sem (BitVec n)
+reg n r = do pure (Bits.zext n (State.get (← regs) r))
+
+unfoldable pub regSp : (n : Nat) → Reg → Sem (BitVec n)
+regSp n r = do pure (Bits.zext n (State.getSp (← regs) r))
+
+-- A write to the low bits clears the others.
+unfoldable pub setReg : {n : Nat} → Reg → BitVec n → Act
+setReg r v = modifyRegs λ s. State.set s r (Bits.zext 64 v)
+
+unfoldable pub setRegSp : {n : Nat} → Reg → BitVec n → Act
+setRegSp r v = modifyRegs λ s. State.setSp s r (Bits.zext 64 v)
+
+unfoldable pub vec : (n : Nat) → Reg → Sem (BitVec n)
+vec n r = do pure (Bits.zext n (State.getV (← regs) r))
+
+unfoldable pub setVec : {n : Nat} → Reg → BitVec n → Act
+setVec r v = modifyRegs λ s. State.setV s r (Bits.zext 128 v)
+
+unfoldable pub setFlags : Flags → Act
+setFlags f = modifyRegs λ s. record s { flags = f }
+
+-- Goes to `offset` bytes from this instruction.
+unfoldable pub jumpBy : BitVec 64 → Act
+jumpBy offset = modifyRegs λ s. record s { pc = s.pc + offset }
+
+unfoldable pub next : Act
+next = jumpBy (4 # 64)
+
+-- Runs `f 64` or `f 32`, as `sf` says.
+unfoldable pub sized : BitVec 1 → (Nat → Act) → Act
+sized sf f = if sf == 1 # 1 then f 64 else f 32
+
+unfoldable pub when : Bool → Act → Act
+when b m = if b then m else pure tt
+
+-- ## Arithmetic
+
+-- The sum and its flags.
+unfoldable pub addWithCarry : {n : Nat} → BitVec n → BitVec n → Bool → BitVec n × Flags
+addWithCarry {n} x y carry =
+    let sum : BitVec n = x + y + Bits.ofBool n carry in
+    let wide : BitVec (suc n) =
+      Bits.zext (suc n) x + Bits.zext (suc n) y + Bits.ofBool (suc n) carry in
+    (sum,
+      record {
+        n = Bits.msb sum;
+        z = sum == 0 # n;
+        c = Bits.bit wide n;
+        v = Bits.msb x == Bits.msb y && Bits.msb sum != Bits.msb x;
+      })
+
+-- `x + y`, or `x - y` if `sub`.
+unfoldable pub addSub : {n : Nat} → BitVec 1 → BitVec n → BitVec n → BitVec n × Flags
+addSub sub x y = if sub == 1 # 1 then addWithCarry x (~~~ y) true else addWithCarry x y false
+
+-- The flags of a logical result.
+unfoldable pub logicFlags : {n : Nat} → BitVec n → Flags
+logicFlags {n} x = record { n = Bits.msb x; z = x == 0 # n; c = false; v = false }
+
+unfoldable pub rotateRight : {n : Nat} → BitVec n → Nat → BitVec n
+rotateRight {n} x k = (x >>> (k % n)) ||| (x <<< (n - k % n))
+
+-- LSL, LSR, ASR, ROR
+unfoldable pub shiftBy : {n : Nat} → BitVec 2 → BitVec n → Nat → BitVec n
+shiftBy kind x k =
+    if kind == 0 # 2 then x <<< k
+    else if kind == 1 # 2 then x >>> k
+    else if kind == 2 # 2 then Bits.sshiftRight x k
+    else rotateRight x k
+
+-- UXTB, UXTH, UXTW, UXTX, SXTB, SXTH, SXTW, SXTX, then a shift left.
+unfoldable pub extend : (n : Nat) → BitVec 3 → BitVec 64 → Nat → BitVec n
+extend n option x shift =
+    let wide : BitVec 64 =
+      if option == 0 # 3 then Bits.zext 64 (Bits.zext 8 x)
+      else if option == 1 # 3 then Bits.zext 64 (Bits.zext 16 x)
+      else if option == 2 # 3 then Bits.zext 64 (Bits.zext 32 x)
+      else if option == 4 # 3 then Bits.sext 64 (Bits.zext 8 x)
+      else if option == 5 # 3 then Bits.sext 64 (Bits.zext 16 x)
+      else if option == 6 # 3 then Bits.sext 64 (Bits.zext 32 x)
+      else x in
+    Bits.zext n (wide <<< shift)
+
+-- AND, ORR, EOR, and AND again for ANDS
+unfoldable pub logic : {n : Nat} → BitVec 2 → BitVec n → BitVec n → BitVec n
+logic opc x y = if opc == 1 # 2 then x ||| y else if opc == 2 # 2 then x ^^^ y else x &&& y
+
+-- SMAX, UMAX, SMIN, UMIN
+unfoldable pub minMax : {n : Nat} → BitVec 2 → BitVec n → BitVec n → BitVec n
+minMax opc x y =
+    if opc == 0 # 2 then (if Bits.slt y x then x else y)
+    else if opc == 1 # 2 then (if Bits.ult y x then x else y)
+    else if opc == 2 # 2 then (if Bits.slt x y then x else y)
+    else (if Bits.ult x y then x else y)
+
+-- Whether the flags meet a condition.
+unfoldable pub holds : BitVec 4 → Flags → Bool
+holds cond f =
+    let kind : BitVec 3 = Bits.slice cond 1 3 in
+    let base : Bool =
+      if kind == 0 # 3 then f.z
+      else if kind == 1 # 3 then f.c
+      else if kind == 2 # 3 then f.n
+      else if kind == 3 # 3 then f.v
+      else if kind == 4 # 3 then f.c && ! f.z
+      else if kind == 5 # 3 then f.n == f.v
+      else if kind == 6 # 3 then (f.n == f.v) && ! f.z
+      else true in
+    if Bits.bit cond 0 && cond != 15 # 4 then ! base else base
+
+-- The `size`-bit pieces of `x`, last first.
+unfoldable pub reversePieces : {n : Nat} → Nat → BitVec n → BitVec n
+reversePieces {n} size x =
+    List.foldl
+      (λ r i. r ||| (Bits.zext n (Bits.zext size (x >>> (size * i))) <<< (n - size * (i + 1))))
+      (0 # n) (List.range (n / size))
+
+-- Reverses the bytes in each `size`-bit piece.
+unfoldable pub reverseBytesIn : {n : Nat} → Nat → BitVec n → BitVec n
+reverseBytesIn {n} size x =
+    List.foldl
+      (λ r i.
+        r ||| (Bits.zext n (reversePieces 8 (Bits.zext size (x >>> (size * i)))) <<< (size * i)))
+      (0 # n) (List.range (n / size))
+
+unfoldable pub leadingZeros : {n : Nat} → BitVec n → Nat
+leadingZeros {n} x = Option.getD (List.find? (λ i. Bits.bit x (n - 1 - i)) (List.range n)) n
+
+unfoldable pub trailingZeros : {n : Nat} → BitVec n → Nat
+trailingZeros {n} x = Option.getD (List.find? (λ i. Bits.bit x i) (List.range n)) n
+
+unfoldable pub unaryResult : {n : Nat} → BitVec 6 → BitVec n → BitVec n
+unaryResult {n} opcode x =
+    if opcode == 0 # 6 then reversePieces 1 x
+    else if opcode == 1 # 6 then reverseBytesIn 16 x
+    else if opcode == 2 # 6 then reverseBytesIn 32 x
+    else if opcode == 3 # 6 then reversePieces 8 x
+    else if opcode == 4 # 6 then leadingZeros x # n
+    else if opcode == 5 # 6 then (leadingZeros (x ^^^ Bits.sshiftRight x 1) - 1) # n
+    else if opcode == 6 # 6 then trailingZeros x # n
+    else if opcode == 7 # 6 then List.countP (λ i. Bits.bit x i) (List.range n) # n
+    else if Bits.msb x then BitVec.neg x
+    else x
+
+-- The quotient of signed numbers, towards zero. Division by zero gives zero.
+unfoldable pub sdiv : {n : Nat} → BitVec n → BitVec n → BitVec n
+sdiv {n} x y =
+    let size : BitVec n → BitVec n = λ z. if Bits.msb z then BitVec.neg z else z in
+    let q : BitVec n = size x / size y in if Bits.msb x != Bits.msb y then BitVec.neg q else q
+
+-- Division by zero gives zero. The least number divided by -1 gives itself.
+unfoldable pub binaryResult : {n : Nat} → BitVec 6 → BitVec n → BitVec n → BitVec n
+binaryResult {n} opcode x y =
+    if opcode == 2 # 6 then (if y == 0 # n then 0 # n else x / y)
+    else if opcode == 3 # 6 then sdiv x y
+    else if Bits.ule (8 # 6) opcode && Bits.ule opcode (11 # 6)
+    then shiftBy (Bits.zext 2 opcode) x (Bits.toNat y % n)
+    else minMax (Bits.zext 2 opcode) x y
+
+-- The high half of a product, and the products of halves
+unfoldable pub longMultiply : BitVec 3 → BitVec 1 → BitVec 64 → BitVec 64 → BitVec 64 → BitVec 64
+longMultiply op31 o0 a x y =
+    let signed : Bool = ! (Bits.bit op31 2) in
+    let half : BitVec 64 → BitVec 64 =
+      λ v. if signed then Bits.sext 64 (Bits.zext 32 v) else Bits.zext 64 (Bits.zext 32 v) in
+    let whole : BitVec 64 → BitVec 128 = λ v. if signed then Bits.sext 128 v else Bits.zext 128 v in
+    if Bits.bit op31 1 then Bits.slice (whole x * whole y) 64 64
+    else if o0 == 1 # 1 then a - half x * half y
+    else a + half x * half y
+
+-- SBFM, BFM, UBFM: moves a run of bits of `x` to the bottom, or from the bottom up. The rest is the
+-- sign, `old`, or zero.
+unfoldable pub moveBits : {n : Nat} → BitVec 2 → Nat → Nat → BitVec n → BitVec n → BitVec n
+moveBits {n} opc immr imms x old =
+    let down : Bool = Nat.ble immr imms in
+    let len : Nat = if down then imms - immr + 1 else imms + 1 in
+    let run : BitVec n = if down then x >>> immr else x in
+    let to : Nat = if down then 0 else n - immr in
+    let mask : BitVec n = Bits.allOnes n >>> (n - len) in
+    if opc == 0 # 2 then Bits.sshiftRight (run <<< (n - len)) (n - len) <<< to
+    else if opc == 1 # 2 then (old &&& ~~~ (mask <<< to)) ||| ((run &&& mask) <<< to)
+    else (run &&& mask) <<< to
+
+-- ## Memory
+
+-- The model leaves out addresses with a top byte, which processors may ignore.
+unfoldable pub untagged : Addr → Act
+untagged a = if Bits.slice a 56 8 == 0 # 8 then pure tt else leave Exit.stuck
+
+-- The address in a base register. A prefetch never faults.
+unfoldable pub base : Reg → (prefetch : Bool) → Sem Addr
+base rn prefetch = do
+  let a = (← regSp 64 rn)
+  if rn == 31 # 5 && ! prefetch && Bits.slice a 0 4 != 0 # 4 then leave Exit.spAlignment else pure a
+
+-- Atomic and ordered accesses must lie within 16 aligned bytes.
+unfoldable pub together : Addr → (bytes : Nat) → Act
+together a bytes =
+    if Nat.ble (Bits.field a 0 4 + bytes) 16 then pure tt else leave (Exit.alignment a)
+
+unfoldable pub loadAt : Addr → (bytes : Nat) → Order → Sem (BitVec (8 * bytes))
+loadAt a bytes order = do untagged a; request (Req.load a bytes order)
+
+unfoldable pub storeAt : Addr → (bytes : Nat) → BitVec (8 * bytes) → Order → Act
+storeAt a bytes v order = do untagged a; request (Req.store a bytes v order)
+
+-- What a load or store does with `rt`.
+pub data Access : Type 0 where
+  store : Access
+  load : Access
+  -- Extends the sign to `width` bits.
+  loadSigned : (width : Nat) → Access
+  prefetch : Access
+
+unfoldable pub Access-isPrefetch : Access → Bool
+Access-isPrefetch Access.prefetch = true
+Access-isPrefetch _ = false
+
+-- Moves `bytes` bytes between memory and `rt`.
+unfoldable pub transfer : Access → BitVec 1 → (bytes : Nat) → Addr → Reg → Order → Act
+transfer Access.store v bytes a rt order =
+    if v == 1 # 1
+    then (do storeAt a bytes (← vec (8 * bytes) rt) order)
+    else do storeAt a bytes (← reg (8 * bytes) rt) order
+transfer Access.load v bytes a rt order = do
+  x ← loadAt a bytes order
+  if v == 1 # 1 then setVec rt x else setReg rt x
+transfer (Access.loadSigned width) v bytes a rt order = do
+  setReg rt (Bits.sext width (← loadAt a bytes order))
+transfer Access.prefetch v bytes a rt order = pure tt
+
+-- What `size`, `v` and `opc` ask for, and the base-2 logarithm of the bytes.
+unfoldable pub accessOf : BitVec 2 → BitVec 1 → BitVec 2 → Access × Nat
+accessOf size v opc =
+    if v == 1 # 1
+    then (if Bits.bit opc 0 then Access.load else Access.store,
+        if Bits.bit opc 1 then 4 else Bits.toNat size)
+    else (if opc == 0 # 2 then Access.store
+          else if opc == 1 # 2 then Access.load
+          else if opc == 2 # 2
+          then (if size == 3 # 2 then Access.prefetch else Access.loadSigned 64)
+          else Access.loadSigned 32,
+        Bits.toNat size)
+
+-- The address that an access uses, and the one that writeback leaves. `mode` is 1 after the access,
+-- 3 before it, and otherwise there is none.
+unfoldable pub writeback : BitVec 2 → Reg → (a offset : Addr) → (Addr → Act) → Act
+writeback mode rn a offset access = do
+  access (if mode == 1 # 2 then a else a + offset)
+  when (mode == 1 # 2 || mode == 3 # 2) (setRegSp rn (a + offset))
+
+unfoldable pub atomicResult : {n : Nat} → BitVec 1 → BitVec 3 → (operand old : BitVec n) → BitVec n
+atomicResult o3 opc operand old =
+    if o3 == 1 # 1 then operand
+    else if opc == 0 # 3 then old + operand
+    else if opc == 1 # 3 then old &&& ~~~ operand
+    else if opc == 2 # 3 then old ^^^ operand
+    else if opc == 3 # 3 then old ||| operand
+    else if opc == 4 # 3 then minMax (0 # 2) old operand
+    else if opc == 5 # 3 then minMax (2 # 2) old operand
+    else if opc == 6 # 3 then minMax (1 # 2) old operand
+    else minMax (3 # 2) old operand
+
+-- ## Vectors
+
+-- The low half of `x`, with zeros above, unless `q`.
+unfoldable pub half : BitVec 1 → BitVec 128 → BitVec 128
+half q x = if q == 1 # 1 then x else Bits.zext 128 (Bits.zext 64 x)
+
+unfoldable pub vecLogicResult : BitVec 1 → BitVec 2 → (d n m : BitVec 128) → BitVec 128
+vecLogicResult u size d n m =
+    let op : BitVec 3 = u +++ size in
+    if op == 0 # 3 then n &&& m
+    else if op == 1 # 3 then n &&& ~~~ m
+    else if op == 2 # 3 then n ||| m
+    else if op == 3 # 3 then n ||| ~~~ m
+    else if op == 4 # 3 then n ^^^ m
+    else if op == 5 # 3 then m ^^^ ((m ^^^ n) &&& d)
+    else if op == 6 # 3 then d ^^^ ((d ^^^ n) &&& m)
+    else d ^^^ ((d ^^^ n) &&& ~~~ m)
+
+-- Element `i` of `x`, of `w` bits
+abbrev pub lane : {n : Nat} → BitVec n → (w i : Nat) → BitVec w
+lane x w i = Bits.lane x w i
+
+unfoldable pub setLane : BitVec 128 → Nat → {w : Nat} → BitVec w → BitVec 128
+setLane x i {w} e =
+    (x &&& ~~~ (Bits.zext 128 (Bits.allOnes w) <<< (w * i))) ||| (Bits.zext 128 e <<< (w * i))
+
+unfoldable pub dup : {w : Nat} → BitVec w → BitVec 128
+dup {w} e = List.foldl (λ x i. setLane x i e) (0 # 128) (List.range (128 / w))
+
+-- The sum of the lanes of `w` bits in the low `total` bits of `x`, each extended to `n` bits.
+unfoldable pub sumLanes : (signed : Bool) → BitVec 128 → (total w n : Nat) → BitVec n
+sumLanes signed x total w n =
+    List.foldl
+      (λ sum i. sum + (if signed then Bits.sext n (lane x w i) else Bits.zext n (lane x w i)))
+      (0 # n) (List.range (total / w))
+
+-- The base-2 logarithm of the bytes of an element, and its number, from `imm5`.
+unfoldable pub laneOf : BitVec 5 → Nat × Nat
+laneOf imm5 = let size : Nat = trailingZeros imm5 in (size, Bits.toNat imm5 / 2 ^ (size + 1))
+
+unfoldable pub execVecCopy : (q op : BitVec 1) → BitVec 5 → BitVec 4 → (rn rd : Reg) → Act
+execVecCopy q op imm5 imm4 rn rd =
+    let size : Nat = (laneOf imm5).0 in
+    let i : Nat = (laneOf imm5).1 in
+    let w : Nat = 8 * 2 ^ size in
+    do
+      n ← vec 128 rn
+      if op == 1 # 1
+          then (do setVec rd (setLane (← vec 128 rd) i (lane n w (Bits.toNat imm4 / 2 ^ size))))
+          else if imm4 == 0 # 4 then setVec rd (half q (dup (lane n w i)))
+          else if imm4 == 1 # 4 then (do setVec rd (half q (dup (← reg w rn))))
+          else if imm4 == 3 # 4 then (do setVec rd (setLane (← vec 128 rd) i (← reg w rn)))
+          else if imm4 == 5 # 4 then (sized q λ width. setReg rd (Bits.sext width (lane n w i)))
+          else setReg rd (lane n w i)
+
+-- ## Instructions
+
+-- An offset in words, as branches hold it
+unfoldable pub words : {n : Nat} → BitVec n → BitVec 64
+words imm = Bits.sext 64 (imm +++ 0 # 2)
+
+-- `exec` for an instruction that goes on to the next one.
+unfoldable pub execPlain : Instr → Act
+execPlain (adr page lo hi rd) = do
+  s ← regs
+  if page == 1 # 1
+      then setReg rd ((s.pc &&& ~~~ (0xFFF # 64)) + (Bits.sext 64 (hi +++ lo) <<< 12))
+      else setReg rd (s.pc + Bits.sext 64 (hi +++ lo))
+execPlain (addSubImm sf op s sh imm rn rd) = sized sf λ n. do
+  x ← regSp n rn
+  let r = addSub op x (Bits.zext n imm <<< (if sh == 1 # 1 then 12 else 0))
+  if s == 1 # 1 then (do setReg rd r.0; setFlags r.1) else setRegSp rd r.0
+execPlain (minMaxImm sf opc imm rn rd) = sized sf λ n. do
+  x ← reg n rn
+  setReg rd (minMax opc x (if Bits.bit opc 0 then Bits.zext n imm else Bits.sext n imm))
+execPlain (logicImm sf opc n immr imms rn rd) = sized sf λ w. do
+  x ← reg w rn
+  let r = logic opc x (Bits.zext w (Option.getD (bitmask n immr imms) (0 # 64)))
+  if opc == 3 # 2 then (do setReg rd r; setFlags (logicFlags r)) else setRegSp rd r
+execPlain (moveWide sf opc hw imm rd) = sized sf λ n.
+    let shift : Nat = 16 * Bits.toNat hw in
+    let x : BitVec n = Bits.zext n imm <<< shift in
+    if opc == 0 # 2 then setReg rd (~~~ x)
+    else if opc == 2 # 2 then setReg rd x
+    else do setReg rd (((← reg n rd) &&& ~~~ (0xFFFF # n <<< shift)) ||| x)
+execPlain (bitfield sf opc immr imms rn rd) =
+    sized sf
+      λ n. do setReg rd (moveBits opc (Bits.toNat immr) (Bits.toNat imms) (← reg n rn) (← reg n rd))
+execPlain (extract sf rm imms rn rd) =
+    sized sf λ n. do setReg rd (Bits.zext n (((← reg n rn) +++ (← reg n rm)) >>> Bits.toNat imms))
+execPlain (logicReg sf opc shift inv rm imm rn rd) = sized sf λ n. do
+  y ← reg n rm
+  let m = shiftBy shift y (Bits.toNat imm)
+  x ← reg n rn
+  let r = logic opc x (if inv == 1 # 1 then ~~~ m else m)
+  setReg rd r
+  when (opc == 3 # 2) (setFlags (logicFlags r))
+execPlain (addSubReg sf op s shift rm imm rn rd) = sized sf λ n. do
+  x ← reg n rn
+  y ← reg n rm
+  let r = addSub op x (shiftBy shift y (Bits.toNat imm))
+  setReg rd r.0
+  when (s == 1 # 1) (setFlags r.1)
+execPlain (addSubExt sf op s rm option imm rn rd) = sized sf λ n. do
+  x ← regSp n rn
+  y ← reg 64 rm
+  let r = addSub op x (extend n option y (Bits.toNat imm))
+  if s == 1 # 1 then (do setReg rd r.0; setFlags r.1) else setRegSp rd r.0
+execPlain (addSubCarry sf op s rm rn rd) = sized sf λ n. do
+  y ← reg n rm
+  x ← reg n rn
+  now ← regs
+  let r = addWithCarry x (if op == 1 # 1 then ~~~ y else y) now.flags.c
+  setReg rd r.0
+  when (s == 1 # 1) (setFlags r.1)
+execPlain (condCompare sf op rm cond imm rn nzcv) = sized sf λ n. do
+  now ← regs
+  if holds cond now.flags
+      then (do
+        y ← if imm == 1 # 1 then pure (Bits.zext n rm) else reg n rm
+        x ← reg n rn
+        setFlags (addSub op x y).1)
+      else setFlags (Flags-ofBits nzcv)
+execPlain (condSelect sf op rm cond o2 rn rd) = sized sf λ n. do
+  x ← reg n rn
+  y ← reg n rm
+  now ← regs
+  let z = if op == 1 # 1 then ~~~ y else y
+  setReg rd (if holds cond now.flags then x else if o2 == 1 # 1 then z + 1 # n else z)
+execPlain (unary sf opcode rn rd) = sized sf λ n. do setReg rd (unaryResult opcode (← reg n rn))
+execPlain (binary sf rm opcode rn rd) =
+    sized sf λ n. do setReg rd (binaryResult opcode (← reg n rn) (← reg n rm))
+execPlain (multiply sf op31 rm o0 ra rn rd) =
+    if op31 == 0 # 3
+    then (sized sf λ n. do
+      x ← reg n rn
+      y ← reg n rm
+      a ← reg n ra
+      setReg rd (if o0 == 1 # 1 then a - x * y else a + x * y))
+    else do setReg rd (longMultiply op31 o0 (← reg 64 ra) (← reg 64 rn) (← reg 64 rm))
+execPlain (hint _) = pure tt
+execPlain (barrier crm op2) = request (Req.barrier crm op2)
+execPlain (loadLiteral opc v imm rt) = do
+  s ← regs
+  let a = s.pc + words imm
+  if v == 1 # 1 then transfer Access.load v (4 * 2 ^ Bits.toNat opc) a rt plain
+      else if opc == 0 # 2 then transfer Access.load v 4 a rt plain
+      else if opc == 1 # 2 then transfer Access.load v 8 a rt plain
+      else if opc == 2 # 2 then transfer (Access.loadSigned 64) v 4 a rt plain
+      else pure tt
+execPlain (pair opc v mode l imm rt2 rn rt) =
+    let bytes : Nat =
+      if v == 1 # 1 then 4 * 2 ^ Bits.toNat opc else if opc == 2 # 2 then 8 else 4 in
+    let kind : Access =
+      if l == 0 # 1 then Access.store
+      else if v == 0 # 1 && opc == 1 # 2 then Access.loadSigned 64
+      else Access.load in
+    do
+      b ← base rn false
+      writeback mode rn b (Bits.sext 64 imm * bytes # 64)
+          λ a. do transfer kind v bytes a rt plain; transfer kind v bytes (a + bytes # 64) rt2 plain
+execPlain (memImm9 size v opc imm mode rn rt) =
+    let k : Access × Nat = accessOf size v opc in
+    do
+      b ← base rn (Access-isPrefetch k.0)
+      writeback mode rn b (Bits.sext 64 imm) λ a. transfer k.0 v (2 ^ k.1) a rt plain
+execPlain (memReg size v opc rm option s rn rt) =
+    let k : Access × Nat = accessOf size v opc in
+    do
+      x ← reg 64 rm
+      b ← base rn (Access-isPrefetch k.0)
+      transfer k.0 v (2 ^ k.1) (b + extend 64 option x (if s == 1 # 1 then k.1 else 0)) rt plain
+execPlain (memImm12 size v opc imm rn rt) =
+    let k : Access × Nat = accessOf size v opc in
+    do
+      b ← base rn (Access-isPrefetch k.0)
+      transfer k.0 v (2 ^ k.1) (b + (Bits.zext 64 imm <<< k.1)) rt plain
+execPlain (ordered size l rn rt) =
+    let bytes : Nat = 2 ^ Bits.toNat size in
+    do
+      a ← base rn false
+      together a bytes
+      if l == 1 # 1
+          then transfer Access.load (0 # 1) bytes a rt (record plain { acquire = true })
+          else transfer Access.store (0 # 1) bytes a rt (record plain { release = true })
+execPlain (loadAcquirePc size rn rt) =
+    let bytes : Nat = 2 ^ Bits.toNat size in
+    do
+      a ← base rn false
+      together a bytes
+      transfer Access.load (0 # 1) bytes a rt (record plain { acquire = true; weak = true })
+execPlain (orderedImm9 size opc imm rn rt) =
+    let k : Access × Nat = accessOf size (0 # 1) opc in
+    do
+      b ← base rn false
+      let a = b + Bits.sext 64 imm
+      together a (2 ^ k.1)
+      transfer k.0 (0 # 1) (2 ^ k.1) a rt (
+          if opc == 0 # 2
+          then record plain { release = true }
+          else record plain { acquire = true; weak = true })
+execPlain (atomic size acq rel rs o3 opc rn rt) =
+    let bytes : Nat = 2 ^ Bits.toNat size in
+    do
+      x ← reg (8 * bytes) rs
+      a ← base rn false
+      untagged a
+      together a bytes
+      old ← request (
+          Req.modify a bytes (atomicResult o3 opc x)
+            (record plain { acquire = acq == 1 # 1 && rt != 31 # 5; release = rel == 1 # 1 }))
+      setReg rt old
+execPlain (compareSwap size l rs o0 rn rt) =
+    let bytes : Nat = 2 ^ Bits.toNat size in
+    do
+      expected ← reg (8 * bytes) rs
+      x ← reg (8 * bytes) rt
+      a ← base rn false
+      untagged a
+      together a bytes
+      old ← request (
+          Req.modify a bytes (λ old. if old == expected then x else old)
+            (record plain { acquire = l == 1 # 1; release = o0 == 1 # 1 }))
+      setReg rs old
+execPlain (vecImm q op abc cmode defgh rd) =
+    let imm : BitVec 64 = vecImmediate op cmode (abc +++ defgh) in
+    let both : BitVec 128 = imm +++ imm in
+    do
+      -- ORR and BIC change the register. The others set it.
+      d ← vec 128 rd
+      setVec rd (
+          half q (
+            if Bits.bit cmode 0 && Bits.slice cmode 2 2 != 3 # 2
+            then (if op == 1 # 1 then d &&& ~~~ both else d ||| both)
+            else if op == 1 # 1 && Bits.slice cmode 1 3 != 7 # 3 then ~~~ both
+            else both))
+execPlain (vecLogic q u size rm rn rd) = do
+  setVec rd (half q (vecLogicResult u size (← vec 128 rd) (← vec 128 rn) (← vec 128 rm)))
+execPlain (vecCopy q op imm5 imm4 rn rd) = execVecCopy q op imm5 imm4 rn rd
+execPlain (vecToScalar imm5 rn rd) = do
+  setVec rd (lane (← vec 128 rn) (8 * 2 ^ (laneOf imm5).0) (laneOf imm5).1)
+execPlain (vecCount q rn rd) = do
+  x ← vec 128 rn
+  setVec rd (
+      half q (
+        List.foldl (λ r i. setLane r i (unaryResult (7 # 6) (lane x 8 i))) (0 # 128)
+          (List.range 16)))
+execPlain (vecAcross q u size opcode rn rd) =
+    let w : Nat = 8 * 2 ^ Bits.toNat size in
+    let long : Bool = opcode == 3 # 5 in
+    do
+      x ← vec 128 rn
+      setVec rd (
+          sumLanes (long && u == 0 # 1) x (if q == 1 # 1 then 128 else 64) w
+            (if long then 2 * w else w))
+execPlain (fmovGeneral sf _ top toVec rn rd) =
+    if top == 1 # 1
+    then (if toVec == 1 # 1
+        then (do setVec rd (setLane (← vec 128 rd) 1 (← reg 64 rn)))
+        else do setReg rd (lane (← vec 128 rn) 64 1))
+    else sized sf
+        λ n. if toVec == 1 # 1 then (do setVec rd (← reg n rn)) else do setReg rd (← vec n rn)
+execPlain (fmovReg ftype rn rd) =
+    if ftype == 1 # 2 then (do setVec rd (← vec 64 rn)) else do setVec rd (← vec 32 rn)
+execPlain _ = leave Exit.stuck
+
+-- Puts the address of the next instruction into X30 if `link`.
+unfoldable pub setLink : Bool → Act
+setLink link = do s ← regs; when link (setReg (30 # 5) (s.pc + 4 # 64))
+
+-- What `i` does, at the address in PC.
+unfoldable pub exec : Instr → Act
+exec (branch link imm) = do setLink (link == 1 # 1); jumpBy (words imm)
+exec (branchCond imm _ cond) = do
+  s ← regs
+  jumpBy (if holds cond s.flags then words imm else 4 # 64)
+exec (compareBranch sf op imm rt) =
+    sized sf
+      λ n. do x ← reg n rt; jumpBy (if (x == 0 # n) != (op == 1 # 1) then words imm else 4 # 64)
+exec (testBranch b5 op b40 imm rt) = do
+  x ← reg 64 rt
+  jumpBy (if Bits.bit x (Bits.toNat (b5 +++ b40)) == (op == 1 # 1) then words imm else 4 # 64)
+exec (branchReg opc rn) = do
+  target ← reg 64 rn
+  setLink (opc == 1 # 2)
+  modifyRegs λ s. record s { pc = target }
+exec (svc imm) = leave (Exit.svc imm)
+exec (brk imm) = leave (Exit.brk imm)
+exec i = do execPlain i; next

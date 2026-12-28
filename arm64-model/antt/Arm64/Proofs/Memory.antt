@@ -1,0 +1,185 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- What a read sees of the writes before it.
+from Arm64.Proofs.Numbers use byte_suc, cons_lt, min_eight, mod_twice, quotient, tail_lt
+from Arm64.State use Addr, Memory, Perm, allows, put, read, setByte, write
+from Prim.Native.Nat use min, ◌<◌, ◌≤◌
+use X86.Base.Bits
+from X86.Init use
+    BitVec, Bool, Nat, addBits, addNat, divNat, eqBits, modNat, mulNat, refl, suc, true, zero,
+    if◌then◌else◌, ◌#◌, ◌%◌, ◌&&◌, ◌*◌, ◌+++◌, ◌+◌, ◌/◌, ◌>>>◌, ◌^◌, ◌≡◌, ◌≢◌
+from X86.Proofs.Basics use beq_false_of_ne, beq_self
+use X86.Std.BitVec
+from native.Nat use div-add-mod', div-le_self, lt_of_le_of_lt, mod-eq_of_lt
+from std.Path use ap, ap₂, sym, ◌∙◌
+
+-- ## Addresses
+
+pub plus_plus : (a : Addr) (j k : Nat) → a + j # 64 + k # 64 ≡ a + (j + k) # 64
+unfolding BitVec.add BitVec.ofNat BitVec.toNat
+plus_plus a j k = BitVec.ext _ _ omega
+
+pub plus_zero : (a : Addr) → a + 0 # 64 ≡ a
+unfolding BitVec.add BitVec.ofNat BitVec.toNat
+plus_zero a = BitVec.ext _ _ (omega (BitVec.toNat_lt a))
+
+pub after : (a : Addr) (k : Nat) → a + 1 # 64 + k # 64 ≡ a + suc k # 64
+unfolding BitVec.add BitVec.ofNat BitVec.toNat
+after a k = BitVec.ext _ _ omega
+
+-- `a` is none of the `n` bytes from `b`.
+abbrev pub Outside : Addr → Addr → Nat → Type 0
+Outside a b n = (k : Nat) → k < n → a ≢ b + k # 64
+
+outside_first : {a b : Addr} {n : Nat} → Outside a b (suc n) → a ≢ b
+outside_first {b = b} h e = h 0 omega (e ∙ sym (plus_zero b))
+
+outside_rest : {a b : Addr} {n : Nat} → Outside a b (suc n) → Outside a (b + 1 # 64) n
+outside_rest {b = b} h k hk e = h (suc k) omega (e ∙ after b k)
+
+-- ## Rights
+
+pub perm_write :
+    (n : Nat) (m : Memory) (a : Addr) (v : BitVec (8 * n)) → (write m a n v).perm ≡ m.perm
+unfolding write setByte
+perm_write zero m a v = refl
+perm_write (suc n) m a v = perm_write n _ _ _
+
+pub allows_congr : (m m' : Memory) (p : Perm → Bool) (b : Addr) (k : Nat)
+    → m.perm ≡ m'.perm
+    → allows m p b k ≡ allows m' p b k
+unfolding allows
+allows_congr m m' p b zero e = refl
+allows_congr m m' p b (suc k) e =
+    ap₂ (λ x y. x && y) (ap (λ f. p (f b)) e) (allows_congr m m' p (b + 1 # 64) k e)
+
+pub allows_write :
+    (m : Memory) (a : Addr) (n : Nat) (v : BitVec (8 * n)) (p : Perm → Bool) (b : Addr) (k : Nat)
+    → allows (write m a n v) p b k ≡ allows m p b k
+allows_write m a n v p b k = allows_congr _ _ p b k (perm_write n m a v)
+
+-- `allows` from the right of each byte.
+pub allows_of : (m : Memory) (p : Perm → Bool) (a : Addr) (n : Nat)
+    → ((i : Nat) → i < n → p (m.perm (a + i # 64)) ≡ true)
+    → allows m p a n ≡ true
+unfolding allows
+allows_of m p a zero h = refl
+allows_of m p a (suc n) h =
+    ap₂ (λ x y. x && y) (ap (λ b. p (m.perm b)) (sym (plus_zero a)) ∙ h 0 omega)
+      (allows_of m p (a + 1 # 64) n λ i hi. ap (λ b. p (m.perm b)) (after a i) ∙ h (suc i) omega)
+
+-- ## Contents
+
+byte_setByte : (m : Memory) (a : Addr) (b : BitVec 8) → (setByte m a b).byte a ≡ b
+unfolding setByte put
+byte_setByte m a b = ap (λ c. if c then b else m.byte a) (beq_self a)
+
+-- A write changes no byte outside it.
+pub byte_write_outside : (n : Nat) (m : Memory) (a b : Addr) (v : BitVec (8 * n))
+    → Outside b a n
+    → (write m a n v).byte b ≡ m.byte b
+unfolding write setByte put
+byte_write_outside zero m a b v h = refl
+byte_write_outside (suc n) m a b v h =
+    byte_write_outside n _ (a + 1 # 64) b _ (outside_rest h)
+    ∙ ap (λ c. if c then BitVec.setWidth 8 v else m.byte b) (beq_false_of_ne b a (outside_first h))
+
+toNat_read : (m : Memory) (a : Addr) (n : Nat)
+    → BitVec.toNat (read m a (suc n))
+      ≡ BitVec.toNat (read m (a + 1 # 64) n) * 256 + BitVec.toNat (m.byte a)
+unfolding read BitVec.setWidth BitVec.append BitVec.ofNat BitVec.toNat
+toNat_read m a n =
+    mod_twice n _
+      (cons_lt n _ _ (BitVec.toNat_lt (read m (a + 1 # 64) n)) (BitVec.toNat_lt (m.byte a)))
+
+pub read_congr : (m m' : Memory) (a : Addr) (n : Nat)
+    → ((k : Nat) → k < n → m.byte (a + k # 64) ≡ m'.byte (a + k # 64))
+    → read m a n ≡ read m' a n
+unfolding read
+read_congr m m' a zero h = refl
+read_congr m m' a (suc n) h =
+    ap₂ (λ x y. BitVec.setWidth (8 * suc n) (x +++ y))
+      (read_congr m m' (a + 1 # 64) n
+        λ k hk. ap m.byte (after a k) ∙ h (suc k) omega ∙ ap m'.byte (sym (after a k)))
+      (ap m.byte (sym (plus_zero a)) ∙ h 0 omega ∙ ap m'.byte (plus_zero a))
+
+-- A read sees nothing of a write to other bytes.
+pub read_write_apart : (m : Memory) (a b : Addr) (n k : Nat) (v : BitVec (8 * n))
+    → ((i : Nat) → i < k → Outside (b + i # 64) a n)
+    → read (write m a n v) b k ≡ read m b k
+read_write_apart m a b n k v h =
+    read_congr _ m b k λ i hi. byte_write_outside n m a (b + i # 64) v (h i hi)
+
+-- The rest of `v` after its first byte
+toNat_rest : (n : Nat) (v : BitVec (8 * suc n))
+    → BitVec.toNat (BitVec.setWidth (8 * n) (v >>> 8)) ≡ BitVec.toNat v / 256
+unfolding BitVec.setWidth BitVec.◌>>>◌ BitVec.ofNat BitVec.toNat
+toNat_rest n v =
+    let tail = tail_lt n _ (BitVec.toNat_lt v) in
+    ap (λ k. BitVec.toNat v / 2 ^ k % 2 ^ (8 * suc n) % 2 ^ (8 * n)) (min_eight n)
+    ∙ ap (◌% 2 ^ (8 * n)) (mod-eq_of_lt (lt_of_le_of_lt (div-le_self _ 256) (BitVec.toNat_lt v)))
+    ∙ mod-eq_of_lt tail
+
+toNat_byte : {n : Nat} (v : BitVec n) → BitVec.toNat (BitVec.setWidth 8 v) ≡ BitVec.toNat v % 256
+unfolding BitVec.setWidth BitVec.ofNat BitVec.toNat
+toNat_byte v = refl
+
+empty : (m : Memory) (a : Addr) (v : BitVec (8 * 0)) → read m a 0 ≡ v
+unfolding read
+empty m a v = BitVec.ext _ v (omega (BitVec.toNat_lt v, BitVec.toNat_lt (0 # 0)))
+
+-- A read whose first byte and rest are those of `v`
+join : (m : Memory) (a : Addr) (n : Nat) (v : BitVec (8 * suc n))
+    → m.byte a ≡ BitVec.setWidth 8 v
+    → read m (a + 1 # 64) n ≡ BitVec.setWidth (8 * n) (v >>> 8)
+    → read m a (suc n) ≡ v
+join m a n v first rest = BitVec.ext _ v (
+    toNat_read m a n
+    ∙ ap₂ (λ x y. x * 256 + y) (ap BitVec.toNat rest ∙ toNat_rest n v)
+        (ap BitVec.toNat first ∙ toNat_byte v)
+    ∙ div-add-mod' (BitVec.toNat v) 256)
+
+-- The first of a run of bytes that does not wrap is none of the others.
+first_apart : (a : Addr) (n : Nat) → n < 2 ^ 64 → Outside a (a + 1 # 64) n
+unfolding BitVec.add BitVec.ofNat BitVec.toNat
+first_apart a n small k hk e = omega (small, hk, BitVec.toNat_lt a, ap BitVec.toNat e)
+
+-- A read of the bytes just written gives what was written.
+pub read_write_same : (n : Nat) (m : Memory) (a : Addr) (v : BitVec (8 * n))
+    → n ≤ 2 ^ 64
+    → read (write m a n v) a n ≡ v
+unfolding write
+read_write_same zero m a v small = empty m a v
+read_write_same (suc n) m a v small =
+    join _ a n v
+      (byte_write_outside n _ (a + 1 # 64) a _ (first_apart a n omega) ∙ byte_setByte m a _)
+      (read_write_same n _ _ _ omega)
+
+pub toNat_slice : {n : Nat} (v : BitVec n) (lo len : Nat)
+    → min lo n ≡ lo
+    → BitVec.toNat (Bits.slice v lo len) ≡ BitVec.toNat v / 2 ^ lo % 2 ^ len
+unfolding Bits.slice Bits.zext BitVec.setWidth BitVec.◌>>>◌ BitVec.ofNat BitVec.toNat
+toNat_slice {n} v lo len e =
+    ap (λ k. BitVec.toNat v / 2 ^ k % 2 ^ n % 2 ^ len) e
+    ∙ ap (◌% 2 ^ len) (mod-eq_of_lt (quotient (BitVec.toNat v) lo (BitVec.toNat_lt v)))
+
+slice_first : {n : Nat} (v : BitVec n) → Bits.slice v (8 * 0) 8 ≡ BitVec.setWidth 8 v
+slice_first {n} v = BitVec.ext _ _ (toNat_slice v 0 8 omega ∙ omega ∙ sym (toNat_byte v))
+
+slice_rest : (n : Nat) (v : BitVec (8 * suc n)) (k : Nat)
+    → k < n
+    → Bits.slice v (8 * suc k) 8 ≡ Bits.slice (BitVec.setWidth (8 * n) (v >>> 8)) (8 * k) 8
+slice_rest n v k hk = BitVec.ext _ _ (
+    toNat_slice v (8 * suc k) 8 omega
+    ∙ byte_suc (BitVec.toNat v) k
+    ∙ ap (λ x. x / 2 ^ (8 * k) % 256) (sym (toNat_rest n v))
+    ∙ sym (toNat_slice (BitVec.setWidth (8 * n) (v >>> 8)) (8 * k) 8 omega))
+
+-- A read gives the number whose bytes are in memory.
+pub read_of_bytes : (n : Nat) (m : Memory) (a : Addr) (v : BitVec (8 * n))
+    → ((k : Nat) → k < n → m.byte (a + k # 64) ≡ Bits.slice v (8 * k) 8)
+    → read m a n ≡ v
+read_of_bytes zero m a v h = empty m a v
+read_of_bytes (suc n) m a v h =
+    join m a n v (ap m.byte (sym (plus_zero a)) ∙ h 0 omega ∙ slice_first v) (
+      read_of_bytes n m (a + 1 # 64) _
+        λ k hk. ap m.byte (after a k) ∙ h (suc k) omega ∙ slice_rest n v k hk)

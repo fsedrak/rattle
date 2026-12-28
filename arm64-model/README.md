@@ -1,6 +1,6 @@
 # arm64-model
 
-A formal model of arm64 (AArch64) user code in Lean, for proofs about arm64 binaries: single functions, and whole Mach-O programs of macOS that only write and exit. It is a first counterpart of [`../x86-model`](../x86-model/README.md) and covers much less.
+A formal model of arm64 (AArch64) user code in Lean and in AnTT, for proofs about arm64 binaries: single functions, and whole Mach-O programs of macOS that only write and exit. It is a first counterpart of [`../x86-model`](../x86-model/README.md) and covers much less.
 
 | Path | Contents |
 |---|---|
@@ -8,6 +8,7 @@ A formal model of arm64 (AArch64) user code in Lean, for proofs about arm64 bina
 | `lean/Arm64/MacOS` | Mach-O files, a process with one thread, its system calls, and rules for proofs about it |
 | `lean/Arm64/Proofs` | Theorems about the decoder and memory, and tools for proofs about code |
 | `lean/Example`, `example` | A C function and a whole C program, and the proofs that what clang makes of them is correct |
+| [`antt`](antt/README.md) | The same model and theorems in AnTT |
 | `lean/Run.lean` | `arm64-run`, which runs an executable on the model |
 | `lean/Check.lean`, `test` | The tests against a processor and macOS |
 
@@ -32,7 +33,7 @@ A formal model of arm64 (AArch64) user code in Lean, for proofs about arm64 bina
 
 ## What is proved
 
-All proofs use only Lean's standard axioms. `lean/Example/Check.lean` fails the build otherwise.
+Everything in this table is proved in both versions. The Lean proofs use only Lean's standard axioms (`lean/Example/Check.lean` fails the build otherwise), and the AnTT proofs use none.
 
 | Theorem | Says |
 |---|---|
@@ -64,21 +65,24 @@ The tests ran on one chip, an Apple M5 Pro under macOS, in user mode, one instru
 
 `arm64-check cover` counts how many words of a file of code the model decodes. In the 245,221 words of the Rattle test program for arm64 (`../rattle/bootstrap/apple`), 319 were not modelled, nearly all of them floating-point or vector arithmetic.
 
+`test/antt.sh` compares the two versions of the model, on random instructions and on whole files. [`antt/README.md`](antt/README.md#agreement-with-the-lean-version) says how. The other tests here run the Lean version.
+
 ## Use
 
-Lean comes from [elan](https://github.com/leanprover/elan).
+Lean comes from [elan](https://github.com/leanprover/elan). AnTT is built with `cargo build --release` in [`../antt`](../antt/README.md).
 
 ```
 test/all.sh                                      # all of the below, on an arm64 Mac
 cd lean && lake build                            # checks all proofs, and builds the tools
 ../test/run.sh                                   # 800,000 random cases
 ../test/example.sh                               # compiles the proved examples again and compares
+../test/antt.sh                                  # the AnTT proofs, and that both versions agree
 ../test/programs.sh                              # whole programs, on the Mac and on the model
 .lake/build/bin/arm64-run --steps EXECUTABLE     # runs a file on the model
 ```
 
-To prove a function, copy its words from `xcrun llvm-objdump -d` and follow `lean/Example/Sum.lean`: `step_code` finds the instruction at PC, and `run_instr` works out what it does. For a whole program, write its file with `test/embed.py`, and follow `lean/Example/Hello.lean`: `correct_of_safe` asks for `Safe`, which `Safe.at`, `Safe.write` and `Safe.exit` take apart.
+To prove a function, copy its words from `xcrun llvm-objdump -d` and follow `lean/Example/Sum.lean`: `step_code` finds the instruction at PC, and `run_instr` works out what it does. For a whole program, write its file with `test/embed.py`, and follow `lean/Example/Hello.lean`: `correct_of_safe` asks for `Safe`, which `Safe.at`, `Safe.write` and `Safe.exit` take apart. `test/embed.py` with `--antt` writes the file for AnTT, where `antt/Arm64/Example` has the same two proofs.
 
 ## Not connected to Rattle yet
 
-Rattle's compiler proves its binaries in AnTT against `../x86-model`. This model is in Lean only, and nothing in Rattle uses it.
+Rattle's compiler makes x86-64 programs, and proves them in AnTT against `../x86-model`. [The path to arm64](../rattle/bootstrap/apple/README.md) goes through C and clang and proves nothing, so nothing in Rattle uses this model. The AnTT version is what a proved backend for arm64 could be based on.

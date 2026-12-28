@@ -1,0 +1,521 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- Tools for proofs about code: where it is loaded, one step of it, and runs.
+from Arm64.Decode use decode
+use Arm64.Exec
+from Arm64.Exec use Access, Act, addSub, addWithCarry, holds
+from Arm64.Instr use Instr
+from Arm64.Instr.Instr use
+    addSubImm, addSubReg, adr, branchCond, branchReg, compareBranch, condSelect, logicReg, memImm9,
+    moveWide
+use Arm64.Machine
+from Arm64.Machine use Machine, Result, Steps, Stop, run, runWord, step
+from Arm64.Prog use
+    Exit, Prog, Prog-bind, Req, Sem, leave, modifyRegs, plain, pure, regs, request, ◌>>=◌, ◌>>◌
+from Arm64.Proofs.Memory use plus_plus, plus_zero, toNat_slice
+use Arm64.State
+from Arm64.State use Addr, Flags, Memory, Reg, Regs, allows, put, read
+from Prim.Native.Nat use ◌<◌, ◌≤◌
+use X86.Base.Bits
+from X86.Init use
+    BitVec, Bool, List, Nat, addBits, addNat, divNat, eqBits, eqBool, false, modNat, mulNat, refl,
+    some, subBits, subNat, suc, true, zero, !◌, if◌then◌else◌, ~~~◌, ◌!=◌, ◌#◌, ◌%◌, ◌&&&◌, ◌&&◌,
+    ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<<<◌, ◌==◌, ◌^◌, ◌|||◌, ◌∷◌, ◌≡◌, ◌≢◌
+from X86.Proofs.Basics use beq_false_of_ne, beq_self
+use X86.Std.BitVec
+use X86.Std.List
+from native.Bits use zero-bit_or
+from native.Nat use add-mod, add-zero, mod-eq_of_lt
+from std.Option use none-ne-some
+from std.Path use ap, ap₂, sym, ◌∙◌
+
+pub Steps-trans : {s t u : Machine} → Steps s t → Steps t u → Steps s u
+Steps-trans (Steps.done _) k = k
+Steps-trans (Steps.next first h) k = Steps.next first (Steps-trans h k)
+
+pub Steps-one : {s t : Machine} → step s ≡ Result.ok t → Steps s t
+Steps-one {t = t} h = Steps.next h (Steps.done t)
+
+-- The address of word `i` of code at `entry`.
+unfoldable pub wordAt : Addr → Nat → Addr
+wordAt entry i = entry + (4 * i) # 64
+
+-- Memory holds `code` at `entry`, which may run it and lies where addresses have no tag.
+pub record CodeAt (m : Memory) (entry : Addr) (code : List (BitVec 32)) : Type 0 where
+  pub aligned : BitVec.toNat entry % 4 ≡ 0
+  pub low : BitVec.toNat entry + 4 * List.length code ≤ 2 ^ 56
+  pub words : (i : Nat) (w : BitVec 32) → List.get? code i ≡ some w → read m (wordAt entry i) 4 ≡ w
+  pub rights : (i : Nat) → i < List.length code → allows m (λ p. p.exec) (wordAt entry i) 4 ≡ true
+
+pub get?_lt :
+    {α : Type 0} (l : List α) (i : Nat) (a : α) → List.get? l i ≡ some a → i < List.length l
+get?_lt List.[] i a h = absurd (none-ne-some a h)
+get?_lt (x ∷ l) zero a h = omega
+get?_lt (x ∷ l) (suc i) a h = omega (get?_lt l i a h)
+
+-- What `step` does where nothing stops it
+step_known : (s : Machine) (w : BitVec 32) (i : Instr)
+    → Bits.slice s.regs.pc 0 2 ≡ 0 # 2
+    → Bits.slice s.regs.pc 56 8 ≡ 0 # 8
+    → allows s.mem (λ p. p.exec) s.regs.pc 4 ≡ true
+    → read s.mem s.regs.pc 4 ≡ w
+    → decode w ≡ some i
+    → step s ≡ run s i
+unfolding step runWord BitVec.ofNat BitVec.toNat
+step_known s w i aligned low right word known =
+    (λ j.
+      if aligned j != 0 # 2 then Result.error Stop.pcAlignment
+      else if low j != 0 # 8 then Result.error (Stop.exit Exit.stuck)
+      else if ! (right j) then Result.error Stop.fetchAbort
+      else runWord s (word j) (decode (word j)))
+    ∙ ap (runWord s w) known
+
+toNat_wordAt : (entry : Addr) (i n : Nat)
+    → BitVec.toNat entry + 4 * n ≤ 2 ^ 56
+    → i < n
+    → BitVec.toNat (wordAt entry i) ≡ BitVec.toNat entry + 4 * i
+unfolding wordAt BitVec.add BitVec.ofNat BitVec.toNat
+toNat_wordAt entry i n low h = omega (low, h)
+
+-- A step at word `i` runs the instruction that the word decodes to.
+pub step_code :
+    (s : Machine) (entry : Addr) (code : List (BitVec 32)) (i : Nat) (w : BitVec 32) (instr : Instr)
+    → CodeAt s.mem entry code
+    → s.regs.pc ≡ wordAt entry i
+    → List.get? code i ≡ some w
+    → decode w ≡ some instr
+    → step s ≡ run s instr
+unfolding BitVec.ofNat BitVec.toNat
+step_code s entry code i w instr loaded pc inside known =
+    let h = get?_lt code i w inside in
+    let value = ap BitVec.toNat pc ∙ toNat_wordAt entry i _ loaded.low h in
+    step_known s w instr
+      (BitVec.ext _ _ (toNat_slice s.regs.pc 0 2 refl ∙ low2 _ _ i value loaded.aligned))
+      (BitVec.ext _ _ (toNat_slice s.regs.pc 56 8 refl ∙ high8 _ _ i _ value loaded.low h))
+      (ap (λ a. allows s.mem (λ p. p.exec) a 4) pc ∙ loaded.rights i h)
+      (ap (λ a. read s.mem a 4) pc ∙ loaded.words i w inside) known
+  where
+    low2 : (p e i : Nat) → p ≡ e + 4 * i → e % 4 ≡ 0 → p / 2 ^ 0 % 2 ^ 2 ≡ BitVec.toNat (0 # 2)
+    low2 p e i a b = omega (a, b)
+
+    high8 : (p e i n : Nat)
+        → p ≡ e + 4 * i
+        → e + 4 * n ≤ 2 ^ 56
+        → i < n
+        → p / 2 ^ 56 % 2 ^ 8 ≡ BitVec.toNat (0 # 8)
+    high8 p e i n a b c = omega (a, b, c)
+
+-- ## Sums and differences
+
+minus : (m x y : Nat) → y < m → ((x + (m - 1 - y) % m) % m + 1 % m) % m ≡ (m - y + x) % m
+minus m x y h =
+    ap (λ d. ((x + d) % m + 1 % m) % m) (mod-eq_of_lt omega)
+    ∙ sym (add-mod (x + (m - 1 - y)) 1 m)
+    ∙ ap (◌% m) omega
+
+plus : (m s : Nat) → (s % m + 0 % m) % m ≡ s % m
+plus m s = sym (add-mod s 0 m) ∙ ap (◌% m) (add-zero s)
+
+pub addSub_sub : {n : Nat} (x y : BitVec n) → (addSub (1 # 1) x y).0 ≡ x - y
+unfolding addSub addWithCarry Bits.ofBool BitVec.add BitVec.sub BitVec.~~~◌ BitVec.ofNat
+    BitVec.toNat
+addSub_sub {n} x y =
+    BitVec.ext _ _ (minus (2 ^ n) (BitVec.toNat x) (BitVec.toNat y) (BitVec.toNat_lt y))
+
+pub addSub_add : {n : Nat} (x y : BitVec n) → (addSub (0 # 1) x y).0 ≡ x + y
+unfolding addSub addWithCarry Bits.ofBool BitVec.add BitVec.ofNat BitVec.toNat
+addSub_add {n} x y = BitVec.ext _ _ (plus (2 ^ n) (BitVec.toNat x + BitVec.toNat y))
+
+pub addSub_n :
+    {n : Nat} (op : BitVec 1) (x y : BitVec n) → (addSub op x y).1.n ≡ Bits.msb (addSub op x y).0
+unfolding addSub addWithCarry
+addSub_n op x y = go (op == 1 # 1)
+  where
+    go : (b : Bool)
+        → (if b then addWithCarry x (~~~ y) true else addWithCarry x y false).1.n
+          ≡ Bits.msb (if b then addWithCarry x (~~~ y) true else addWithCarry x y false).0
+    go true = refl
+    go false = refl
+
+pub addSub_z :
+    {n : Nat} (op : BitVec 1) (x y : BitVec n) → (addSub op x y).1.z ≡ ((addSub op x y).0 == 0 # n)
+unfolding addSub addWithCarry
+addSub_z {n} op x y = go (op == 1 # 1)
+  where
+    go : (b : Bool)
+        → (if b then addWithCarry x (~~~ y) true else addWithCarry x y false).1.z
+          ≡ ((if b then addWithCarry x (~~~ y) true else addWithCarry x y false).0 == 0 # n)
+    go true = refl
+    go false = refl
+
+pub holds_ne : (f : Flags) → holds (1 # 4) f ≡ ! f.z
+unfolding holds Bits.slice Bits.bit Bits.zext BitVec.setWidth BitVec.◌>>>◌ BitVec.getLsbD
+    BitVec.ofNat BitVec.toNat
+holds_ne f = refl
+
+pub holds_le : (f : Flags) → holds (13 # 4) f ≡ ! ((f.n == f.v) && ! f.z)
+unfolding holds Bits.slice Bits.bit Bits.zext BitVec.setWidth BitVec.◌>>>◌ BitVec.getLsbD
+    BitVec.ofNat BitVec.toNat
+holds_le f = refl
+
+-- ## Runs of single instructions
+
+-- `s` one instruction on, with `v` written to `r`
+unfoldable pub wrote : Machine → Reg → BitVec 64 → Machine
+wrote s r v = record s { regs = record s.regs { x = put s.regs.x r v; pc = s.regs.pc + 4 # 64 } }
+
+pub wordAt_next :
+    (entry : Addr) (i : Nat) (pc : Addr) → pc ≡ wordAt entry i → pc + 4 # 64 ≡ wordAt entry (suc i)
+unfolding wordAt
+wordAt_next entry i pc e =
+    ap (◌+ 4 # 64) e ∙ plus_plus entry (4 * i) 4 ∙ ap (λ k. entry + k # 64) omega
+
+-- Any state but for the registers, one instruction on
+advance : Memory → Regs → Machine
+advance m r = record { regs = record r { pc = r.pc + 4 # 64 }; mem = m }
+
+written : (s : Machine) (r : Reg) (a v : BitVec 64)
+    → (r == 31 # 5) ≡ false
+    → a ≡ v
+    → advance s.mem (State.set s.regs r a) ≡ wrote s r v
+unfolding advance wrote State.set
+written s r a v nz e =
+    λ j. advance s.mem (if nz j then s.regs else record s.regs { x = put s.regs.x r (e j) })
+
+-- What the operands come to
+self : (x : BitVec 64) → Bits.zext 64 x ≡ x
+unfolding Bits.zext BitVec.setWidth BitVec.ofNat BitVec.toNat
+self x = BitVec.ext _ _ (omega (BitVec.toNat_lt x))
+
+unshifted : (x : BitVec 64) → Bits.zext 64 x <<< 0 ≡ x
+unfolding Bits.zext BitVec.setWidth BitVec.◌<<<◌ BitVec.ofNat BitVec.toNat
+unshifted x = BitVec.ext _ _ (omega (BitVec.toNat_lt x))
+
+or_zero : (x : BitVec 64) → 0 # 64 ||| x ≡ x
+unfolding BitVec.◌|||◌ BitVec.ofNat BitVec.toNat
+or_zero x =
+    BitVec.ext _ _
+      (ap (◌% 2 ^ 64) (zero-bit_or (BitVec.toNat x)) ∙ mod-eq_of_lt (BitVec.toNat_lt x))
+
+get_of : (s : Regs) (r : Reg) → (r == 31 # 5) ≡ false → State.get s r ≡ s.x r
+unfolding State.get
+get_of s r nz j = if nz j then 0 # 64 else s.x r
+
+reg_of : (s : Regs) (r : Reg) → (r == 31 # 5) ≡ false → Bits.zext 64 (State.get s r) ≡ s.x r
+reg_of s r nz = self _ ∙ get_of s r nz
+
+shifted_of :
+    (s : Regs) (r : Reg) → (r == 31 # 5) ≡ false → Bits.zext 64 (State.get s r) <<< 0 ≡ s.x r
+shifted_of s r nz = unshifted _ ∙ get_of s r nz
+
+-- MOVZ of a 64-bit register, and of a 32-bit one
+pub run_movz : (s : Machine) (imm : BitVec 16) (rd : Reg)
+    → (rd == 31 # 5) ≡ false
+    → run s (moveWide (1 # 1) (2 # 2) (0 # 2) imm rd) ≡ Result.ok (wrote s rd (Bits.zext 64 imm))
+unfolding Arm64.Unfold.all advance
+run_movz s imm rd nz =
+    ap Result.ok (written s rd _ _ nz (BitVec.ext _ _ (omega (BitVec.toNat_lt imm))))
+
+pub run_movz32 : (s : Machine) (imm : BitVec 16) (rd : Reg)
+    → (rd == 31 # 5) ≡ false
+    → run s (moveWide (0 # 1) (2 # 2) (0 # 2) imm rd) ≡ Result.ok (wrote s rd (Bits.zext 64 imm))
+unfolding Arm64.Unfold.all advance
+run_movz32 s imm rd nz =
+    ap Result.ok (written s rd _ _ nz (BitVec.ext _ _ (omega (BitVec.toNat_lt imm))))
+
+-- MOV of a register
+pub run_mov : (s : Machine) (rm rd : Reg)
+    → (rm == 31 # 5) ≡ false
+    → (rd == 31 # 5) ≡ false
+    → run s (logicReg (1 # 1) (1 # 2) (0 # 2) (0 # 1) rm (0 # 6) (31 # 5) rd)
+      ≡ Result.ok (wrote s rd (s.regs.x rm))
+unfolding Arm64.Unfold.all advance
+run_mov s rm rd nzm nzd =
+    ap Result.ok (written s rd _ (s.regs.x rm) nzd (self _ ∙ or_zero _ ∙ shifted_of s.regs rm nzm))
+
+-- ADD of registers
+pub run_add : (s : Machine) (rm rn rd : Reg)
+    → (rm == 31 # 5) ≡ false
+    → (rn == 31 # 5) ≡ false
+    → (rd == 31 # 5) ≡ false
+    → run s (addSubReg (1 # 1) (0 # 1) (0 # 1) (0 # 2) rm (0 # 6) rn rd)
+      ≡ Result.ok (wrote s rd (s.regs.x rn + s.regs.x rm))
+unfolding Arm64.Unfold.all advance
+run_add s rm rn rd nzm nzn nzd = ap Result.ok (
+    written s rd _ _ nzd (
+      self _
+      ∙ addSub_add (Bits.zext 64 (State.get s.regs rn)) (Bits.zext 64 (State.get s.regs rm) <<< 0)
+      ∙ ap₂ (λ x y. x + y) (reg_of s.regs rn nzn) (shifted_of s.regs rm nzm)))
+
+-- ADD of a number
+pub run_addImm : (s : Machine) (imm : BitVec 12) (rn rd : Reg)
+    → run s (addSubImm (1 # 1) (0 # 1) (0 # 1) (0 # 1) imm rn rd)
+      ≡ Result.ok (wrote s rd (s.regs.x rn + Bits.zext 64 imm))
+unfolding Arm64.Unfold.all wrote
+run_addImm s imm rn rd =
+    ap (λ v. Result.ok (wrote s rd v))
+      (self _
+        ∙ addSub_add (Bits.zext 64 (s.regs.x rn)) (Bits.zext 64 imm <<< 0)
+        ∙ ap₂ (λ x y. x + y) (self (s.regs.x rn))
+            (ap (◌<<< 0) (sym (self (Bits.zext 64 imm))) ∙ unshifted (Bits.zext 64 imm)))
+
+-- `s` one instruction on, with `a - b` in `r` and the flags of that difference
+unfoldable pub subtracted : Machine → Reg → (a b : BitVec 64) → Machine
+subtracted s r a b = record s {
+  regs = record s.regs {
+    x = put s.regs.x r (a - b);
+    pc = s.regs.pc + 4 # 64;
+    flags = (addSub (1 # 1) a b).1;
+  };
+}
+
+differed : (s : Machine) (r : Reg) (a b a' b' : BitVec 64)
+    → (r == 31 # 5) ≡ false
+    → a ≡ a'
+    → b ≡ b'
+    → advance s.mem (record (State.set s.regs r (Bits.zext 64 (addSub (1 # 1) a b).0)) {
+      flags = (addSub (1 # 1) a b).1;
+    })
+      ≡ subtracted s r a' b'
+unfolding advance subtracted State.set
+differed s r a b a' b' nz ea eb =
+    (λ j.
+      advance s.mem
+        (record (if nz j
+          then s.regs
+          else record s.regs { x = put s.regs.x r (self (addSub (1 # 1) (ea j) (eb j)).0 j) }) {
+            flags = (addSub (1 # 1) (ea j) (eb j)).1;
+          }))
+    ∙ λ j. record s {
+      regs = record s.regs {
+        x = put s.regs.x r (addSub_sub a' b' j);
+        pc = s.regs.pc + 4 # 64;
+        flags = (addSub (1 # 1) a' b').1;
+      };
+    }
+
+-- SUBS of registers and of a number
+pub run_subs : (s : Machine) (rm rn rd : Reg)
+    → (rm == 31 # 5) ≡ false
+    → (rn == 31 # 5) ≡ false
+    → (rd == 31 # 5) ≡ false
+    → run s (addSubReg (1 # 1) (1 # 1) (1 # 1) (0 # 2) rm (0 # 6) rn rd)
+      ≡ Result.ok (subtracted s rd (s.regs.x rn) (s.regs.x rm))
+unfolding Arm64.Unfold.all advance
+run_subs s rm rn rd nzm nzn nzd =
+    ap Result.ok (differed s rd _ _ _ _ nzd (reg_of s.regs rn nzn) (shifted_of s.regs rm nzm))
+
+pub run_subsImm : (s : Machine) (imm : BitVec 12) (rn rd : Reg)
+    → (rd == 31 # 5) ≡ false
+    → run s (addSubImm (1 # 1) (1 # 1) (1 # 1) (0 # 1) imm rn rd)
+      ≡ Result.ok (subtracted s rd (s.regs.x rn) (Bits.zext 64 imm))
+unfolding Arm64.Unfold.all advance
+run_subsImm s imm rn rd nz = ap Result.ok (
+    differed s rd _ _ _ _ nz (self (s.regs.x rn))
+      (ap (◌<<< 0) (sym (self (Bits.zext 64 imm))) ∙ unshifted (Bits.zext 64 imm)))
+
+-- `cmp rn, #0`
+unfoldable pub compared : Machine → BitVec 64 → Machine
+compared s a = record s {
+  regs = record s.regs { pc = s.regs.pc + 4 # 64; flags = (addSub (1 # 1) a (0 # 64)).1 };
+}
+
+pub run_cmpZero : (s : Machine) (rn : Reg)
+    → run s (addSubImm (1 # 1) (1 # 1) (1 # 1) (0 # 1) (0 # 12) rn (31 # 5))
+      ≡ Result.ok (compared s (s.regs.x rn))
+unfolding Arm64.Unfold.all compared
+run_cmpZero s rn = ap (λ a. Result.ok (compared s a)) (self (s.regs.x rn))
+
+-- `s` with the next instruction `offset` bytes on
+unfoldable pub jumped : Machine → BitVec 64 → Machine
+jumped s offset = record s { regs = record s.regs { pc = s.regs.pc + offset } }
+
+pub run_branchCond : (s : Machine) (imm : BitVec 19) (k : BitVec 1) (cond : BitVec 4)
+    → run s (branchCond imm k cond)
+      ≡ Result.ok (jumped s (if holds cond s.regs.flags then Exec.words imm else 4 # 64))
+unfolding Arm64.Unfold.all jumped
+run_branchCond s imm k cond = refl
+
+pub run_cbz : (s : Machine) (imm : BitVec 19) (rt : Reg)
+    → (rt == 31 # 5) ≡ false
+    → run s (compareBranch (1 # 1) (0 # 1) imm rt)
+      ≡ Result.ok (jumped s (if s.regs.x rt == 0 # 64 then Exec.words imm else 4 # 64))
+unfolding Arm64.Unfold.all jumped
+run_cbz s imm rt nz =
+    ap (λ c. Result.ok (jumped s (if c then Exec.words imm else 4 # 64)))
+      (flip _ ∙ ap (◌== 0 # 64) (reg_of s.regs rt nz))
+  where
+    flip : (b : Bool) → (b != false) ≡ b
+    flip true = refl
+    flip false = refl
+
+pub run_ret : (s : Machine)
+    → run s (branchReg (2 # 2) (30 # 5))
+      ≡ Result.ok (record s { regs = record s.regs { pc = s.regs.x (30 # 5) } })
+unfolding Arm64.Unfold.all
+run_ret s = ap (λ a. Result.ok (record s { regs = record s.regs { pc = a } })) (self _)
+
+-- CSINV of X`rd` from X`rn` and -1
+pub run_csinv : (s : Machine) (cond : BitVec 4) (rn rd : Reg)
+    → (rn == 31 # 5) ≡ false
+    → (rd == 31 # 5) ≡ false
+    → run s (condSelect (1 # 1) (1 # 1) (31 # 5) cond (0 # 1) rn rd)
+      ≡ Result.ok (wrote s rd (if holds cond s.regs.flags then s.regs.x rn else Bits.allOnes 64))
+unfolding Arm64.Unfold.all advance
+run_csinv s cond rn rd nzn nzd = ap Result.ok (
+    written s rd _ _ nzd (
+      self _
+      ∙ ap (λ x. if holds cond s.regs.flags then x else Bits.allOnes 64) (reg_of s.regs rn nzn)))
+
+-- ADRP of the page that the code is in
+pub run_adrp : (s : Machine) (rd : Reg)
+    → (rd == 31 # 5) ≡ false
+    → run s (adr (1 # 1) (0 # 2) (0 # 19) rd)
+      ≡ Result.ok (wrote s rd (s.regs.pc &&& ~~~ (0xFFF # 64)))
+unfolding Arm64.Unfold.all advance
+run_adrp s rd nz =
+    ap Result.ok (written s rd _ _ nz (self _ ∙ plus_zero (s.regs.pc &&& ~~~ (0xFFF # 64))))
+
+-- An access to an address without a tag asks memory at once.
+untagged_ok : (a : Addr) → Bits.slice a 56 8 ≡ 0 # 8 → Exec.untagged a ≡ pure tt
+unfolding Exec.untagged BitVec.ofNat BitVec.toNat
+untagged_ok a tag j = if tag j == 0 # 8 then pure tt else leave Exit.stuck
+
+base_ok : (rn : Reg)
+    → (rn == 31 # 5) ≡ false
+    → Exec.base rn false ≡ λ r. Prog.ret (Bits.zext 64 (r.x rn), r)
+unfolding Exec.base Exec.regSp State.getSp ◌>>=◌ Prog-bind pure regs leave
+base_ok rn nz j r =
+    (if nz j && true && Bits.slice (Bits.zext 64 (r.x rn)) 0 4 != 0 # 4
+        then leave Exit.spAlignment
+        else pure (Bits.zext 64 (r.x rn)))
+      r
+
+-- A load of 8 bytes, once its address is known to have no tag
+load_ok : (a a' : Addr) (rt : Reg)
+    → a ≡ a'
+    → Bits.slice a' 56 8 ≡ 0 # 8
+    → Exec.transfer Access.load (0 # 1) 8 a rt plain ≡ λ r.
+        Prog.ask (Req.load a' 8 plain) λ v. Prog.ret (tt, State.set r rt (Bits.zext 64 v))
+unfolding Exec.transfer Exec.loadAt Exec.setReg request ◌>>=◌ Prog-bind modifyRegs pure BitVec.ofNat
+    BitVec.toNat
+load_ok a a' rt e tag = ap (λ b. Exec.transfer Access.load (0 # 1) 8 b rt plain) e ∙ λ j. do
+  x ← (do untagged_ok a' tag j; request (Req.load a' 8 plain))
+  Exec.setReg rt x
+
+-- `s` one instruction on, with `v` written to `r` and then `w` to `q`
+unfoldable pub wrote2 : Machine → (r : Reg) → BitVec 64 → (q : Reg) → BitVec 64 → Machine
+wrote2 s r v q w = record s {
+  regs = record s.regs { x = put (put s.regs.x r v) q w; pc = s.regs.pc + 4 # 64 };
+}
+
+-- `ldr rt, [rn], #offset`
+pub run_ldrPost : (s : Machine) (offset : BitVec 9) (rn rt : Reg)
+    → (rn == 31 # 5) ≡ false
+    → (rt == 31 # 5) ≡ false
+    → Bits.slice (s.regs.x rn) 56 8 ≡ 0 # 8
+    → allows s.mem (λ p. p.read) (s.regs.x rn) 8 ≡ true
+    → run s (memImm9 (3 # 2) (0 # 1) (1 # 2) offset (1 # 2) rn rt)
+      ≡ Result.ok (wrote2 s rt (read s.mem (s.regs.x rn) 8) rn (s.regs.x rn + Bits.sext 64 offset))
+unfolding Arm64.Unfold.all wrote2
+run_ldrPost s offset rn rt nzn nzt tag right =
+    let whole : Sem Addr → (Addr → Act) → Result Machine = λ b t.
+      finish
+        ((do (do a ← b; Exec.writeback (1 # 2) rn a (Bits.sext 64 offset) t); Exec.next) s.regs) in
+    let a : Addr = Bits.zext 64 (s.regs.x rn) in
+    ap (λ b. whole b λ a. Exec.transfer Access.load (0 # 1) 8 a rt plain) (base_ok rn nzn)
+    ∙ ap (λ t. whole (λ r. Prog.ret (Bits.zext 64 (r.x rn), r)) λ _. t)
+        (load_ok a (s.regs.x rn) rt (self _) tag)
+    ∙ λ j. build (
+        if right j
+        then Result.ok ((tt, state (kept j) (moved j)), s.mem)
+        else Result.error (Stop.dataAbort (s.regs.x rn) 8))
+  where
+    build : Result ((Unit {0} × Regs) × Memory) → Result Machine
+    build = Machine.Result-map λ r. record { regs = r.0.1; mem = r.1 }
+
+    finish : Prog (Unit {0} × Regs) → Result Machine
+    finish p = build (Machine.Prog-run s.mem p)
+
+    state : Regs → BitVec 64 → Regs
+    state r w = record r { x = put r.x rn w; pc = r.pc + 4 # 64 }
+
+    kept :
+        State.set s.regs rt (Bits.zext 64 (read s.mem (s.regs.x rn) 8))
+        ≡ record s.regs { x = put s.regs.x rt (read s.mem (s.regs.x rn) 8) }
+    kept j =
+        if nzt j
+        then s.regs
+        else record s.regs { x = put s.regs.x rt (self (read s.mem (s.regs.x rn) 8) j) }
+
+    moved :
+        Bits.zext 64 (Bits.zext 64 (s.regs.x rn) + Bits.sext 64 offset)
+        ≡ s.regs.x rn + Bits.sext 64 offset
+    moved = self _ ∙ ap (◌+ Bits.sext 64 offset) (self (s.regs.x rn))
+
+-- A run from `s` to a state of which `P` holds
+pub record Reaches (s : Machine) (P : Machine → Type 0) : Type 0 where
+  pub last : Machine
+  pub steps : Steps s last
+  pub holds : P last
+
+pub Reaches-after :
+    {s t : Machine} {P : Machine → Type 0} → step s ≡ Result.ok t → Reaches t P → Reaches s P
+Reaches-after e r = record { last = r.last; steps = Steps.next e r.steps; holds = r.holds }
+
+pub Reaches-here : {s : Machine} {P : Machine → Type 0} → P s → Reaches s P
+Reaches-here {s = s} h = record { last = s; steps = Steps.done s; holds = h }
+
+pub Reaches-trans : {s : Machine} {P Q : Machine → Type 0}
+    → Reaches s P
+    → ((t : Machine) → P t → Reaches t Q)
+    → Reaches s Q
+Reaches-trans r f =
+    let q = f r.last r.holds in
+    record { last = q.last; steps = Steps-trans r.steps q.steps; holds = q.holds }
+
+-- A branch from word `i` to word `j`
+pub hop : (entry : Addr) (i j off : Nat) (pc : Addr)
+    → pc ≡ wordAt entry i
+    → (4 * i + off) % 2 ^ 64 ≡ 4 * j
+    → pc + off # 64 ≡ wordAt entry j
+unfolding wordAt BitVec.add BitVec.ofNat BitVec.toNat
+hop entry i j off pc e h = ap (◌+ off # 64) e ∙ BitVec.ext _ _ (omega h)
+
+-- Registers with other numbers
+pub apart : (r q : Reg) → (r == q) ≡ false → r ≢ q
+apart r q h e = absurd (split (sym h ∙ ap (◌== q) e ∙ beq_self q))
+  where
+    split : false ≡ true → ⊥
+    split p = grind
+
+pub put_other :
+    (f : Reg → BitVec 64) (k : Reg) (a : BitVec 64) (r : Reg) → r ≢ k → put f k a r ≡ f r
+unfolding put
+put_other f k a r h = ap (λ c. if c then a else f r) (beq_false_of_ne r k h)
+
+-- The flags of a comparison with zero, which never overflows
+sub_zero : (x : BitVec 64) → x - 0 # 64 ≡ x
+unfolding BitVec.sub BitVec.ofNat BitVec.toNat
+sub_zero x = BitVec.ext _ _ (omega (BitVec.toNat_lt x))
+
+no_overflow : (x : BitVec 64) → (addSub (1 # 1) x (0 # 64)).1.v ≡ false
+unfolding addSub addWithCarry BitVec.toNat Bits.msb BitVec.ofNat Bits.bit
+no_overflow x =
+    ap (λ r. Bits.msb x == Bits.msb (~~~ (0 # 64)) && Bits.msb r != Bits.msb x)
+      (addSub_sub x (0 # 64) ∙ sub_zero x)
+    ∙ never (Bits.msb x == Bits.msb (~~~ (0 # 64))) (Bits.msb x)
+  where
+    never : (a b : Bool) → (a && b != b) ≡ false
+    never true true = refl
+    never true false = refl
+    never false true = refl
+    never false false = refl
+
+-- Whether a signed number is at most zero
+pub holds_leZero : (x : BitVec 64)
+    → holds (13 # 4) (addSub (1 # 1) x (0 # 64)).1 ≡ ! ((Bits.msb x == false) && ! (x == 0 # 64))
+holds_leZero x =
+    let r = addSub_sub x (0 # 64) ∙ sub_zero x in
+    holds_le (addSub (1 # 1) x (0 # 64)).1 ∙ λ j. ! (
+      ((addSub_n (1 # 1) x (0 # 64) ∙ ap Bits.msb r) j == no_overflow x j)
+      && ! ((addSub_z (1 # 1) x (0 # 64) ∙ ap (◌== 0 # 64) r) j))

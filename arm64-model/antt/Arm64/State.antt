@@ -1,0 +1,92 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- The registers that a user program sees, and byte-addressed memory. The register files, which are
+-- vectors of 32 in the Lean version, are functions here.
+from X86.Init use
+    BitVec, Bool, DecidableEq, Nat, addBits, addNat, eqBits, eqBool, mulNat, suc, true, zero,
+    if◌then◌else◌, ◌#◌, ◌&&◌, ◌*◌, ◌+++◌, ◌+◌, ◌==◌, ◌>>>◌
+use X86.Std.BitVec
+
+-- The number of a register, as instructions hold it.
+abbrev pub Reg : Type 0
+Reg = BitVec 5
+
+abbrev pub Addr : Type 0
+Addr = BitVec 64
+
+-- `f` with the value `a` at `k`
+unfoldable pub put : {κ α : Type 0} ⦃eq : DecidableEq κ⦄ → (κ → α) → κ → α → κ → α
+put f k a = λ j. if j == k then a else f j
+
+-- The condition flags.
+pub record Flags : Type 0 where
+  pub n : Bool
+  pub z : Bool
+  pub c : Bool
+  pub v : Bool
+
+-- In the order of the `nzcv` field of an instruction.
+unfoldable pub Flags-ofBits : BitVec 4 → Flags
+Flags-ofBits b = record {
+  n = BitVec.getLsbD b 3;
+  z = BitVec.getLsbD b 2;
+  c = BitVec.getLsbD b 1;
+  v = BitVec.getLsbD b 0;
+}
+
+pub record Regs : Type 0 where
+  -- X0 to X30, and SP at 31. As an operand, 31 is SP or zero, as the instruction says.
+  pub x : Reg → BitVec 64
+  pub v : Reg → BitVec 128
+  pub pc : Addr
+  pub flags : Flags
+
+-- Register `r`, where 31 is zero.
+unfoldable pub get : Regs → Reg → BitVec 64
+get s r = if r == 31 # 5 then 0 # 64 else s.x r
+
+-- Register `r`, where 31 is SP.
+unfoldable pub getSp : Regs → Reg → BitVec 64
+getSp s r = s.x r
+
+-- Writes `r`, where a write to 31 is lost.
+unfoldable pub set : Regs → Reg → BitVec 64 → Regs
+set s r a = if r == 31 # 5 then s else record s { x = put s.x r a }
+
+-- Writes `r`, where 31 is SP.
+unfoldable pub setSp : Regs → Reg → BitVec 64 → Regs
+setSp s r a = record s { x = put s.x r a }
+
+unfoldable pub getV : Regs → Reg → BitVec 128
+getV s r = s.v r
+
+unfoldable pub setV : Regs → Reg → BitVec 128 → Regs
+setV s r a = record s { v = put s.v r a }
+
+-- What a program may do to a byte.
+pub record Perm : Type 0 where
+  pub read : Bool
+  pub write : Bool
+  pub exec : Bool
+
+-- The contents and the rights of each address. A byte with no right is unmapped.
+pub record Memory : Type 0 where
+  pub byte : Addr → BitVec 8
+  pub perm : Addr → Perm
+
+-- The `n` bytes from `a`, little-endian. Addresses wrap around.
+unfoldable pub read : Memory → Addr → (n : Nat) → BitVec (8 * n)
+read m a zero = 0 # 0
+read m a (suc n) = BitVec.setWidth (8 * suc n) (read m (a + 1 # 64) n +++ m.byte a)
+
+unfoldable pub setByte : Memory → Addr → BitVec 8 → Memory
+setByte m a b = record m { byte = put m.byte a b }
+
+unfoldable pub write : Memory → Addr → (n : Nat) → BitVec (8 * n) → Memory
+write m a zero _ = m
+write m a (suc n) v =
+    write (setByte m a (BitVec.setWidth 8 v)) (a + 1 # 64) n (BitVec.setWidth (8 * n) (v >>> 8))
+
+-- Whether each of the `n` bytes from `a` has the right `p`.
+unfoldable pub allows : Memory → (Perm → Bool) → Addr → Nat → Bool
+allows m p a zero = true
+allows m p a (suc n) = p (m.perm a) && allows m p (a + 1 # 64) n

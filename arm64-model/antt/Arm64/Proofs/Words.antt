@@ -1,0 +1,90 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- Arithmetic of 64-bit numbers that do not wrap.
+from Prim.Native.Nat use bit_and, ◌<◌, ◌≤◌
+from X86.Init use
+    BitVec, Bool, Nat, addBits, addNat, divNat, eqBits, eqNat, false, modNat, mulNat, subBits,
+    subNat, suc, true, zero, ~~~◌, ◌#◌, ◌%◌, ◌&&&◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌==◌, ◌^◌, ◌≡◌, ◌≢◌
+from X86.Proofs.Basics use and_left, and_right, beq_false_of_ne, beq_self, by_cases, eq_of_beq
+use X86.Std.BitVec
+use X86.Std.List
+from native.Bits use bit_and-div-two-pow, bit_and-mod-two-pow, bit_and-two-pow-sub-one, bit_and-zero
+from std.Path use ap, sym, ◌∙◌
+
+pub add_comm : (x y : BitVec 64) → x + y ≡ y + x
+unfolding BitVec.add BitVec.ofNat BitVec.toNat
+add_comm x y = BitVec.ext _ _ omega
+
+pub toNat_plus : (a : BitVec 64) (k : Nat)
+    → BitVec.toNat a + k < 2 ^ 64
+    → BitVec.toNat (a + k # 64) ≡ BitVec.toNat a + k
+unfolding BitVec.add BitVec.ofNat BitVec.toNat
+toNat_plus a k h = omega h
+
+pub ofNat_sub : (a b : Nat) → b ≤ a → a < 2 ^ 64 → a # 64 - b # 64 ≡ (a - b) # 64
+unfolding BitVec.sub BitVec.ofNat BitVec.toNat
+ofNat_sub a b h k = BitVec.ext _ _ (omega (h, k))
+
+pub ofNat_ne : (a b : Nat) → a < 2 ^ 64 → b < 2 ^ 64 → a ≢ b → a # 64 ≢ b # 64
+unfolding BitVec.ofNat BitVec.toNat
+ofNat_ne a b ha hb ne e = ne (omega (ha, hb, ap BitVec.toNat e))
+
+pub ofNat_nonzero : (a : Nat) → 0 < a → a < 2 ^ 64 → (a # 64 == 0 # 64) ≡ false
+ofNat_nonzero a h k = beq_false_of_ne _ _ (ofNat_ne a 0 k omega omega)
+
+pub ofNat_plus : (a : BitVec 64) (j k n : Nat) → j + k ≡ n → a + j # 64 + k # 64 ≡ a + n # 64
+unfolding BitVec.add BitVec.ofNat BitVec.toNat
+ofNat_plus a j k n e = BitVec.ext _ _ (omega e)
+
+pub false_true : false ≡ true → ⊥
+false_true p = grind
+
+-- What `List.all` over a range says of each number in it
+all_from : (p : Nat → Bool) (n start k : Nat)
+    → List.all (List.range' start n) p ≡ true
+    → start ≤ k
+    → k < start + n
+    → p k ≡ true
+all_from p zero start k h lo hi = absurd (none start k lo hi)
+  where
+    none : (a b : Nat) → a ≤ b → b < a + 0 → ⊥
+    none a b p q = omega
+all_from p (suc n) start k h lo hi =
+    by_cases (k == start) (λ e. ap p (eq_of_beq k start e) ∙ and_left _ _ h)
+      λ e. all_from p n (suc start) k (and_right _ _ h) (above start k lo (differ start k e)) omega
+  where
+    differ : (a b : Nat) → (b == a) ≡ false → b ≢ a
+    differ a b e q = false_true (sym e ∙ ap (◌== a) q ∙ beq_self a)
+
+    above : (a b : Nat) → a ≤ b → b ≢ a → suc a ≤ b
+    above a b l n = omega
+
+pub all_at : (p : Nat → Bool) (n k : Nat) → List.all (List.range n) p ≡ true → k < n → p k ≡ true
+all_at p n k h lt = all_from p n 0 k h omega (at k n lt)
+  where
+    at : (k n : Nat) → k < n → k < 0 + n
+    at k n h = omega
+
+masked : (p : Nat) → p < 2 ^ 64 → bit_and p (2 ^ 64 - 2 ^ 12) ≡ p / 2 ^ 12 * 2 ^ 12
+masked p h =
+    combine _ _
+      (bit_and-div-two-pow 12 p (2 ^ 64 - 2 ^ 12)
+        ∙ bit_and-two-pow-sub-one 52 (p / 2 ^ 12)
+        ∙ top p h)
+      (bit_and-mod-two-pow 12 p (2 ^ 64 - 2 ^ 12) ∙ bit_and-zero (p % 2 ^ 12))
+  where
+    top : (p : Nat) → p < 2 ^ 64 → p / 2 ^ 12 % 2 ^ 52 ≡ p / 2 ^ 12
+    top p h = omega h
+
+    combine : (x q : Nat) → x / 2 ^ 12 ≡ q → x % 2 ^ 12 ≡ 0 → x ≡ q * 2 ^ 12
+    combine x q a b = omega (a, b)
+
+-- The start of the page of 4096 bytes that an address is in
+pub toNat_page :
+    (a : BitVec 64) → BitVec.toNat (a &&& ~~~ (0xFFF # 64)) ≡ BitVec.toNat a / 2 ^ 12 * 2 ^ 12
+unfolding BitVec.◌&&&◌ BitVec.~~~◌ BitVec.ofNat BitVec.toNat
+toNat_page a =
+    ap (◌% 2 ^ 64) (masked (BitVec.toNat a) (BitVec.toNat_lt a))
+    ∙ below (BitVec.toNat a) (BitVec.toNat_lt a)
+  where
+    below : (p : Nat) → p < 2 ^ 64 → p / 2 ^ 12 * 2 ^ 12 % 2 ^ 64 ≡ p / 2 ^ 12 * 2 ^ 12
+    below p h = omega h

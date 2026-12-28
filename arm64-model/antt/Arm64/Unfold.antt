@@ -1,0 +1,45 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- `unfolding Arm64.Unfold.all` evaluates the model. `../../test/unfold.py` makes this file.
+unfoldable pub all : Unit {0}
+unfolding X86.Std.BitVec.toNat X86.Std.BitVec.ofNat X86.Std.BitVec.ofInt X86.Std.BitVec.allOnes
+    X86.Std.BitVec.add X86.Std.BitVec.sub X86.Std.BitVec.mul X86.Std.BitVec.udiv X86.Std.BitVec.neg
+    X86.Std.BitVec.◌&&&◌ X86.Std.BitVec.◌|||◌ X86.Std.BitVec.◌^^^◌ X86.Std.BitVec.~~~◌
+    X86.Std.BitVec.◌<<<◌ X86.Std.BitVec.◌>>>◌ X86.Std.BitVec.append X86.Std.BitVec.getLsbD
+    X86.Std.BitVec.toInt X86.Std.BitVec.sshiftRight X86.Std.BitVec.setWidth
+    X86.Std.BitVec.signExtend X86.Base.Bits.ofBool X86.Base.Bits.allOnes X86.Base.Bits.bit
+    X86.Base.Bits.msb X86.Base.Bits.toInt X86.Base.Bits.ofInt X86.Base.Bits.ult X86.Base.Bits.ule
+    X86.Base.Bits.slt X86.Base.Bits.sle X86.Base.Bits.sshiftRight X86.Base.Bits.zext
+    X86.Base.Bits.sext X86.Base.Bits.slice X86.Base.Bits.field X86.Base.Bits.lane
+    X86.Base.Bits.ofList X86.Base.Bits.ofLanes Arm64.State.put Arm64.State.Flags-ofBits
+    Arm64.State.get Arm64.State.getSp Arm64.State.set Arm64.State.setSp Arm64.State.getV
+    Arm64.State.setV Arm64.State.read Arm64.State.setByte Arm64.State.write Arm64.State.allows
+    Arm64.Bitmask.bitmask Arm64.Bitmask.bitmaskFor Arm64.Bitmask.copies Arm64.Bitmask.vecImmediate
+    Arm64.Prog.plain Arm64.Prog.Prog-bind Arm64.Prog.pure Arm64.Prog.◌>>=◌ Arm64.Prog.regs
+    Arm64.Prog.modifyRegs Arm64.Prog.leave Arm64.Prog.request Arm64.Encode.encode
+    Arm64.Decode.baseClash Arm64.Decode.memOpValid Arm64.Decode.Instr-valid Arm64.Decode.has
+    Arm64.Decode.classify Arm64.Decode.decode Arm64.Exec.reg Arm64.Exec.regSp Arm64.Exec.setReg
+    Arm64.Exec.setRegSp Arm64.Exec.vec Arm64.Exec.setVec Arm64.Exec.setFlags Arm64.Exec.jumpBy
+    Arm64.Exec.next Arm64.Exec.sized Arm64.Exec.when Arm64.Exec.addWithCarry Arm64.Exec.addSub
+    Arm64.Exec.logicFlags Arm64.Exec.rotateRight Arm64.Exec.shiftBy Arm64.Exec.extend
+    Arm64.Exec.logic Arm64.Exec.minMax Arm64.Exec.holds Arm64.Exec.reversePieces
+    Arm64.Exec.reverseBytesIn Arm64.Exec.leadingZeros Arm64.Exec.trailingZeros
+    Arm64.Exec.unaryResult Arm64.Exec.sdiv Arm64.Exec.binaryResult Arm64.Exec.longMultiply
+    Arm64.Exec.moveBits Arm64.Exec.untagged Arm64.Exec.base Arm64.Exec.together Arm64.Exec.loadAt
+    Arm64.Exec.storeAt Arm64.Exec.Access-isPrefetch Arm64.Exec.transfer Arm64.Exec.accessOf
+    Arm64.Exec.writeback Arm64.Exec.atomicResult Arm64.Exec.half Arm64.Exec.vecLogicResult
+    Arm64.Exec.setLane Arm64.Exec.dup Arm64.Exec.sumLanes Arm64.Exec.laneOf Arm64.Exec.execVecCopy
+    Arm64.Exec.words Arm64.Exec.execPlain Arm64.Exec.setLink Arm64.Exec.exec Arm64.Machine.Prog-run
+    Arm64.Machine.Result-map Arm64.Machine.run Arm64.Machine.runWord Arm64.Machine.step
+    Arm64.Machine.runFor Arm64.MacOS.MachO.number Arm64.MacOS.MachO.u32 Arm64.MacOS.MachO.u64
+    Arm64.MacOS.MachO.testBit Arm64.MacOS.MachO.says Arm64.MacOS.MachO.File-ofNat
+    Arm64.MacOS.MachO.guard Arm64.MacOS.MachO.Perm-is Arm64.MacOS.MachO.parseSegment
+    Arm64.MacOS.MachO.noFixups Arm64.MacOS.MachO.parseCommand Arm64.MacOS.MachO.parseCommands
+    Arm64.MacOS.MachO.ascending Arm64.MacOS.MachO.low Arm64.MacOS.MachO.build
+    Arm64.MacOS.MachO.parse Arm64.MacOS.MachO.segmentAt Arm64.MacOS.MachO.byteIn
+    Arm64.MacOS.MachO.byteAt Arm64.MacOS.Process.plainChoice Arm64.MacOS.Process.bytesAt
+    Arm64.MacOS.Process.withX18 Arm64.MacOS.Process.returned Arm64.MacOS.Process.answered
+    Arm64.MacOS.Process.write Arm64.MacOS.Process.call Arm64.MacOS.Process.continue
+    Arm64.MacOS.Process.step Arm64.Compare.digit Arm64.Compare.pack Arm64.Compare.inside
+    Arm64.Compare.Flags-toNat Arm64.Compare.start Arm64.Compare.Stop-toNat Arm64.Compare.ends
+    Arm64.Compare.goesTo Arm64.Compare.knows
+all = tt

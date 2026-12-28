@@ -1,0 +1,84 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- The word of each instruction. Fields are listed from bit 31 down.
+from Arm64.Instr use Instr
+from Arm64.Instr.Instr use
+    addSubCarry, addSubExt, addSubImm, addSubReg, adr, atomic, barrier, binary, bitfield, branch,
+    branchCond, branchReg, brk, compareBranch, compareSwap, condCompare, condSelect, extract,
+    fmovGeneral, fmovReg, hint, loadAcquirePc, loadLiteral, logicImm, logicReg, memImm12, memImm9,
+    memReg, minMaxImm, moveWide, multiply, ordered, orderedImm9, pair, svc, testBranch, unary,
+    vecAcross, vecCopy, vecCount, vecImm, vecLogic, vecToScalar
+from X86.Init use BitVec, addNat, ◌#◌, ◌+++◌
+
+unfoldable pub encode : Instr → BitVec 32
+encode (adr p lo hi rd) = p +++ lo +++ 0b10000 # 5 +++ hi +++ rd
+encode (addSubImm sf op s sh i rn rd) = sf +++ op +++ s +++ 0b100010 # 6 +++ sh +++ i +++ rn +++ rd
+encode (minMaxImm sf opc i rn rd) = sf +++ 0b00100011100 # 11 +++ opc +++ i +++ rn +++ rd
+encode (logicImm sf opc n r s rn rd) = sf +++ opc +++ 0b100100 # 6 +++ n +++ r +++ s +++ rn +++ rd
+encode (moveWide sf opc hw i rd) = sf +++ opc +++ 0b100101 # 6 +++ hw +++ i +++ rd
+encode (bitfield sf opc r s rn rd) = sf +++ opc +++ 0b100110 # 6 +++ sf +++ r +++ s +++ rn +++ rd
+encode (extract sf rm s rn rd) = sf +++ 0b00100111 # 8 +++ sf +++ 0 # 1 +++ rm +++ s +++ rn +++ rd
+encode (logicReg sf opc sh n rm i rn rd) =
+    sf +++ opc +++ 0b01010 # 5 +++ sh +++ n +++ rm +++ i +++ rn +++ rd
+encode (addSubReg sf op s sh rm i rn rd) =
+    sf +++ op +++ s +++ 0b01011 # 5 +++ sh +++ 0 # 1 +++ rm +++ i +++ rn +++ rd
+encode (addSubExt sf op s rm o i rn rd) =
+    sf +++ op +++ s +++ 0b01011001 # 8 +++ rm +++ o +++ i +++ rn +++ rd
+encode (addSubCarry sf op s rm rn rd) =
+    sf +++ op +++ s +++ 0b11010000 # 8 +++ rm +++ 0 # 6 +++ rn +++ rd
+encode (condCompare sf op rm c i rn f) =
+    sf +++ op +++ 0b111010010 # 9 +++ rm +++ c +++ i +++ 0 # 1 +++ rn +++ 0 # 1 +++ f
+encode (condSelect sf op rm c o2 rn rd) =
+    sf +++ op +++ 0b011010100 # 9 +++ rm +++ c +++ 0 # 1 +++ o2 +++ rn +++ rd
+encode (unary sf o rn rd) = sf +++ 0b101101011000000 # 15 +++ o +++ rn +++ rd
+encode (binary sf rm o rn rd) = sf +++ 0b0011010110 # 10 +++ rm +++ o +++ rn +++ rd
+encode (multiply sf op31 rm o0 ra rn rd) =
+    sf +++ 0b0011011 # 7 +++ op31 +++ rm +++ o0 +++ ra +++ rn +++ rd
+encode (branch l i) = l +++ 0b00101 # 5 +++ i
+encode (branchCond i k c) = 0b01010100 # 8 +++ i +++ k +++ c
+encode (compareBranch sf op i rt) = sf +++ 0b011010 # 6 +++ op +++ i +++ rt
+encode (testBranch b5 op b40 i rt) = b5 +++ 0b011011 # 6 +++ op +++ b40 +++ i +++ rt
+encode (branchReg opc rn) = 0b110101100 # 9 +++ opc +++ 0b11111000000 # 11 +++ rn +++ 0 # 5
+encode (svc i) = 0b11010100000 # 11 +++ i +++ 0b00001 # 5
+encode (brk i) = 0b11010100001 # 11 +++ i +++ 0b00000 # 5
+encode (hint i) = 0b11010101000000110010 # 20 +++ i +++ 0b11111 # 5
+encode (barrier crm op2) = 0b11010101000000110011 # 20 +++ crm +++ op2 +++ 0b11111 # 5
+encode (loadLiteral opc v i rt) = opc +++ 0b011 # 3 +++ v +++ 0b00 # 2 +++ i +++ rt
+encode (pair opc v m l i rt2 rn rt) =
+    opc +++ 0b101 # 3 +++ v +++ 0 # 1 +++ m +++ l +++ i +++ rt2 +++ rn +++ rt
+encode (memImm9 sz v opc i m rn rt) =
+    sz +++ 0b111 # 3 +++ v +++ 0b00 # 2 +++ opc +++ 0 # 1 +++ i +++ m +++ rn +++ rt
+encode (memReg sz v opc rm o s rn rt) =
+    sz
+    +++ 0b111 # 3
+    +++ v
+    +++ 0b00 # 2
+    +++ opc
+    +++ 1 # 1
+    +++ rm
+    +++ o
+    +++ s
+    +++ 0b10 # 2
+    +++ rn
+    +++ rt
+encode (memImm12 sz v opc i rn rt) = sz +++ 0b111 # 3 +++ v +++ 0b01 # 2 +++ opc +++ i +++ rn +++ rt
+encode (ordered sz l rn rt) = sz +++ 0b0010001 # 7 +++ l +++ 0b011111111111 # 12 +++ rn +++ rt
+encode (loadAcquirePc sz rn rt) = sz +++ 0b11100010111111110000 # 20 +++ rn +++ rt
+encode (orderedImm9 sz opc i rn rt) =
+    sz +++ 0b011001 # 6 +++ opc +++ 0 # 1 +++ i +++ 0b00 # 2 +++ rn +++ rt
+encode (atomic sz a r rs o3 opc rn rt) =
+    sz +++ 0b111000 # 6 +++ a +++ r +++ 1 # 1 +++ rs +++ o3 +++ opc +++ 0b00 # 2 +++ rn +++ rt
+encode (compareSwap sz l rs o0 rn rt) =
+    sz +++ 0b0010001 # 7 +++ l +++ 1 # 1 +++ rs +++ o0 +++ 0b11111 # 5 +++ rn +++ rt
+encode (vecImm q op abc cm d rd) =
+    0 # 1 +++ q +++ op +++ 0b0111100000 # 10 +++ abc +++ cm +++ 0b01 # 2 +++ d +++ rd
+encode (vecLogic q u sz rm rn rd) =
+    0 # 1 +++ q +++ u +++ 0b01110 # 5 +++ sz +++ 1 # 1 +++ rm +++ 0b000111 # 6 +++ rn +++ rd
+encode (vecCopy q op i5 i4 rn rd) =
+    0 # 1 +++ q +++ op +++ 0b01110000 # 8 +++ i5 +++ 0 # 1 +++ i4 +++ 1 # 1 +++ rn +++ rd
+encode (vecToScalar i5 rn rd) = 0b01011110000 # 11 +++ i5 +++ 0b000001 # 6 +++ rn +++ rd
+encode (vecCount q rn rd) = 0 # 1 +++ q +++ 0b00111000100000010110 # 20 +++ rn +++ rd
+encode (vecAcross q u sz o rn rd) =
+    0 # 1 +++ q +++ u +++ 0b01110 # 5 +++ sz +++ 0b11000 # 5 +++ o +++ 0b10 # 2 +++ rn +++ rd
+encode (fmovGeneral sf ft top toV rn rd) =
+    sf +++ 0b0011110 # 7 +++ ft +++ 0b10 # 2 +++ top +++ 0b11 # 2 +++ toV +++ 0 # 6 +++ rn +++ rd
+encode (fmovReg ft rn rd) = 0b00011110 # 8 +++ ft +++ 0b100000010000 # 12 +++ rn +++ rd

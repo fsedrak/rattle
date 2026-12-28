@@ -318,12 +318,63 @@ def cover (path : String) : IO UInt32 := do
   for w in missing do IO.eprintln (hex w)
   return 0
 
+/-! ## Cases for the AnTT version -/
+
+def pack (w n : Nat) (f : Nat → BitVec w) : Nat :=
+  (List.range n).foldr (fun i rest => (f i).toNat + 2 ^ w * rest) 0
+
+/-- What `Stop-toNat` of `../antt/Arm64/Compare.antt` gives -/
+def stopNumber : Stop → Nat
+  | .exit .stuck => 1
+  | .exit .spAlignment => 2
+  | .exit (.alignment a) => 3 + 16 * a.toNat
+  | .exit (.svc i) => 4 + 16 * i.toNat
+  | .exit (.brk i) => 5 + 16 * i.toNat
+  | .unmodelled w => 6 + 16 * w.toNat
+  | .dataAbort a n => 7 + 16 * (a.toNat + 2 ^ 64 * n)
+  | .fetchAbort => 8
+  | .pcAlignment => 9
+
+/-- Writes a module that checks `count` cases, and which of `count` times 40 words are modelled. -/
+def antt (seed count : Nat) : IO Unit := do
+  let mut g : Rng := ⟨.ofNat (seed * 1000003 + 12345)⟩
+  IO.println "from Arm64.Compare use ends, goesTo, knows, start\nfrom Arm64.Machine use step
+from X86.Init use refl, true, ◌≡◌"
+  for i in [0:count] do
+    let (c, g') := (Case.random (i + seed)).run g
+    g := g'
+    let args (pc : Nat) (x v : Nat) (flags : Nat) (mem : Nat) (word : String) :=
+      s!"{hex pc}{word} {hex x} {hex v} {flags} {hex mem}"
+    let bytes := pack 8 windowBytes fun k => (c.mem.get! k).toBitVec
+    let s := c.machine i
+    let at_ := args (pcOf i) (pack 64 32 fun r => s.regs.x[r]!) (pack 128 32 fun r => s.regs.v[r]!)
+      s.regs.flags.toBits.toNat bytes s!" {hex c.word.toNat}"
+    let test := match s.step with
+      | .error e => s!"ends (step (start {at_})) {hex (stopNumber e)}"
+      | .ok t => s!"goesTo (step (start {at_})) {args t.regs.pc.toNat
+          (pack 64 32 fun r => t.regs.x[r]!) (pack 128 32 fun r => t.regs.v[r]!)
+          t.regs.flags.toBits.toNat (pack 8 windowBytes fun k => t.mem.byte (.ofNat 64 (window + k))) ""}"
+    IO.println s!"\ncase{i} : ({test}) ≡ true\nunfolding Arm64.Unfold.all\ncase{i} = refl"
+    let mut words := 0
+    let mut known := 0
+    for k in [0:40] do
+      let (r, g') := next64.run g
+      g := g'
+      let (_, mask, val) := classes[(i + k + seed) % classes.size]!
+      let w : BitVec 32 := .ofNat 32 (val ||| (r &&& ~~~mask)).toNat
+      words := words + w.toNat * 2 ^ (32 * k)
+      if (decode w).isSome then known := known + 2 ^ k
+    IO.println s!"\nwords{i} : knows 40 {hex words} {hex known} ≡ true\nunfolding Arm64.Unfold.all\nwords{i} = refl"
+
 def main : List String → IO UInt32
   | ["gen", path, seed, count] => do
     gen path seed.toNat! count.toNat!
     return 0
   | ["check", cases, results] => check cases results
   | ["cover", path] => cover path
+  | ["antt", seed, count] => do
+    antt seed.toNat! count.toNat!
+    return 0
   | _ => do
-    IO.eprintln "usage: arm64-check gen CASES SEED COUNT | check CASES RESULTS | cover CODE"
+    IO.eprintln "usage: arm64-check gen CASES SEED COUNT | check CASES RESULTS | cover CODE | antt SEED COUNT"
     return 2
