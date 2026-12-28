@@ -1,0 +1,288 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The other pieces of code: numbers, loads, and going one of two ways.
+
+use Arm64.Exec
+from Arm64.Instr use Instr
+from Arm64.Machine use Machine, Result, run
+from Arm64.Proofs.Memory use plus_plus
+from Arm64.Proofs.Numbers use split_bits
+from Arm64.Proofs.Run use jumped, run_cbz, run_movz, wordAt, wordAt_next
+from Arm64.State use read
+from Prim.Native.Nat use min, suc, ℕ, ◌%◌, ◌*◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Instructions use Bits16, Bits32, Bits64, Bits8, Width
+from Rattle.assembler.specs.Machine use byte_count, load, wrap
+from RattleArm64.Code use
+    Code, either, in_reach, jump, jump_if_zero, load_code, part, put_number, put_part, size_of
+from RattleArm64.Proofs.Counts use of_movk
+from RattleArm64.Proofs.Instructions use run_b, run_load, run_movk
+from RattleArm64.Proofs.Memory use
+    address_number, allows_all, number_address, read_load, untagged_address
+from RattleArm64.Proofs.Operators use Then, not_none, one
+from RattleArm64.Proofs.Scene use
+    Goes, Lies, Setting, Stands, go_to, length-append, lies_at, lies_first, lies_head, lies_second,
+    lies_tail, register, stands_at
+from RattleMiniProof.Machine.Meaning use AllIn
+use X86.Base.Bits
+from X86.Init use BitVec, addBits, addNat, eqBits, subInt, if◌then◌else◌, ◌#◌, ◌+◌, ◌-◌, ◌<<<◌, ◌==◌
+from X86.Proofs.Basics use beq_false_of_ne
+use X86.Std.BitVec
+from X86.Std.BitVec use toNat, toNat_lt
+use X86.Std.Int
+from X86.Std.List use get?, length
+use X86.Std.Nat
+from native.Bits use two-pow-pos
+from native.Bool use eqb
+from native.Decide use ℕ_discrete
+from native.Nat use mod-lt
+from std.Bool use Bool, cond, false, true
+from std.List use [], ◌++◌, ◌∷◌
+from std.Option use some
+from std.Path use ap, ap₂, refl, sym, ◌∙◌, ◌≡◌
+
+abbrev pub Everything : (s t : Machine) → Type 0
+Everything s t = (q : ℕ) → q < 17 → register t q ≡ register s q
+
+part_small : (k n : ℕ) → toNat (part k n # 16) ≡ part k n
+unfolding BitVec.ofNat BitVec.toNat
+part_small k n = omega
+
+next_part : (k n : ℕ) → n % 2 ^ (16 * k) + part k n * 2 ^ (16 * k) ≡ n % 2 ^ (16 * suc k)
+next_part k n = omega (split_bits n (16 * k) 16, ap (λ e. n % 2 ^ e) (sum k))
+  where
+    sum : (k : ℕ) → 16 + 16 * k ≡ 16 * suc k
+    sum k = omega
+
+index_small : (k : ℕ) → k < 4 → 16 * toNat (k # 2) ≡ 16 * k
+unfolding BitVec.ofNat BitVec.toNat
+index_small k small = omega
+
+-- Branches forward
+positive :
+    (m : ℕ) (x : BitVec m) → Nat.blt (2 * toNat x) (2 ^ m) ≡ true → Bits.sext 64 x ≡ toNat x # 64
+unfolding Bits.sext BitVec.signExtend BitVec.toInt BitVec.ofInt BitVec.ofNat BitVec.toNat
+positive m x small =
+    ap
+      (λ c.
+        BitVec.ofInt 64
+          (if c then Int.Int.ofNat (toNat x) else Int.Int.ofNat (toNat x) - Int.Int.ofNat (2 ^ m)))
+      small
+    ∙ BitVec.ext _ _ omega
+
+forward : (n : ℕ) → n < 2 ^ 18 → Exec.words (n # 19) ≡ (4 * n) # 64
+unfolding Exec.words BitVec.append BitVec.ofNat BitVec.toNat
+forward n small =
+    let four : (n % 2 ^ 19 * 2 ^ 2 + 0) % 2 ^ 21 ≡ 4 * n = omega in
+    positive 21 (BitVec.append (n # 19) (0 # 2)) grind ∙ ap (◌# 64) four
+
+forward26 : (n : ℕ) → n < 2 ^ 18 → Exec.words (n # 26) ≡ (4 * n) # 64
+unfolding Exec.words BitVec.append BitVec.ofNat BitVec.toNat
+forward26 n small =
+    let four : (n % 2 ^ 26 * 2 ^ 2 + 0) % 2 ^ 28 ≡ 4 * n = omega in
+    positive 28 (BitVec.append (n # 26) (0 # 2)) grind ∙ ap (◌# 64) four
+
+ahead : (entry pc : BitVec 64) (i n : ℕ)
+    → pc ≡ wordAt entry i
+    → pc + (4 * n) # 64 ≡ wordAt entry (i + n)
+unfolding wordAt
+ahead entry pc i n at =
+    ap (◌+ (4 * n) # 64) at ∙ plus_plus entry (4 * i) (4 * n) ∙ ap (λ k. entry + k # 64) omega
+
+no_offset : (x : BitVec 64) (k : ℕ) → Bits.zext 64 x + (Bits.zext 64 (0 # 12) <<< k) ≡ x
+unfolding Bits.zext BitVec.setWidth BitVec.◌<<<◌ BitVec.add BitVec.ofNat BitVec.toNat
+no_offset x k = BitVec.ext _ _ let none : 0 * 2 ^ min k 64 ≡ 0 = omega in omega (none, toNat_lt x)
+
+pub bytes_of : (w : Width) → 2 ^ toNat (size_of w # 2) ≡ byte_count w
+unfolding BitVec.ofNat BitVec.toNat
+bytes_of Bits8 = refl
+bytes_of Bits16 = refl
+bytes_of Bits32 = refl
+bytes_of Bits64 = refl
+
+lowest : (n : ℕ) → part 0 n ≡ n % 2 ^ (16 * 1)
+lowest n = omega
+
+first_part : (n : ℕ) {v : BitVec 16} → toNat v ≡ n → toNat (Bits.zext 64 v) ≡ n
+unfolding Bits.zext BitVec.setWidth BitVec.ofNat BitVec.toNat
+first_part n {v} is = omega (is, toNat_lt v)
+
+is_zero : (x : BitVec 64) → toNat x ≡ 0 → (x == 0 # 64) ≡ true
+unfolding BitVec.ofNat BitVec.toNat
+is_zero x none = ap (λ n. Nat.beq n 0) none
+
+not_zero : (x : BitVec 64) → ¬ (toNat x ≡ 0) → (x == 0 # 64) ≡ false
+not_zero x filled =
+    beq_false_of_ne x (0 # 64) λ same. filled (ap toNat same ∙ address_number 0 omega)
+
+widened :
+    (w : Width) (v : BitVec (8 * 2 ^ toNat (size_of w # 2))) → toNat (Bits.zext 64 v) ≡ toNat v
+unfolding Bits.zext BitVec.setWidth BitVec.ofNat BitVec.toNat
+widened Bits8 v = omega (toNat_lt v)
+widened Bits16 v = omega (toNat_lt v)
+widened Bits32 v = omega (toNat_lt v)
+widened Bits64 v = omega (toNat_lt v)
+
+pub count_small : (w : Width) → (0 < byte_count w) × (byte_count w ≤ 8)
+count_small Bits8 = (omega, omega)
+count_small Bits16 = (omega, omega)
+count_small Bits32 = (omega, omega)
+count_small Bits64 = (omega, omega)
+
+near_enough : (code : Code) → in_reach code ≡ true → length code < 2 ^ 17
+near_enough code near = grind
+
+mod _ {P : Machine → Type 0} (at : Setting) {bytes : ℕ → ℕ} where
+  runs_part : (k n d : ℕ) {i : ℕ} {s : Machine}
+      → d < 16
+      → 0 < k
+      → k < 4
+      → Stands at i bytes s
+      → register s d ≡ n % 2 ^ (16 * k)
+      → Lies at.code i (put_part d k n)
+      → Then P at (i + length (put_part d k n)) bytes d (n % 2 ^ (16 * suc k)) s
+      → Goes P s
+  unfolding put_part
+  runs_part k n d {i} {s} small filled few it so_far lies rest =
+      go (eqb (part k n) 0) refl lies rest
+    where
+      go : (b : Bool)
+          → eqb (part k n) 0 ≡ b
+          → Lies at.code i
+              (cond b [] [ Instr.moveWide (1 # 1) (3 # 2) (k # 2) (part k n # 16) (d # 5) ])
+          → Then P at
+              (i
+                + length
+                    (cond b [] [ Instr.moveWide (1 # 1) (3 # 2) (k # 2) (part k n # 16) (d # 5) ]))
+              bytes d
+              (n % 2 ^ (16 * suc k))
+              s
+          → Goes P s
+      go true none lies rest =
+          let nothing : part k n ≡ 0 = grind in
+          rest s (stands_at at omega it)
+            (so_far ∙ omega (next_part k n, ap (◌* 2 ^ (16 * k)) nothing)) λ q below. refl
+      go false _ lies rest =
+          one at d small it (lies_head lies)
+            (run_movk s (k # 2) (part k n # 16) (d # 5) (not_none d omega))
+            (of_movk (s.regs.x (d # 5)) (part k n # 16) (k # 2) (16 * k) (index_small k few)
+                (omega (so_far, mod-lt n (two-pow-pos (16 * k))))
+              ∙ ap₂ (λ a b. a + b * 2 ^ (16 * k)) so_far (part_small k n)
+              ∙ next_part k n)
+            rest
+
+  pub runs_number : (d n : ℕ) {i : ℕ} {s : Machine}
+      → d < 16
+      → Stands at i bytes s
+      → Lies at.code i (put_number d n)
+      → Then P at (i + length (put_number d n)) bytes d (wrap n) s
+      → Goes P s
+  unfolding put_number
+  runs_number d n {i} {s} small it lies rest =
+      let l1 = lies_tail lies in
+      let l23 = lies_second l1 in
+      one at d small it (lies_head lies) (run_movz s (part 0 n # 16) (d # 5) (not_none d omega))
+        (first_part (part 0 n) (part_small 0 n))
+        λ t it1 v1 k1.
+          runs_part 1 n d small omega omega (stands_at at omega it1) (v1 ∙ lowest n) (lies_first l1)
+            λ t2 it2 v2 k2.
+              runs_part 2 n d small omega omega it2 v2 (lies_first l23) λ t3 it3 v3 k3.
+                runs_part 3 n d small omega omega it3 v3 (lies_second l23) λ t4 it4 v4 k4.
+                  rest t4
+                    (stands_at at
+                      (omega (length-append (put_part d 1 n) (put_part d 2 n ++ put_part d 3 n),
+                        length-append (put_part d 2 n) (put_part d 3 n)))
+                      it4)
+                    v4 λ q below. k4 q below ∙ k3 q below ∙ k2 q below ∙ k1 q below
+
+  pub runs_load : (w : Width) (d : ℕ) {i : ℕ} {s : Machine}
+      → d < 16
+      → Stands at i bytes s
+      → get? at.code i ≡ some (load_code w d d 0)
+      → AllIn at.rights.may_read (register s d) (byte_count w)
+      → Then P at (i + 1) bytes d (load (byte_count w) (register s d) bytes) s
+      → Goes P s
+  runs_load w d {i} {s} small it found may rest =
+      let a = register s d in
+      let x = s.regs.x (d # 5) in
+      let count = count_small w in
+      let can : (k : ℕ)
+          → k < byte_count w
+          → (a + k < 2 ^ 56) × ((at.perm ((a + k) # 64)).read ≡ true) =
+        λ k less. at.reads (a + k) (may (a + k) omega omega) in
+      one at d small it found
+        (run_load s (size_of w # 2) (0 # 12) (d # 5) (d # 5) (a # 64) (not_none d omega)
+          (not_none d omega) (no_offset x (toNat (size_of w # 2)) ∙ sym (number_address x))
+          (untagged_address a (omega (can 0 omega).0))
+          (allows_all s.mem (λ p. p.read) a (2 ^ toNat (size_of w # 2))
+            λ k less.
+              ap (λ f. (f ((a + k) # 64)).read) it.perms ∙ (can k (omega (less, bytes_of w))).1))
+        (widened w (read s.mem (a # 64) (2 ^ toNat (size_of w # 2)))
+          ∙ read_load (2 ^ toNat (size_of w # 2)) a s.mem bytes it.has
+              (omega (bytes_of w, count.1, (can 0 omega).0))
+          ∙ ap (λ n. load n a bytes) (bytes_of w))
+        rest
+
+  -- Code that goes one of two ways. `rest` is for where each way starts.
+  pub runs_either : (r : ℕ) (first second : Code) {i : ℕ} {s : Machine}
+      → r < 16
+      → Stands at i bytes s
+      → Lies at.code i (either r first second)
+      → in_reach first ≡ true
+      → (¬ (register s r ≡ 0)
+          → (t : Machine) → Stands at (i + 1) bytes t
+          → Everything s t
+          → Lies at.code (i + 1) first
+          → Goes P t)
+      → (register s r ≡ 0
+          → (t : Machine) → Stands at (i + 2 + length first) bytes t
+          → Everything s t
+          → Lies at.code (i + 2 + length first) second
+          → Goes P t)
+      → Goes P s
+  unfolding either
+  runs_either r first second {i} {s} small it lies near one_way other =
+      let n = suc (suc (length first)) in
+      let small_n : n < 2 ^ 18 = omega (near_enough first near) in
+      let x = s.regs.x (r # 5) in
+      let goes : (c : Bool)
+          → (x == 0 # 64) ≡ c
+          → run s (jump_if_zero r (suc (length first)))
+            ≡ Result.ok (jumped s (if c then (4 * n) # 64 else 4 # 64)) =
+        λ c test. run_cbz s (n # 19) (r # 5) (not_none r omega) ∙ λ j.
+        Result.ok (jumped s (if test j then forward n small_n j else 4 # 64)) in
+      elim (ℕ_discrete (register s r) 0) [
+        | yes none ↦
+            go_to at (i + n) it (lies_head lies) (goes true (is_zero x none))
+              (ahead at.entry s.regs.pc i n it.place)
+              λ t it' same.
+                let l2 = lies_tail (lies_second (lies_tail lies)) in
+                other none t (stands_at at omega it') same (lies_at omega l2)
+        | no filled ↦
+            go_to at (suc i) it (lies_head lies) (goes false (not_zero x filled))
+              (wordAt_next at.entry i s.regs.pc it.place)
+              λ t it' same.
+                one_way filled t (stands_at at omega it') same
+                  (lies_at omega (lies_first (lies_tail lies)))
+      ]
+
+  -- The end of the first way
+  pub runs_over : (r : ℕ) (first second : Code) {i : ℕ} {s : Machine}
+      → Stands at (i + 1 + length first) bytes s
+      → Lies at.code i (either r first second)
+      → in_reach second ≡ true
+      → ((t : Machine)
+          → Stands at (i + length (either r first second)) bytes t
+          → Everything s t
+          → Goes P t)
+      → Goes P s
+  unfolding either
+  runs_over r first second {i} {s} it lies near rest =
+      let k = suc i + length first in
+      let n = suc (length second) in
+      let small_n : n < 2 ^ 18 = omega (near_enough second near) in
+      go_to at (k + n) (stands_at at omega it) (lies_head (lies_second (lies_tail lies)))
+        (run_b s (n # 26) ∙ ap (λ o. Result.ok (jumped s o)) (forward26 n small_n))
+        (ahead at.entry s.regs.pc k n (it.place ∙ ap (wordAt at.entry) omega))
+        λ t it' same.
+          rest t (stands_at at (omega (length-append first (jump (length second) ∷ second))) it')
+            same

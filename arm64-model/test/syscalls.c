@@ -76,6 +76,7 @@ int main(int argc, char **argv) {
   unlink(path);
   if (pipe(ends) || pipe(broken) || null < 0 || file < 0) { perror("setup"); return 2; }
   close(broken[0]);
+  fcntl(ends[0], F_SETFL, O_NONBLOCK);  // it may be empty when it is drained
   fcntl(ends[1], F_SETFL, O_NONBLOCK);
   int targets[] = { null, file, ends[1], broken[1], 9999, -1 };
   int bad = 0, errors = 0, partial = 0, x1 = 0, x18 = 0, nzv = 0;
@@ -96,7 +97,6 @@ int main(int argc, char **argv) {
     if (fd == ends[1] && arc4random_uniform(3) == 0) {
       static char drain[65536];
       (void)!read(ends[0], drain, 1 + arc4random_uniform(sizeof drain));
-      fcntl(ends[0], F_SETFL, O_NONBLOCK);
     }
     stage = 0;
     __builtin_debugtrap();

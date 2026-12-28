@@ -1,0 +1,237 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The numbers that the model's operations on bit vectors give, as `RattleMiniProof.Machine.Meaning`
+-- writes them.
+
+from Arm64.Exec use addSub, addWithCarry, binaryResult, holds, shiftBy
+from Arm64.Proofs.Run use addSub_n, addSub_sub, addSub_z, holds_ne
+use Arm64.State
+from Prim.Native.Nat use bit_and, bit_or, bit_xor, min, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Machine use bit, flip_sign, negate, signed_shr, wrap
+use X86.Base.Bits
+from X86.Init use
+    BitVec, addBits, divBits, eqBits, eqBool, eqNat, mulBits, subBits, if◌then◌else◌, ~~~◌, ◌!=◌,
+    ◌#◌, ◌&&&◌, ◌<<<◌, ◌==◌, ◌^^^◌, ◌|||◌
+use X86.Std.BitVec
+from X86.Std.BitVec use toNat, toNat_lt
+use X86.Std.Nat
+from native.Bits use bit_and-le_left, bit_or-lt-two-pow, bit_xor-lt-two-pow
+from native.Bool use eqb, leb, ltb
+from native.Nat use div-add-mod', div-le_self, lt_of_le_of_lt, mod-eq_of_lt, mul-le-mul
+from std.Bool use Bool, cond, false, not, true, ◌&&◌
+from std.Path use ap, ap₂, refl, ◌∙◌, ◌≡◌
+
+-- ---- Numbers alone
+
+product_below : (a b : ℕ) → a < 2 ^ 64 → b < 2 ^ 64 → a * b < 2 ^ 128
+product_below a b small small' =
+    let most : ℕ = 2 ^ 64 - 1 in
+    let bound : a * b ≤ most * most =
+      mul-le-mul {n₂ = most} {m₂ = most} (omega small) (omega small') in
+    omega bound
+
+high_half : (a b : ℕ)
+    → a < 2 ^ 64
+    → b < 2 ^ 64
+    → a % 2 ^ 128 * (b % 2 ^ 128) % 2 ^ 128 / 2 ^ 64 % 2 ^ 128 % 2 ^ 64 ≡ a * b / 2 ^ 64
+high_half a b small small' =
+    let same : a % 2 ^ 128 ≡ a = omega in
+    let same' : b % 2 ^ 128 ≡ b = omega in rw (same, same') (omega (product_below a b small small'))
+
+quotient_below : (a b : ℕ) → a < 2 ^ 64 → a / b % 2 ^ 64 ≡ a / b
+quotient_below a b small = mod-eq_of_lt (lt_of_le_of_lt (div-le_self a b) small)
+
+left_over : (a b : ℕ) → a < 2 ^ 64 → (2 ^ 64 - a / b * b % 2 ^ 64 + a) % 2 ^ 64 ≡ a % b
+left_over a b small = omega (div-add-mod' a b, small)
+
+shift_amount : (k : ℕ) → min (k % 64) 64 ≡ k % 64
+shift_amount k = omega
+
+is_set : (n : ℕ) → Nat.beq (n % 2) 1 ≡ eqb (n % 2) 1
+is_set n = grind
+
+sign_bit : (a : ℕ) → a < 2 ^ 64 → (a / 2 ^ 63 % 2 ^ 64 % 2 == 1) ≡ leb (2 ^ 63) a
+sign_bit a small = grind
+
+no_borrow : (a b : ℕ)
+    → a < 2 ^ 64
+    → b < 2 ^ 64
+    → (((a % 2 ^ 65 + (2 ^ 64 - 1 - b) % 2 ^ 64 % 2 ^ 65) % 2 ^ 65 + 1 % 2 ^ 65)
+          % 2 ^ 65
+          / 2 ^ 64
+          % 2 ^ 65
+          % 2
+        == 1)
+      ≡ leb b a
+no_borrow a b small small' = grind
+
+no_difference : (a b : ℕ) → a < 2 ^ 64 → b < 2 ^ 64 → ((2 ^ 64 - b + a) % 2 ^ 64 == 0) ≡ eqb a b
+no_difference a b small small' = grind
+
+not_below : (a b : ℕ) → leb b a ≡ not (ltb a b)
+not_below a b = grind
+
+abbrev overflows : (x not_y difference : Bool) → Bool
+overflows x not_y difference = x == not_y && difference != x
+
+not_less : (a b : ℕ)
+    → a < 2 ^ 64
+    → b < 2 ^ 64
+    → (leb (2 ^ 63) ((2 ^ 64 - b + a) % 2 ^ 64)
+        == overflows
+            (leb (2 ^ 63) a)
+            (leb (2 ^ 63) ((2 ^ 64 - 1 - b) % 2 ^ 64))
+            (leb (2 ^ 63) ((2 ^ 64 - b + a) % 2 ^ 64)))
+      ≡ not (ltb (flip_sign a) (flip_sign b))
+not_less a b small small' = grind
+
+one_if_not : {holding test : Bool}
+    → holding ≡ not test
+    → toNat (if holding then 0 # 64 else 1 # 64) ≡ bit test
+unfolding toNat BitVec.ofNat
+one_if_not {test = true} e = ap (λ c. toNat (if c then 0 # 64 else 1 # 64)) e
+one_if_not {test = false} e = ap (λ c. toNat (if c then 0 # 64 else 1 # 64)) e
+
+holds_hs : (f : State.Flags) → holds (2 # 4) f ≡ f.c
+unfolding holds Bits.slice Bits.bit Bits.zext BitVec.setWidth BitVec.◌>>>◌ BitVec.getLsbD
+    BitVec.ofNat BitVec.toNat
+holds_hs f = refl
+
+holds_ge : (f : State.Flags) → holds (10 # 4) f ≡ (f.n == f.v)
+unfolding holds Bits.slice Bits.bit Bits.zext BitVec.setWidth BitVec.◌>>>◌ BitVec.getLsbD
+    BitVec.ofNat BitVec.toNat
+holds_ge f = refl
+
+signed_shift : (negative : Bool) (x : BitVec 64) (k : ℕ)
+    → k < 64
+    → let a = toNat x in
+      toNat (if negative then ~~~ (BitVec.◌>>>◌ (~~~ x) k) else BitVec.◌>>>◌ x k)
+      ≡ cond negative (2 ^ 64 - 1 - (2 ^ 64 - 1 - a) / 2 ^ k) (a / 2 ^ k)
+unfolding toNat BitVec.ofNat BitVec.~~~◌ BitVec.◌>>>◌
+signed_shift true x k inside =
+    let a = toNat x in
+    let small = toNat_lt x in
+    let amount : min k 64 ≡ k = omega in
+    let same : (2 ^ 64 - 1 - a) % 2 ^ 64 ≡ 2 ^ 64 - 1 - a = omega in
+    rw (amount, same, quotient_below (2 ^ 64 - 1 - a) (2 ^ k) omega) omega
+signed_shift false x k inside =
+    let amount : min k 64 ≡ k = omega in rw amount (quotient_below (toNat x) (2 ^ k) (toNat_lt x))
+
+pub of_sshift :
+    (x : BitVec 64) (k : ℕ) → k < 64 → toNat (Bits.sshiftRight x k) ≡ signed_shr (toNat x) k
+unfolding Bits.sshiftRight BitVec.sshiftRight BitVec.getLsbD BitVec.◌>>>◌ BitVec.~~~◌ BitVec.ofNat
+    toNat signed_shr
+of_sshift x k inside =
+    ap (λ c. toNat (if c then ~~~ (BitVec.◌>>>◌ (~~~ x) k) else BitVec.◌>>>◌ x k))
+      (sign_bit (toNat x) (toNat_lt x))
+    ∙ signed_shift (leb (2 ^ 63) (toNat x)) x k inside
+
+mod _ (x y : BitVec 64) where
+  pub of_add : toNat (BitVec.add x y) ≡ wrap (toNat x + toNat y)
+  unfolding BitVec.add BitVec.ofNat toNat
+  of_add = refl
+
+  pub of_sub : toNat (BitVec.sub x y) ≡ wrap (toNat x + negate (toNat y))
+  unfolding BitVec.sub BitVec.ofNat toNat
+  of_sub = omega (toNat_lt y)
+
+  pub of_mul : toNat (BitVec.add (0 # 64) (BitVec.mul x y)) ≡ wrap (toNat x * toNat y)
+  unfolding BitVec.add BitVec.mul BitVec.ofNat toNat
+  of_mul = omega
+
+  pub of_and : toNat (x &&& y) ≡ bit_and (toNat x) (toNat y)
+  unfolding BitVec.◌&&&◌ BitVec.ofNat toNat
+  of_and = mod-eq_of_lt (omega (bit_and-le_left (toNat x) (toNat y), toNat_lt x))
+
+  pub of_or : toNat (x ||| y) ≡ bit_or (toNat x) (toNat y)
+  unfolding BitVec.◌|||◌ BitVec.ofNat toNat
+  of_or = mod-eq_of_lt (bit_or-lt-two-pow 64 _ _ (toNat_lt x) (toNat_lt y))
+
+  pub of_xor : toNat (x ^^^ y) ≡ bit_xor (toNat x) (toNat y)
+  unfolding BitVec.◌^^^◌ BitVec.ofNat toNat
+  of_xor = mod-eq_of_lt (bit_xor-lt-two-pow 64 _ _ (toNat_lt x) (toNat_lt y))
+
+  pub of_high :
+      toNat (Bits.slice (BitVec.mul (Bits.zext 128 x) (Bits.zext 128 y)) 64 64)
+      ≡ toNat x * toNat y / 2 ^ 64
+  unfolding BitVec.mul Bits.slice Bits.zext BitVec.setWidth BitVec.◌>>>◌ BitVec.ofNat toNat
+  of_high = high_half (toNat x) (toNat y) (toNat_lt x) (toNat_lt y)
+
+  pub of_divide : 0 < toNat y → toNat (binaryResult (2 # 6) x y) ≡ toNat x / toNat y
+  unfolding binaryResult BitVec.udiv BitVec.ofNat toNat
+  of_divide some =
+      let is_some : Nat.beq (toNat y) 0 ≡ false = grind in
+      (λ j. toNat (if is_some j then 0 # 64 else BitVec.udiv x y))
+      ∙ quotient_below (toNat x) (toNat y) (toNat_lt x)
+
+  pub of_remainder :
+      0 < toNat y
+      → toNat (BitVec.sub x (BitVec.mul (binaryResult (2 # 6) x y) y)) ≡ toNat x % toNat y
+  unfolding BitVec.sub BitVec.mul BitVec.ofNat toNat
+  of_remainder some = rw (of_divide some) (left_over (toNat x) (toNat y) (toNat_lt x))
+
+  pub of_shift_left : toNat (binaryResult (8 # 6) x y) ≡ wrap (toNat x * 2 ^ (toNat y % 64))
+  unfolding binaryResult shiftBy Bits.ule Bits.zext BitVec.setWidth BitVec.◌<<<◌ BitVec.ofNat toNat
+  of_shift_left = ap (λ k. toNat x * 2 ^ k % 2 ^ 64) (shift_amount (toNat y))
+
+  pub of_shift_right : toNat (binaryResult (9 # 6) x y) ≡ toNat x / 2 ^ (toNat y % 64)
+  unfolding binaryResult shiftBy Bits.ule Bits.zext BitVec.setWidth BitVec.◌>>>◌ BitVec.ofNat toNat
+  of_shift_right =
+      ap (λ k. toNat x / 2 ^ k % 2 ^ 64) (shift_amount (toNat y))
+      ∙ quotient_below (toNat x) (2 ^ (toNat y % 64)) (toNat_lt x)
+
+  pub of_shift_right_signed :
+      toNat (binaryResult (10 # 6) x y) ≡ signed_shr (toNat x) (toNat y % 64)
+  unfolding binaryResult shiftBy Bits.ule Bits.zext BitVec.setWidth BitVec.ofNat toNat
+  of_shift_right_signed = of_sshift x (toNat y % 64) omega
+
+  -- The flags of `x - y`
+  carry_of : (addSub (1 # 1) x y).1.c ≡ leb (toNat y) (toNat x)
+  unfolding addSub addWithCarry Bits.bit BitVec.getLsbD Bits.zext BitVec.setWidth BitVec.◌>>>◌
+      BitVec.add Bits.ofBool BitVec.~~~◌ BitVec.ofNat toNat
+  carry_of = no_borrow (toNat x) (toNat y) (toNat_lt x) (toNat_lt y)
+
+  zero_of : (addSub (1 # 1) x y).1.z ≡ eqb (toNat x) (toNat y)
+  unfolding BitVec.sub BitVec.ofNat toNat
+  zero_of =
+      addSub_z (1 # 1) x y
+      ∙ ap (◌== 0 # 64) (addSub_sub x y)
+      ∙ no_difference (toNat x) (toNat y) (toNat_lt x) (toNat_lt y)
+
+  top_of : (z : BitVec 64) → Bits.msb z ≡ leb (2 ^ 63) (toNat z)
+  unfolding Bits.msb Bits.bit BitVec.getLsbD BitVec.◌>>>◌ BitVec.ofNat toNat
+  top_of z = sign_bit (toNat z) (toNat_lt z)
+
+  negative_of : (addSub (1 # 1) x y).1.n ≡ leb (2 ^ 63) ((2 ^ 64 - toNat y + toNat x) % 2 ^ 64)
+  unfolding BitVec.sub BitVec.ofNat toNat
+  negative_of = addSub_n (1 # 1) x y ∙ ap Bits.msb (addSub_sub x y) ∙ top_of (BitVec.sub x y)
+
+  overflow_of :
+      (addSub (1 # 1) x y).1.v
+      ≡ overflows
+          (leb (2 ^ 63) (toNat x))
+          (leb (2 ^ 63) ((2 ^ 64 - 1 - toNat y) % 2 ^ 64))
+          (leb (2 ^ 63) ((2 ^ 64 - toNat y + toNat x) % 2 ^ 64))
+  unfolding addSub addWithCarry BitVec.sub BitVec.~~~◌ BitVec.ofNat toNat
+  overflow_of =
+      ap (λ r. overflows (Bits.msb x) (Bits.msb (~~~ y)) (Bits.msb r)) (addSub_sub x y) ∙ λ j.
+      overflows (top_of x j) (top_of (~~~ y) j) (top_of (BitVec.sub x y) j)
+
+  -- What CSET gives after a comparison: NE, HS and GE say when it gives 0.
+  pub of_equal :
+      toNat (if holds (1 # 4) (addSub (1 # 1) x y).1 then 0 # 64 else 1 # 64)
+      ≡ bit (eqb (toNat x) (toNat y))
+  of_equal = one_if_not (holds_ne (addSub (1 # 1) x y).1 ∙ ap not zero_of)
+
+  pub of_below :
+      toNat (if holds (2 # 4) (addSub (1 # 1) x y).1 then 0 # 64 else 1 # 64)
+      ≡ bit (ltb (toNat x) (toNat y))
+  of_below = one_if_not (holds_hs (addSub (1 # 1) x y).1 ∙ carry_of ∙ not_below (toNat x) (toNat y))
+
+  pub of_less :
+      toNat (if holds (10 # 4) (addSub (1 # 1) x y).1 then 0 # 64 else 1 # 64)
+      ≡ bit (ltb (flip_sign (toNat x)) (flip_sign (toNat y)))
+  of_less = one_if_not (
+      holds_ge (addSub (1 # 1) x y).1
+      ∙ ap₂ ◌==◌ negative_of overflow_of
+      ∙ not_less (toNat x) (toNat y) (toNat_lt x) (toNat_lt y))

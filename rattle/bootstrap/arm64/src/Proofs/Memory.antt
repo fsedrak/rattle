@@ -1,0 +1,129 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The model's memory, seen as a function from numbers to numbers.
+
+from Arm64.Proofs.Memory use
+    Outside, allows_of, byte_setByte, byte_write_outside, toNat_byte, toNat_read, toNat_rest
+from Arm64.Proofs.Numbers use split_bits
+use Arm64.State
+from Arm64.State use Addr, Memory, Perm, allows, read, setByte, write
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Machine use load, stored
+use X86.Base.Bits
+from X86.Init use BitVec, addBits, addNat, eqBits, inl, if◌then◌else◌, ◌#◌, ◌+◌, ◌>>>◌, ◌⊎◌
+from X86.Proofs.Basics use beq_false_of_ne
+use X86.Std.BitVec
+from X86.Std.BitVec use toNat, toNat_lt
+from native.Bool use eqb
+from native.Decide use ℕ_discrete
+from native.Nat use mod-lt, mul-suc
+from std.Bool use Bool, cond, true
+from std.Logic use ◌≢◌
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+pub next_address : (a k : ℕ) → a # 64 + k # 64 ≡ (a + k) # 64
+unfolding BitVec.add BitVec.ofNat BitVec.toNat
+next_address a k = BitVec.ext _ _ omega
+
+pub address_number : (a : ℕ) → a < 2 ^ 64 → toNat (a # 64) ≡ a
+unfolding BitVec.ofNat BitVec.toNat
+address_number a small = omega
+
+pub number_address : (a : Addr) → toNat a # 64 ≡ a
+unfolding BitVec.ofNat BitVec.toNat
+number_address a = BitVec.ext _ _ (omega (toNat_lt a))
+
+-- Memory has these bytes.
+abbrev pub Has : Memory → (bytes : ℕ → ℕ) → Type 0
+Has m bytes = (a : ℕ) → a < 2 ^ 64 → toNat (m.byte (a # 64)) ≡ bytes a
+
+pub read_load : (n a : ℕ) (m : Memory) (bytes : ℕ → ℕ)
+    → Has m bytes
+    → a + n ≤ 2 ^ 64
+    → toNat (read m (a # 64) n) ≡ load n a bytes
+unfolding load read BitVec.toNat BitVec.ofNat
+read_load zero a m bytes has inside = refl
+read_load (suc n) a m bytes has inside =
+    let first = has a omega in
+    let small = toNat_lt (m.byte (a # 64)) in
+    toNat_read m (a # 64) n
+    ∙ omega
+        (ap (λ b. toNat (read m b n)) (next_address a 1) ∙ read_load n (a + 1) m bytes has omega,
+          first, small)
+
+apart :
+    (a b n : ℕ) → a < 2 ^ 64 → b + n ≤ 2 ^ 64 → (a < b) ⊎ (b + n ≤ a) → Outside (a # 64) (b # 64) n
+unfolding BitVec.ofNat BitVec.toNat
+apart a b n small inside away k less same =
+    let e : a % 2 ^ 64 ≡ (b + k) % 2 ^ 64 = ap toNat (same ∙ next_address b k) in omega e
+
+parts : (w n : ℕ) → w % 2 ^ (8 * suc n) ≡ w / 256 % 2 ^ (8 * n) * 256 + w % 256
+parts w n = sym (split_bits w 8 (8 * n) ∙ ap (λ k. w % 2 ^ k) (sym (mul-suc 8 n)))
+
+other_byte : (m : Memory) (a b : Addr) (v : BitVec 8) → b ≢ a → (setByte m a v).byte b ≡ m.byte b
+unfolding setByte State.put
+other_byte m a b v differ = ap (λ c. if c then v else m.byte b) (beq_false_of_ne b a differ)
+
+different : (a b : ℕ) → a < 2 ^ 64 → b < 2 ^ 64 → b ≢ a → b # 64 ≢ a # 64
+different a b small small' differ same =
+    differ (sym (address_number b small') ∙ ap toNat same ∙ address_number a small)
+
+low_byte : (w n : ℕ) → w % 2 ^ (8 * suc n) % 256 ≡ w % 256
+low_byte w n = omega (parts w n, mod-lt w {m = 256} omega)
+
+high_bytes : (w n : ℕ) → w % 2 ^ (8 * suc n) / 256 ≡ w / 256 % 2 ^ (8 * n)
+high_bytes w n = omega (parts w n, mod-lt w {m = 256} omega)
+
+first : (b a x y : ℕ) → b ≡ a → x ≡ cond (eqb b a) x y
+first b a x y same = grind
+
+later : (b a x y : ℕ) → b ≢ a → y ≡ cond (eqb b a) x y
+later b a x y other = grind
+
+-- One byte of memory once a number is written
+pub write_stored : (n a b word : ℕ) (m : Memory) (bytes : ℕ → ℕ) (v : BitVec (8 * n))
+    → toNat v ≡ word % 2 ^ (8 * n)
+    → a + n ≤ 2 ^ 64
+    → b < 2 ^ 64
+    → toNat (m.byte (b # 64)) ≡ bytes b
+    → toNat ((write m (a # 64) n v).byte (b # 64)) ≡ stored n a word bytes b
+unfolding write stored
+write_stored zero a b word m bytes v is inside small has = has
+write_stored (suc n) a b word m bytes v is inside small has = elim (ℕ_discrete b a) [
+  | yes same ↦
+      ap (λ d. toNat ((write m' d n rest).byte (b # 64))) (next_address a 1)
+      ∙ ap toNat (
+          byte_write_outside n m' ((a + 1) # 64) (b # 64) rest
+            (apart b (a + 1) n small omega (inl omega)))
+      ∙ ap (λ d. toNat (m'.byte (d # 64))) same
+      ∙ ap toNat (byte_setByte m (a # 64) (BitVec.setWidth 8 v))
+      ∙ toNat_byte v
+      ∙ ap (◌% 256) is
+      ∙ low_byte word n
+      ∙ first b a (word % 256) (stored n (a + 1) (word / 256) bytes b) same
+  | no other ↦
+      ap (λ d. toNat ((write m' d n rest).byte (b # 64))) (next_address a 1)
+      ∙ write_stored n (a + 1) b (word / 256) m' bytes rest
+          (toNat_rest n v ∙ ap (◌/ 256) is ∙ high_bytes word n) omega small
+          (ap toNat (
+              other_byte m (a # 64) (b # 64) (BitVec.setWidth 8 v)
+                (different a b omega small other))
+            ∙ has)
+      ∙ later b a (word % 256) (stored n (a + 1) (word / 256) bytes b) other
+]
+  where
+    m' : Memory
+    m' = setByte m (a # 64) (BitVec.setWidth 8 v)
+
+    rest : BitVec (8 * n)
+    rest = BitVec.setWidth (8 * n) (v >>> 8)
+
+pub allows_all : (m : Memory) (p : Perm → Bool) (a n : ℕ)
+    → ((k : ℕ) → k < n → p (m.perm ((a + k) # 64)) ≡ true)
+    → allows m p (a # 64) n ≡ true
+allows_all m p a n each =
+    allows_of m p (a # 64) n λ k less. ap (λ b. p (m.perm b)) (next_address a k) ∙ each k less
+
+pub untagged_address : (a : ℕ) → a < 2 ^ 56 → Bits.slice (a # 64) 56 8 ≡ 0 # 8
+unfolding Bits.slice Bits.zext BitVec.setWidth BitVec.◌>>>◌ BitVec.ofNat BitVec.toNat
+untagged_address a low = BitVec.ext _ _ omega

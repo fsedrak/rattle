@@ -1,0 +1,243 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Where code runs, and how one instruction leads to the next.
+
+from Arm64.Decode use decode
+from Arm64.Encode use encode
+from Arm64.Instr use Instr
+from Arm64.MacOS.Process use withX18
+from Arm64.Machine use Machine, Result, run, step
+from Arm64.Proofs.Run use CodeAt, jumped, step_code, wordAt, wordAt_next, wrote
+from Arm64.State use Addr, Perm, Reg, Regs, put
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌<◌, ◌^◌, ◌≤◌
+from RattleArm64.Assembly use words
+from RattleArm64.Code use Code, frame_register, image_register, thread_register
+from RattleArm64.Proofs.Memory use Has
+from RattleMiniProof.Machine.Meaning use Frame, Rights
+from RattleMiniProof.Machine.Scene use Fits
+from X86.Init use BitVec, addBits, addNat, eqBits, if◌then◌else◌, ◌#◌, ◌+◌, ◌==◌, ◌⊎◌
+from X86.Proofs.Basics use beq_false_of_ne, beq_self
+use X86.Std.BitVec
+from X86.Std.BitVec use toNat
+from X86.Std.List use get?, length
+from std.Bool use false, true
+from std.List use [], ◌++◌, ◌∷◌
+from std.Logic use ◌≢◌
+from std.Option use Option, none, none-ne-some, some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- `P` holds once so many steps are done, whatever X18 becomes after each. macOS may change it.
+pub data Goes (P : Machine → Type 0) : Machine → Type 0 where
+  here : {s : Machine} → P s → Goes P s
+  next :
+      {s t : Machine} → step s ≡ Result.ok t → ((v : BitVec 64) → Goes P (withX18 t v)) → Goes P s
+
+abbrev pub register : Machine → (r : ℕ) → ℕ
+register s r = toNat (s.regs.x (r # 5))
+
+-- ---- Places in code
+
+-- `part` is in `code` from instruction `i` on.
+pub record Lies (code : Code) (i : ℕ) (part : Code) : Type 0 where
+  pub each : (k : ℕ) (x : Instr) → get? part k ≡ some x → get? code (i + k) ≡ some x
+
+pub length-append : (a b : Code) → length (a ++ b) ≡ length a + length b
+length-append [] b = omega
+length-append (_ ∷ a) b = omega (length-append a b)
+
+in_first : (a b : Code) (k : ℕ) (x : Instr) → get? a k ≡ some x → get? (a ++ b) k ≡ some x
+in_first [] b k x h = absurd (none-ne-some x h)
+in_first (_ ∷ a) b zero x h = h
+in_first (_ ∷ a) b (suc k) x h = in_first a b k x h
+
+in_second : (a b : Code) (k : ℕ) → get? (a ++ b) (length a + k) ≡ get? b k
+in_second [] b k = ap (get? b) omega
+in_second (y ∷ a) b k =
+    let shift : length (y ∷ a) + k ≡ suc (length a + k) = omega in
+    ap (get? (y ∷ (a ++ b))) shift ∙ in_second a b k
+
+mod _ {code : Code} {i : ℕ} where
+  pub lies_at : {k : ℕ} {part : Code} → k ≡ i → Lies code i part → Lies code k part
+  lies_at {k} same lies = record { each = λ n x h. ap (get? code) (omega same) ∙ lies.each n x h }
+
+  pub lies_first : {a b : Code} → Lies code i (a ++ b) → Lies code i a
+  lies_first {a} {b} lies = record { each = λ k x h. lies.each k x (in_first a b k x h) }
+
+  pub lies_second : {a b : Code} → Lies code i (a ++ b) → Lies code (i + length a) b
+  lies_second {a} {b} lies = record {
+    each = λ k x h. ap (get? code) omega ∙ lies.each (length a + k) x (in_second a b k ∙ h);
+  }
+
+  pub lies_head : {x : Instr} {b : Code} → Lies code i (x ∷ b) → get? code i ≡ some x
+  lies_head {x} lies = ap (get? code) omega ∙ lies.each 0 x refl
+
+  pub lies_tail : {x : Instr} {b : Code} → Lies code i (x ∷ b) → Lies code (suc i) b
+  lies_tail lies = record { each = λ k x h. ap (get? code) omega ∙ lies.each (suc k) x h }
+
+-- ---- States
+
+-- What stays true while the code runs.
+pub record Setting : Type 0 where
+  pub frame : Frame
+  pub rights : Rights
+  pub fits : Fits frame
+  pub perm : Addr → Perm
+  pub entry : Addr
+  pub code : Code
+  pub decodes : (i : ℕ) (x : Instr) → get? code i ≡ some x → decode (encode x) ≡ some x
+  pub reads : (a : ℕ) → rights.may_read a ≡ true → (a < 2 ^ 56) × ((perm (a # 64)).read ≡ true)
+  pub writes : (a : ℕ)
+      → rights.may_write a ≡ true
+      → (a < 2 ^ 56)
+        × ((perm (a # 64)).write ≡ true)
+        × ((a < toNat entry) ⊎ (toNat entry + 4 * length code ≤ a))
+
+word_of :
+    (code : Code) (i : ℕ) (x : Instr) → get? code i ≡ some x → get? (words code) i ≡ some (encode x)
+word_of [] i x h = absurd (none-ne-some x h)
+word_of (y ∷ code) zero x h = λ j. Option-map (h j)
+  where
+    Option-map : Option Instr → Option (BitVec 32)
+    Option-map none = none
+    Option-map (some x) = some (encode x)
+word_of (y ∷ code) (suc i) x h = word_of code i x h
+
+mod _ (at : Setting) where
+  -- The machine is at instruction `i`, and memory has these bytes.
+  pub record Stands (i : ℕ) (bytes : ℕ → ℕ) (s : Machine) : Type 0 where
+    pub place : s.regs.pc ≡ wordAt at.entry i
+    pub pointer : register s frame_register ≡ at.frame.pointer
+    pub thread : register s thread_register ≡ at.frame.thread
+    pub image : register s image_register ≡ at.frame.image
+    pub loaded : CodeAt s.mem at.entry (words at.code)
+    pub perms : s.mem.perm ≡ at.perm
+    pub has : Has s.mem bytes
+
+  mod _ {i : ℕ} {bytes : ℕ → ℕ} {s : Machine} where
+    pub stands_at : {k : ℕ} → k ≡ i → Stands i bytes s → Stands k bytes s
+    stands_at same it = record {
+      place = it.place ∙ ap (wordAt at.entry) (sym same);
+      pointer = it.pointer;
+      thread = it.thread;
+      image = it.image;
+      loaded = it.loaded;
+      perms = it.perms;
+      has = it.has;
+    }
+
+    pub take : {P : Machine → Type 0} {t : Machine} {x : Instr}
+        → Stands i bytes s
+        → get? at.code i ≡ some x
+        → run s x ≡ Result.ok t
+        → ((v : BitVec 64) → Goes P (withX18 t v))
+        → Goes P s
+    take {x = x} it found runs rest =
+        Goes.next
+          (step_code s at.entry (words at.code) i (encode x) x it.loaded it.place
+              (word_of at.code i x found) (at.decodes i x found)
+            ∙ runs)
+          rest
+
+-- ---- Registers
+
+narrow : (q r : ℕ) → q < 32 → r < 32 → q % 2 ^ 5 ≡ r % 2 ^ 5 → q ≡ r
+narrow q r small small' same = omega same
+
+pub differs : (q r : ℕ) → q < 32 → r < 32 → q ≢ r → (q # 5 == r # 5) ≡ false
+unfolding BitVec.ofNat BitVec.toNat
+differs q r small small' other =
+    beq_false_of_ne (q # 5) (r # 5)
+      λ same. other (narrow q r small small' (ap (toNat {n = 5}) same))
+
+put_same : (f : Reg → BitVec 64) (r : Reg) (v : BitVec 64) → put f r v r ≡ v
+unfolding put
+put_same f r v = ap (λ c. if c then v else f r) (beq_self r)
+
+put_differs :
+    (f : Reg → BitVec 64) (r q : Reg) (v : BitVec 64) → (q == r) ≡ false → put f r v q ≡ f q
+unfolding put
+put_differs f r q v other = ap (λ c. if c then v else f q) other
+
+-- The other registers that code uses are the same.
+abbrev pub Same : (r : ℕ) (s t : Machine) → Type 0
+Same r s t = (q : ℕ) → q < 17 → q ≢ r → register t q ≡ register s q
+
+mod _ (s : Machine) (v u : BitVec 64) where
+  wrote_it : (r : ℕ) → r < 17 → register (withX18 (wrote s (r # 5) v) u) r ≡ toNat v
+  unfolding withX18 wrote
+  wrote_it r small = ap toNat (
+      put_differs (put s.regs.x (r # 5) v) (18 # 5) (r # 5) u (differs r 18 omega omega omega)
+      ∙ put_same s.regs.x (r # 5) v)
+
+  wrote_other : (r q : ℕ)
+      → r < 17
+      → q < 32
+      → q ≢ r
+      → q ≢ 18
+      → register (withX18 (wrote s (r # 5) v) u) q ≡ register s q
+  unfolding withX18 wrote
+  wrote_other r q small small' other found = ap toNat (
+      put_differs (put s.regs.x (r # 5) v) (18 # 5) (q # 5) u (differs q 18 small' omega found)
+      ∙ put_differs s.regs.x (r # 5) (q # 5) v (differs q r small' omega other))
+
+  -- X18 alone
+  pub set_x18 : (q : ℕ) → q < 32 → q ≢ 18 → register (withX18 s u) q ≡ register s q
+  unfolding withX18
+  set_x18 q small other =
+      ap toNat (put_differs s.regs.x (18 # 5) (q # 5) u (differs q 18 small omega other))
+
+mod _ (at : Setting) {i : ℕ} {bytes : ℕ → ℕ} {s : Machine} where
+  -- Another state with the same memory
+  pub stands_on : (k : ℕ) (r : Regs)
+      → Stands at i bytes s
+      → r.pc ≡ wordAt at.entry k
+      → toNat (r.x (frame_register # 5)) ≡ register s frame_register
+      → toNat (r.x (thread_register # 5)) ≡ register s thread_register
+      → toNat (r.x (image_register # 5)) ≡ register s image_register
+      → Stands at k bytes (record { regs = r; mem = s.mem })
+  stands_on k r it place pointer thread image = record {
+    place = place;
+    pointer = pointer ∙ it.pointer;
+    thread = thread ∙ it.thread;
+    image = image ∙ it.image;
+    loaded = it.loaded;
+    perms = it.perms;
+    has = it.has;
+  }
+
+  -- An instruction that writes one register
+  pub put_register : {P : Machine → Type 0} {x : Instr} {v : BitVec 64} (r : ℕ)
+      → r < 17
+      → Stands at i bytes s
+      → get? at.code i ≡ some x
+      → run s x ≡ Result.ok (wrote s (r # 5) v)
+      → ((t : Machine) → Stands at (suc i) bytes t → register t r ≡ toNat v → Same r s t → Goes P t)
+      → Goes P s
+  unfolding withX18 wrote
+  put_register {v = v} r small it found runs rest = take at it found runs λ u.
+      let t = withX18 (wrote s (r # 5) v) u in
+      rest t
+        (stands_on (suc i) t.regs it (wordAt_next at.entry i s.regs.pc it.place)
+          (wrote_other s v u r frame_register small omega omega omega)
+          (wrote_other s v u r thread_register small omega omega omega)
+          (wrote_other s v u r image_register small omega omega omega))
+        (wrote_it s v u r small) λ q small' other. wrote_other s v u r q small omega other omega
+
+  -- One that only goes elsewhere
+  pub go_to : {P : Machine → Type 0} {x : Instr} {offset : BitVec 64} (k : ℕ)
+      → Stands at i bytes s
+      → get? at.code i ≡ some x
+      → run s x ≡ Result.ok (jumped s offset)
+      → s.regs.pc + offset ≡ wordAt at.entry k
+      → ((t : Machine)
+          → Stands at k bytes t
+          → ((q : ℕ) → q < 17 → register t q ≡ register s q)
+          → Goes P t)
+      → Goes P s
+  unfolding withX18 jumped
+  go_to {offset = offset} k it found runs there rest = take at it found runs λ u.
+      let t = withX18 (jumped s offset) u in
+      rest t
+        (stands_on k t.regs it there (set_x18 s u u frame_register omega omega)
+          (set_x18 s u u thread_register omega omega) (set_x18 s u u image_register omega omega))
+        λ q small. set_x18 s u u q omega omega

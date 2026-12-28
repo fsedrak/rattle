@@ -1,0 +1,300 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The code of a command does to memory what the command means.
+
+from Arm64.MacOS.Process use withX18
+from Arm64.Machine use Machine
+from Arm64.Proofs.Memory use allows_write, perm_write, read_write_apart
+from Arm64.Proofs.Run use CodeAt, get?_lt, toNat_wordAt, wordAt, wordAt_next
+from Arm64.Proofs.Words use toNat_plus
+from Arm64.State use Memory, write
+from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌*◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Instructions use Bits16, Bits32, Bits64, Bits8, Width
+from Rattle.assembler.specs.Machine use byte_count, stored
+from Rattle.x64_refinement.specs.Convention use word_bytes
+from RattleArm64.Assembly use both, words
+from RattleArm64.Code use
+    Code, command_code, command_compiles, either, frame_register, image_register, jump, size_of,
+    store_code, thread_register, word_code
+from RattleArm64.Proofs.Instructions use run_store, saved
+from RattleArm64.Proofs.Memory use
+    address_number, allows_all, next_address, untagged_address, write_stored
+from RattleArm64.Proofs.Operators use not_none
+from RattleArm64.Proofs.Pieces use Everything, bytes_of, count_small, runs_either, runs_over
+from RattleArm64.Proofs.Scene use
+    Goes, Lies, Setting, Stands, length-append, lies_at, lies_first, lies_head, lies_second,
+    lies_tail, register, set_x18, stands_at, take
+from RattleArm64.Proofs.Words use if_filled, if_none, runs_word
+from RattleLanguage.Bytes use in_range, range
+from RattleMini.Words use Command
+from RattleMiniProof.Machine.Commands.Ending use high_bytes, low_bytes, stored_is_written
+from RattleMiniProof.Machine.Meaning use AllIn, CanRun, after, joined, value
+use X86.Base.Bits
+from X86.Init use BitVec, addBits, addNat, eqBits, inl, inr, ◌#◌, ◌+◌, ◌<<<◌, ◌⊎◌
+use X86.Std.BitVec
+from X86.Std.BitVec use toNat, toNat_lt
+from X86.Std.List use get?, length
+from native.Decide use dec_lt
+from std.Bool use cond, false≢true, true
+from std.List use [], ◌++◌, ◌∷◌
+from std.Option use some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- Sixteen bytes are stored as two words
+
+pieces : (a b : ℕ) (low high whole : ℕ → ℕ) (old : ℕ)
+    → ((i : ℕ) → i < 8 → low i ≡ whole (0 + i))
+    → ((i : ℕ) → high i ≡ whole (8 + i))
+    → cond
+        (in_range (range (a + 8) 8) b)
+        (high (b - (a + 8)))
+        (cond (in_range (range a 8) b) (low (b - a)) old)
+      ≡ cond (in_range (range a 16) b) (whole (b - a)) old
+pieces a b low high whole old first second = elim (dec_lt b (a + 8)) [
+  | yes inside ↦
+      let zero_on : 0 + (b - a) ≡ b - a = omega in
+      let e : b - a < 8 → low (b - a) ≡ whole (b - a) = λ l. first (b - a) l ∙ ap whole zero_on in
+      grind
+  | no outside ↦
+      let e : high (b - (a + 8)) ≡ whole (b - a) = second (b - (a + 8)) ∙ ap whole omega in grind
+]
+
+long_store : (a low high : ℕ) (f : ℕ → ℕ) (b : ℕ)
+    → low < 2 ^ 64
+    → stored 8 (a + 8) high (stored 8 a low f) b ≡ stored 16 a (joined low high) f b
+long_store a low high f b small =
+    stored_is_written 8 (a + 8) high (stored 8 a low f) b
+    ∙ ap (cond (in_range (range (a + 8) 8) b) (word_bytes high (b - (a + 8))))
+        (stored_is_written 8 a low f b)
+    ∙ pieces a b (word_bytes low) (word_bytes high) (word_bytes (joined low high)) (f b)
+        (low_bytes low high) (λ i. high_bytes low high i small)
+    ∙ sym (stored_is_written 16 a (joined low high) f b)
+
+scaled : (w : Width) (x : BitVec 64) (offset a : ℕ)
+    → offset < 4096
+    → toNat x + offset * byte_count w ≡ a
+    → a < 2 ^ 64
+    → Bits.zext 64 x + (Bits.zext 64 (offset # 12) <<< toNat (size_of w # 2)) ≡ a # 64
+unfolding Bits.zext BitVec.setWidth BitVec.◌<<<◌ BitVec.add BitVec.ofNat BitVec.toNat
+scaled Bits8 x offset a small is low = BitVec.ext _ _ (omega is)
+scaled Bits16 x offset a small is low = BitVec.ext _ _ (omega is)
+scaled Bits32 x offset a small is low = BitVec.ext _ _ (omega is)
+scaled Bits64 x offset a small is low = BitVec.ext _ _ (omega is)
+
+narrowed : (n : ℕ) (x : BitVec 64) → toNat (Bits.zext n x) ≡ toNat x % 2 ^ n
+unfolding Bits.zext BitVec.setWidth BitVec.ofNat BitVec.toNat
+narrowed n x = refl
+
+pub words_length : (code : Code) → length (words code) ≡ length code
+words_length [] = refl
+words_length (_ ∷ code) = ap suc (words_length code)
+
+mod _ {P : Machine → Type 0} (at : Setting) where
+  stands_same : {i : ℕ} {f g : ℕ → ℕ} {s : Machine}
+      → ((a : ℕ) → f a ≡ g a)
+      → Stands at i f s
+      → Stands at i g s
+  stands_same same it = record {
+    place = it.place;
+    pointer = it.pointer;
+    thread = it.thread;
+    image = it.image;
+    loaded = it.loaded;
+    perms = it.perms;
+    has = λ a small. it.has a small ∙ same a;
+  }
+
+  outside_code : {e x c n i k : ℕ}
+      → (x < e) ⊎ (e + 4 * c ≤ x)
+      → n ≡ c
+      → i < n
+      → k < 4
+      → e + (4 * i + k) ≡ x
+      → ⊥
+  outside_code (inl before) same within less is = omega
+  outside_code (inr behind) same within less is = omega
+
+  stands_with : {i : ℕ} {f g : ℕ → ℕ} {s : Machine} → f ≡ g → Stands at i f s → Stands at i g s
+  stands_with {i} {s = s} same it = subst (λ f. Stands at i f s) same it
+
+  -- Code is where nothing may be written.
+  keeps_code : (m : Memory) (a n : ℕ) (v : BitVec (8 * n))
+      → AllIn at.rights.may_write a n
+      → CodeAt m at.entry (words at.code)
+      → CodeAt (write m (a # 64) n v) at.entry (words at.code)
+  keeps_code m a n v may it = record {
+    aligned = it.aligned;
+    low = it.low;
+    words = λ i w found.
+        read_write_apart m (a # 64) (wordAt at.entry i) n 4 v (λ k less j inside same.
+          let length_of = get?_lt (words at.code) i w found in
+          let place = toNat_wordAt at.entry i (length (words at.code)) it.low length_of in
+          let one = toNat_plus (wordAt at.entry i) k (omega (place, it.low, length_of, less)) in
+          let two =
+            address_number (a + j) (omega (at.writes (a + j) (may (a + j) omega omega)).0) in
+          let e : toNat at.entry + (4 * i + k) ≡ a + j =
+            omega (place, one, ap toNat (same ∙ next_address a j), two) in
+          absurd (
+            outside_code (at.writes (a + j) (may (a + j) omega omega)).2 (words_length at.code)
+              (get?_lt (words at.code) i w found) less e))
+        ∙ it.words i w found;
+    rights = λ i less.
+        allows_write m (a # 64) n v (λ p. p.exec) (wordAt at.entry i) 4 ∙ it.rights i less;
+  }
+
+  pub runs_store : (w : Width) (rt rn offset a : ℕ) {i : ℕ} {bytes : ℕ → ℕ} {s : Machine}
+      → rt < 16
+      → rn < 16
+      → offset < 4096
+      → Stands at i bytes s
+      → get? at.code i ≡ some (store_code w rt rn offset)
+      → register s rn + offset * byte_count w ≡ a
+      → AllIn at.rights.may_write a (byte_count w)
+      → ((t : Machine)
+          → Stands at (i + 1) (stored (byte_count w) a (register s rt) bytes) t
+          → Everything s t
+          → Goes P t)
+      → Goes P s
+  unfolding withX18 saved
+  runs_store w rt rn offset a {i} {bytes} {s} small small' small'' it found is may rest =
+      let size = 2 ^ toNat (size_of w # 2) in
+      let count = count_small w in
+      let x = s.regs.x (rn # 5) in
+      let v = Bits.zext (8 * size) (s.regs.x (rt # 5)) in
+      let can : (k : ℕ)
+          → k < byte_count w
+          → (a + k < 2 ^ 56) × ((at.perm ((a + k) # 64)).write ≡ true) =
+        λ k less. let it = at.writes (a + k) (may (a + k) omega omega) in (it.0, it.1) in
+      let all_of : AllIn at.rights.may_write a size =
+        subst (AllIn at.rights.may_write a) (sym (bytes_of w)) may in
+      take at it found
+        (run_store s (size_of w # 2) (offset # 12) (rn # 5) (rt # 5) (a # 64) (not_none rn omega)
+          (not_none rt omega) (scaled w x offset a small'' is (omega (can 0 omega).0))
+          (untagged_address a (omega (can 0 omega).0))
+          (allows_all s.mem (λ p. p.write) a size
+            λ k less.
+              ap (λ f. (f ((a + k) # 64)).write) it.perms ∙ (can k (omega (less, bytes_of w))).1))
+        λ u.
+          let t = withX18 (saved s (a # 64) size v) u in
+          let stands : Stands at (i + 1) (stored size a (register s rt) bytes) t = record {
+            place = wordAt_next at.entry i s.regs.pc it.place ∙ ap (wordAt at.entry) omega;
+            pointer = set_x18 s u u frame_register omega omega ∙ it.pointer;
+            thread = set_x18 s u u thread_register omega omega ∙ it.thread;
+            image = set_x18 s u u image_register omega omega ∙ it.image;
+            loaded = keeps_code s.mem a size v all_of it.loaded;
+            perms = perm_write size s.mem (a # 64) v ∙ it.perms;
+            has = λ b small_b.
+                write_stored size a b (register s rt) s.mem bytes v
+                  (narrowed (8 * size) (s.regs.x (rt # 5)))
+                  (omega (bytes_of w, count.1, (can 0 omega).0)) small_b (it.has b small_b);
+          } in
+          rest t
+            (subst (λ n. Stands at (i + 1) (stored n a (register s rt) bytes) t) (bytes_of w)
+              stands)
+            λ q less. set_x18 s u u q omega omega
+
+  pub runs_command : (c : Command) {i : ℕ} {bytes : ℕ → ℕ} {s : Machine}
+      → command_compiles at.frame.places c ≡ true
+      → Stands at i bytes s
+      → Lies at.code i (command_code at.frame.places c)
+      → CanRun at.frame at.rights bytes c
+      → ((t : Machine)
+          → Stands at (i + length (command_code at.frame.places c)) (after at.frame c bytes) t
+          → Goes P t)
+      → Goes P s
+  unfolding command_compiles command_code CanRun after either
+  runs_command Command.skip {s = s} ok it lies can rest = rest s (stands_at at omega it)
+  runs_command (Command.then first second) ok it lies can rest =
+      runs_command first (both ok).0 it (lies_first lies) can.0 λ t it1.
+        runs_command second (both ok).1 it1 (lies_second lies) can.1 λ t2 it2. rest t2 (
+          stands_at at
+            (omega (
+              length-append (command_code at.frame.places first)
+                (command_code at.frame.places second)))
+            it2)
+  runs_command (Command.branch test a b) {i} {bytes} ok it lies can rest =
+      let places = at.frame.places in
+      let ok2 = both ok in
+      let ok3 = both ok2.1 in
+      let ok4 = both ok3.1 in
+      let near = both ok4.1 in
+      let first = command_code places a in
+      let second = command_code places b in
+      let l2 = lies_second lies in
+      let size = length-append (word_code places test 0) (either 0 first second) in
+      let whole = length-append first (jump (length second) ∷ second) in
+      let n = value at.frame bytes test in
+      runs_word at test 0 ok2.0 it (lies_first lies) can.0 λ t it1 v1 k1.
+        runs_either at 0 first second omega it1 l2 near.0
+          (λ filled t2 it2 same l3.
+            let is_filled : ¬ (n ≡ 0) = λ is_zero. filled (v1 ∙ is_zero) in
+            runs_command a ok3.0 it2 l3 (can.1 is_filled) λ t3 it3.
+              runs_over at 0 first second it3 l2 near.1 λ t4 it4 same'. rest t4 (
+                stands_at at (omega size) (
+                  stands_with
+                    (if_filled n (after at.frame a bytes) (after at.frame b bytes) is_filled) it4)))
+          λ is_zero t2 it2 same l3.
+            let is_none : n ≡ 0 = sym v1 ∙ is_zero in
+            runs_command b ok4.0 it2 l3 (can.2 is_none) λ t3 it3. rest t3 (
+              stands_at at (omega (size, whole)) (
+                stands_with (if_none n (after at.frame a bytes) (after at.frame b bytes) is_none)
+                  it3))
+  runs_command (Command.store w to a) {bytes = bytes} ok it lies can rest =
+      let places = at.frame.places in
+      let l2 = lies_second lies in
+      let target = value at.frame bytes to in
+      runs_word at to 0 (both ok).0 it (lies_first lies) can.0 λ t it1 v1 k1.
+        runs_word at a 1 (both ok).1 it1 (lies_first l2) can.1 λ t2 it2 v2 k2.
+          runs_store w 1 0 0 target omega omega omega it2 (lies_head (lies_second l2))
+            (omega (k2 0 omega, v1)) can.2
+            λ t3 it3 same. rest t3 (
+              stands_at at
+                (omega
+                  (length-append (word_code places to 0)
+                      (word_code places a 1 ++ [ store_code w 1 0 0 ]),
+                    length-append (word_code places a 1) [ store_code w 1 0 0 ]))
+                (stands_same (λ x. ap (λ v. stored (byte_count w) target v bytes x) v2) it3))
+  runs_command (Command.store_long to a b) {bytes = bytes} ok it lies can rest =
+      let places = at.frame.places in
+      let l2 = lies_second lies in
+      let l3 = lies_second l2 in
+      let l4 = lies_second l3 in
+      let ok2 = both (both ok).1 in
+      let target = value at.frame bytes to in
+      let low = value at.frame bytes a in
+      let high = value at.frame bytes b in
+      runs_word at to 0 (both ok).0 it (lies_first lies) can.0 λ t it1 v1 k1.
+        runs_word at a 1 ok2.0 it1 (lies_first l2) can.1 λ t2 it2 v2 k2.
+          runs_word at b 2 ok2.1 it2 (lies_first l3) can.2 λ t3 it3 v3 k3.
+            let to3 : register t3 0 ≡ target = k3 0 omega ∙ k2 0 omega ∙ v1 in
+            let low3 : register t3 1 ≡ low = k3 1 omega ∙ v2 in
+            let low_small : low < 2 ^ 64 = omega (low3, toNat_lt (t3.regs.x (1 # 5))) in
+            runs_store Bits64 1 0 0 target omega omega omega it3 (lies_head l4) (omega to3)
+              (λ x above below. can.3 x above omega)
+              λ t4 it4 same.
+                runs_store Bits64 2 0 1 (target + 8) omega omega omega it4
+                  (lies_head (lies_at omega (lies_tail l4))) (omega (to3, same 0 omega))
+                  (λ x above below. can.3 x omega omega)
+                  λ t5 it5 same'. rest t5 (
+                    stands_at at
+                      (omega
+                        (length-append (word_code places to 0) (
+                            word_code places a 1
+                            ++ (word_code places b 2
+                                ++ [ store_code Bits64 1 0 0, store_code Bits64 2 0 1 ])),
+                          length-append (word_code places a 1) (
+                            word_code places b 2
+                            ++ [ store_code Bits64 1 0 0, store_code Bits64 2 0 1 ]),
+                          length-append (word_code places b 2)
+                            [ store_code Bits64 1 0 0, store_code Bits64 2 0 1 ]))
+                      (stands_same
+                        (λ x.
+                          (λ j.
+                            stored 8 (target + 8) ((same 2 omega ∙ v3) j)
+                              (stored 8 target (low3 j) bytes) x)
+                          ∙ long_store target low high bytes x low_small)
+                        it5))
+  runs_command (Command.copy _ _ _) ok it lies can rest = absurd (false≢true ok)
+  runs_command (Command.move_bytes _ _ _) ok it lies can rest = absurd (false≢true ok)
+  runs_command (Command.fill_bytes _ _ _) ok it lies can rest = absurd (false≢true ok)
+  runs_command (Command.spread _ _ _) ok it lies can rest = absurd (false≢true ok)

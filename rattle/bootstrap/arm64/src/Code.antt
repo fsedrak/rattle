@@ -1,0 +1,230 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- arm64 code for the words and commands of `RattleMini.Words`, as `RattleMini.X64` and
+-- `RattleMini.Commands` have it for x86-64.
+--
+-- A word that is `depth` operands deep is computed in register X`depth`, with those above it for its
+-- own operands. So words need no memory, but they can't be nested deeper than `depths`. X16 is for the
+-- steps in between, X18 is macOS's, and three registers stay as they are while a function runs.
+
+from Arm64.Instr use Instr
+from Arm64.Instr.Instr use
+    addSubReg, binary, bitfield, branch, compareBranch, condSelect, logicReg, memImm12, moveWide,
+    multiply, unary
+from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌*◌, ◌/◌, ◌^◌
+from Rattle.assembler.specs.Instructions use Bits16, Bits32, Bits64, Bits8, Width
+from RattleMini.Item use Places
+from RattleMini.Words use Binary, Command, Unary, Word
+from X86.Init use ◌#◌
+from X86.Std.List use length
+from native.Bool use eqb, ltb
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use none, some
+
+abbrev pub Code : Type 0
+Code = List Instr
+
+-- ---- Registers
+
+abbrev pub depths : ℕ
+depths = 16
+
+abbrev pub scratch : ℕ
+scratch = 16
+
+abbrev pub image_register : ℕ
+image_register = 27
+
+abbrev pub thread_register : ℕ
+thread_register = 28
+
+abbrev pub frame_register : ℕ
+frame_register = 29
+
+abbrev pub none_register : ℕ  -- reads as zero
+none_register = 31
+
+-- ---- Single instructions, with registers as numbers
+
+-- `rd = rn + rm`, `rd = rn - rm`
+abbrev pub add_code : (rd rn rm : ℕ) → Instr
+add_code rd rn rm = addSubReg (1 # 1) (0 # 1) (0 # 1) (0 # 2) (rm # 5) (0 # 6) (rn # 5) (rd # 5)
+
+abbrev pub subtract_code : (rd rn rm : ℕ) → Instr
+subtract_code rd rn rm =
+    addSubReg (1 # 1) (1 # 1) (0 # 1) (0 # 2) (rm # 5) (0 # 6) (rn # 5) (rd # 5)
+
+-- Sets the flags by `rn - rm`.
+abbrev pub compare_code : (rn rm : ℕ) → Instr
+compare_code rn rm = addSubReg (1 # 1) (1 # 1) (1 # 1) (0 # 2) (rm # 5) (0 # 6) (rn # 5) (31 # 5)
+
+-- 0 if the condition holds, else 1
+abbrev pub unless_code : (condition rd : ℕ) → Instr
+unless_code condition rd =
+    condSelect (1 # 1) (0 # 1) (31 # 5) (condition # 4) (1 # 1) (31 # 5) (rd # 5)
+
+-- AND, ORR, EOR
+abbrev pub logic_code : (operation rd rn rm : ℕ) → Instr
+logic_code operation rd rn rm =
+    logicReg (1 # 1) (operation # 2) (0 # 2) (0 # 1) (rm # 5) (0 # 6) (rn # 5) (rd # 5)
+
+-- UDIV, LSLV, LSRV, ASRV
+abbrev pub operate_code : (operation rd rn rm : ℕ) → Instr
+operate_code operation rd rn rm = binary (1 # 1) (rm # 5) (operation # 6) (rn # 5) (rd # 5)
+
+abbrev pub multiply_code : (rd rn rm : ℕ) → Instr
+multiply_code rd rn rm = multiply (1 # 1) (0 # 3) (rm # 5) (0 # 1) (31 # 5) (rn # 5) (rd # 5)
+
+abbrev pub high_code : (rd rn rm : ℕ) → Instr
+high_code rd rn rm = multiply (1 # 1) (6 # 3) (rm # 5) (0 # 1) (31 # 5) (rn # 5) (rd # 5)
+
+-- `rd = ra - rn * rm`
+abbrev pub multiply_subtract_code : (rd ra rn rm : ℕ) → Instr
+multiply_subtract_code rd ra rn rm =
+    multiply (1 # 1) (0 # 3) (rm # 5) (1 # 1) (ra # 5) (rn # 5) (rd # 5)
+
+-- The low 8, 16, 32 or 64 bits. `operation` is 0 to extend their sign and 2 to clear the rest.
+abbrev pub last_bit : Width → ℕ
+last_bit Bits8 = 7
+last_bit Bits16 = 15
+last_bit Bits32 = 31
+last_bit Bits64 = 63
+
+abbrev pub extend_code : (operation : ℕ) → Width → (rd : ℕ) → Instr
+extend_code operation w rd =
+    bitfield (1 # 1) (operation # 2) (0 # 6) (last_bit w # 6) (rd # 5) (rd # 5)
+
+abbrev pub size_of : Width → ℕ
+size_of Bits8 = 0
+size_of Bits16 = 1
+size_of Bits32 = 2
+size_of Bits64 = 3
+
+-- `offset` counts units of the width.
+abbrev pub load_code : Width → (rt rn offset : ℕ) → Instr
+load_code w rt rn offset = memImm12 (size_of w # 2) (0 # 1) (1 # 2) (offset # 12) (rn # 5) (rt # 5)
+
+abbrev pub store_code : Width → (rt rn offset : ℕ) → Instr
+store_code w rt rn offset = memImm12 (size_of w # 2) (0 # 1) (0 # 2) (offset # 12) (rn # 5) (rt # 5)
+
+-- Go on `distance` instructions after this one: always, or if the register is zero.
+abbrev pub jump : (distance : ℕ) → Instr
+jump distance = branch (0 # 1) (suc distance # 26)
+
+abbrev pub jump_if_zero : (r distance : ℕ) → Instr
+jump_if_zero r distance = compareBranch (1 # 1) (0 # 1) (suc distance # 19) (r # 5)
+
+-- ---- Words
+
+abbrev pub part : (index n : ℕ) → ℕ
+part index n = n / 2 ^ (16 * index) % 2 ^ 16
+
+-- Sets 16 bits of a register, unless they are zero already.
+unfoldable pub put_part : (rd index n : ℕ) → Code
+put_part rd index n =
+    cond (eqb (part index n) 0) []
+      [ moveWide (1 # 1) (3 # 2) (index # 2) (part index n # 16) (rd # 5) ]
+
+unfoldable pub put_number : (rd n : ℕ) → Code
+put_number rd n =
+    moveWide (1 # 1) (2 # 2) (0 # 2) (part 0 n # 16) (rd # 5)
+    ∷ (put_part rd 1 n ++ (put_part rd 2 n ++ put_part rd 3 n))
+
+unfoldable pub unary_code : Unary → (d : ℕ) → Instr
+unary_code (Unary.zero_extend w) d = extend_code 2 w d
+unary_code (Unary.sign_extend_from w) d = extend_code 0 w d
+unary_code Unary.leading_zeros d = unary (1 # 1) (4 # 6) (d # 5) (d # 5)
+unary_code Unary.trailing_zeros d = unary (1 # 1) (6 # 6) (d # 5) (d # 5)
+unary_code Unary.count_ones d = unary (1 # 1) (7 # 6) (d # 5) (d # 5)
+
+-- The operands are in `d` and the register after it, and the result goes to `d`.
+unfoldable pub binary_code : Binary → (d : ℕ) → Code
+binary_code Binary.add d = [ add_code d d (suc d) ]
+binary_code Binary.subtract d = [ subtract_code d d (suc d) ]
+binary_code Binary.multiply d = [ multiply_code d d (suc d) ]
+binary_code Binary.multiply_high d = [ high_code d d (suc d) ]
+binary_code Binary.divide d = [ operate_code 2 d d (suc d) ]
+binary_code Binary.remainder d =
+    [ operate_code 2 scratch d (suc d), multiply_subtract_code d d scratch (suc d) ]
+binary_code Binary.and d = [ logic_code 0 d d (suc d) ]
+binary_code Binary.or d = [ logic_code 1 d d (suc d) ]
+binary_code Binary.xor d = [ logic_code 2 d d (suc d) ]
+binary_code Binary.shift_left d = [ operate_code 8 d d (suc d) ]
+binary_code Binary.shift_right d = [ operate_code 9 d d (suc d) ]
+binary_code Binary.shift_right_signed d = [ operate_code 10 d d (suc d) ]
+-- NE, HS and GE
+binary_code Binary.is_equal d = [ compare_code d (suc d), unless_code 1 d ]
+binary_code Binary.is_below d = [ compare_code d (suc d), unless_code 2 d ]
+binary_code Binary.is_less d = [ compare_code d (suc d), unless_code 10 d ]
+
+-- Either `first` or `second`, by whether the register is zero.
+unfoldable pub either : (r : ℕ) (first second : Code) → Code
+either r first second =
+    jump_if_zero r (suc (length first)) ∷ (first ++ (jump (length second) ∷ second))
+
+-- A branch reaches this far.
+abbrev pub reach : ℕ
+reach = 2 ^ 17
+
+abbrev pub in_reach : Code → Bool
+in_reach code = ltb (length code) reach
+
+mod _ (places : Places) where
+  unfoldable pub word_code : Word → (d : ℕ) → Code
+  word_code (Word.number n) d = put_number d n
+  word_code (Word.below offset) d = put_number d offset ++ [ subtract_code d frame_register d ]
+  word_code (Word.above offset) d = put_number d offset ++ [ add_code d frame_register d ]
+  word_code (Word.address_of item) d = elim (places item) [
+    | some offset ↦ put_number d offset ++ [ add_code d image_register d ]
+    | none ↦ []
+  ]
+  word_code Word.thread_pointer d = [ logic_code 1 d none_register thread_register ]
+  word_code (Word.load w address) d = word_code address d ++ [ load_code w d d 0 ]
+  word_code (Word.unary op a) d = word_code a d ++ [ unary_code op d ]
+  word_code (Word.binary op a b) d = word_code a d ++ (word_code b (suc d) ++ binary_code op d)
+  word_code (Word.choose test a b) d = word_code test d ++ either d (word_code a d) (word_code b d)
+  word_code _ d = []
+
+  -- Whether `word_code` compiles this word. It has no loops yet, so it leaves out division of 128
+  -- bits and comparing bytes.
+  unfoldable pub compiles : Word → (d : ℕ) → Bool
+  compiles (Word.address_of item) d = elim (places item) [
+    | some offset ↦ ltb d depths
+    | none ↦ false
+  ]
+  compiles (Word.load w address) d = compiles address d
+  compiles (Word.unary op a) d = compiles a d
+  compiles (Word.binary op a b) d = compiles a d && compiles b (suc d)
+  compiles (Word.choose test a b) d =
+      compiles test d
+      && (compiles a d && (compiles b d && (in_reach (word_code a d) && in_reach (word_code b d))))
+  compiles (Word.long_quotient _ _ _ _ _) d = false
+  compiles (Word.long_remainder _ _ _ _ _) d = false
+  compiles (Word.compare_bytes _ _ _) d = false
+  compiles _ d = ltb d depths
+
+  -- ---- Commands
+
+  unfoldable pub command_code : Command → Code
+  command_code Command.skip = []
+  command_code (Command.then first rest) = command_code first ++ command_code rest
+  command_code (Command.branch test a b) =
+      word_code test 0 ++ either 0 (command_code a) (command_code b)
+  command_code (Command.store w to a) = word_code to 0 ++ (word_code a 1 ++ [ store_code w 1 0 0 ])
+  command_code (Command.store_long to a b) =
+      word_code to 0
+      ++ (word_code a 1 ++ (word_code b 2 ++ [ store_code Bits64 1 0 0, store_code Bits64 2 0 1 ]))
+  command_code _ = []
+
+  -- The commands for runs of bytes also need loops.
+  unfoldable pub command_compiles : Command → Bool
+  command_compiles Command.skip = true
+  command_compiles (Command.then first rest) = command_compiles first && command_compiles rest
+  command_compiles (Command.branch test a b) =
+      compiles test 0
+      && (command_compiles a
+          && (command_compiles b && (in_reach (command_code a) && in_reach (command_code b))))
+  command_compiles (Command.store w to a) = compiles to 0 && compiles a 1
+  command_compiles (Command.store_long to a b) = compiles to 0 && (compiles a 1 && compiles b 2)
+  command_compiles _ = false

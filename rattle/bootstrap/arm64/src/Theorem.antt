@@ -1,0 +1,166 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What is proved of compiled commands: the words that `compile` gives do what the command means, on
+-- the model of arm64 in `arm64-model`.
+
+from Arm64.MacOS.Process use withX18
+from Arm64.Machine use Machine
+from Arm64.Proofs.Memory use plus_zero
+from Arm64.Proofs.Run use CodeAt, Reaches, Reaches-after, Reaches-here, wordAt
+from Arm64.State use Addr, Reg, put
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌<◌, ◌^◌, ◌≤◌
+from RattleArm64.Assembly use both, compile, survives, survives_decodes, words
+from RattleArm64.Code use
+    Code, command_code, command_compiles, frame_register, image_register, thread_register
+from RattleArm64.Proofs.Commands use runs_command, words_length
+from RattleArm64.Proofs.Memory use Has
+from RattleArm64.Proofs.Scene use Goes, Setting, Stands, register
+from RattleMini.Words use Command
+from RattleMiniProof.Machine.Meaning use CanRun, Frame, Rights, after
+from RattleMiniProof.Machine.Scene use Fits
+from X86.Init use BitVec, addBits, addNat, eqBits, if◌then◌else◌, ◌#◌, ◌+◌, ◌==◌, ◌⊎◌
+from X86.Proofs.Basics use eq_of_beq
+from X86.Std.BitVec use toNat
+use X86.Std.List
+from X86.Std.List use get?, length
+from std.Bool use Bool, false, true, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Option use none, none-ne-some, some, some-injective
+from std.Path use ap, fun_ext, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- The machine is about to run `code`, with the frame's registers and these bytes in memory.
+pub record Ready (frame : Frame) (rights : Rights) (code : List (BitVec 32)) (bytes : ℕ → ℕ)
+    (s : Machine) : Type 0 where
+  pub fits : Fits frame
+  pub loaded : CodeAt s.mem s.regs.pc code
+  pub pointer : register s frame_register ≡ frame.pointer
+  pub thread : register s thread_register ≡ frame.thread
+  pub image : register s image_register ≡ frame.image
+  pub has : Has s.mem bytes
+  -- What the command may touch, the program may touch. It may not write over its code.
+  pub reads :
+      (a : ℕ) → rights.may_read a ≡ true → (a < 2 ^ 56) × ((s.mem.perm (a # 64)).read ≡ true)
+  pub writes : (a : ℕ)
+      → rights.may_write a ≡ true
+      → (a < 2 ^ 56)
+        × ((s.mem.perm (a # 64)).write ≡ true)
+        × ((a < toNat s.regs.pc) ⊎ (toNat s.regs.pc + 4 * length code ≤ a))
+
+-- The machine has run `code` from `s` to its end, and memory has these bytes.
+pub record Done (frame : Frame) (code : List (BitVec 32)) (bytes : ℕ → ℕ) (s t : Machine)
+    : Type 0 where
+  pub place : t.regs.pc ≡ wordAt s.regs.pc (length code)
+  pub has : Has t.mem bytes
+  pub pointer : register t frame_register ≡ frame.pointer
+  pub thread : register t thread_register ≡ frame.thread
+  pub image : register t image_register ≡ frame.image
+  pub loaded : CodeAt t.mem s.regs.pc code
+  pub perms : t.mem.perm ≡ s.mem.perm
+
+each_survives : (code : Code)
+    → List.all code survives ≡ true
+    → (i : ℕ) (x : _) → get? code i ≡ some x
+    → survives x ≡ true
+each_survives [] _ i x h = absurd (none-ne-some x h)
+each_survives (y ∷ code) all zero x h = ap survives (sym (some-injective _ _ h)) ∙ (both all).0
+each_survives (y ∷ code) all (suc i) x h = each_survives code (both all).1 i x h
+
+first : (k : ℕ) → 0 + k ≡ k
+first k = omega
+
+start : (a : Addr) → a ≡ wordAt a 0
+unfolding wordAt
+start a = sym (plus_zero a)
+
+-- What `compile` checked
+compiled : (places : _) (c : Command) (code : List (BitVec 32))
+    → compile places c ≡ some code
+    → (command_compiles places c ≡ true)
+      × (List.all (command_code places c) survives ≡ true)
+      × (words (command_code places c) ≡ code)
+unfolding compile
+compiled places c code h =
+    go (command_compiles places c) (List.all (command_code places c) survives) refl refl h
+  where
+    go : (a b : Bool)
+        → command_compiles places c ≡ a
+        → List.all (command_code places c) survives ≡ b
+        → elim (a && b) [ true ↦ some (words (command_code places c)) | false ↦ none ] ≡ some code
+        → (command_compiles places c ≡ true)
+          × (List.all (command_code places c) survives ≡ true)
+          × (words (command_code places c) ≡ code)
+    go true true ea eb h = (ea, eb, some-injective _ _ h)
+    go true false _ _ h = absurd (none-ne-some code h)
+    go false _ _ _ h = absurd (none-ne-some code h)
+
+-- A run where X18 keeps its value
+keeps : (f : Reg → BitVec 64) (r : Reg) → put f r (f r) ≡ f
+unfolding put
+keeps f r = fun_ext λ q. go q (q == r) refl
+  where
+    go : (q : Reg) (b : Bool) → (q == r) ≡ b → (if b then f r else f q) ≡ f q
+    go q true same = ap f (sym (eq_of_beq q r same))
+    go q false _ = refl
+
+unchanged : (t : Machine) → withX18 t (t.regs.x (18 # 5)) ≡ t
+unfolding withX18
+unchanged t = ap (λ x. record t { regs = record t.regs { x = x } }) (keeps t.regs.x (18 # 5))
+
+pub undisturbed : {P : Machine → Type 0} {s : Machine} → Goes P s → Reaches s P
+undisturbed (Goes.here h) = Reaches-here h
+undisturbed {P} (Goes.next {t = t} first rest) =
+    Reaches-after first
+      (subst (λ u. Reaches u P) (unchanged t) (undisturbed (rest (t.regs.x (18 # 5)))))
+
+mod _ (frame : Frame) (rights : Rights) (c : Command) (code : List (BitVec 32)) where
+  -- X18 may change after each step, as macOS may change it.
+  pub correct_whatever_x18 : (bytes : ℕ → ℕ) (s : Machine)
+      → compile frame.places c ≡ some code
+      → Ready frame rights code bytes s
+      → CanRun frame rights bytes c
+      → Goes (Done frame code (after frame c bytes) s) s
+  correct_whatever_x18 bytes s is ready can =
+      let body = command_code frame.places c in
+      let checks = compiled frame.places c code is in
+      let same : length body ≡ length code = sym (words_length body) ∙ ap length checks.2 in
+      let at : Setting = record {
+        frame = frame;
+        fits = ready.fits;
+        rights = rights;
+        perm = s.mem.perm;
+        entry = s.regs.pc;
+        code = body;
+        decodes = λ i x found. survives_decodes x (each_survives body checks.1 i x found);
+        reads = ready.reads;
+        writes = λ a may.
+            let it = ready.writes a may in
+            (it.0, it.1,
+              subst (λ n. (a < toNat s.regs.pc) ⊎ (toNat s.regs.pc + 4 * n ≤ a)) (sym same) it.2);
+      } in
+      let stands : Stands at 0 bytes s = record {
+        place = start s.regs.pc;
+        pointer = ready.pointer;
+        thread = ready.thread;
+        image = ready.image;
+        loaded = subst (CodeAt s.mem s.regs.pc) (sym checks.2) ready.loaded;
+        perms = refl;
+        has = ready.has;
+      } in
+      runs_command at c checks.0 stands
+        (record { each = λ k x found. ap (get? body) (first k) ∙ found }) can
+        λ t it. Goes.here (record {
+          place = it.place ∙ ap (wordAt s.regs.pc) (first (length body) ∙ same);
+          has = it.has;
+          pointer = it.pointer;
+          thread = it.thread;
+          image = it.image;
+          loaded = subst (CodeAt t.mem s.regs.pc) checks.2 it.loaded;
+          perms = it.perms;
+        })
+
+  pub correct : (bytes : ℕ → ℕ) (s : Machine)
+      → compile frame.places c ≡ some code
+      → Ready frame rights code bytes s
+      → CanRun frame rights bytes c
+      → Reaches s (Done frame code (after frame c bytes) s)
+  correct bytes s is ready can = undisturbed (correct_whatever_x18 bytes s is ready can)

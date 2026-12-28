@@ -1,0 +1,214 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The code of each operator, once its operands are in registers.
+
+from Arm64.Exec use addSub, binaryResult, holds
+from Arm64.Instr use Instr
+from Arm64.MacOS.Process use withX18
+from Arm64.Machine use Machine, Result, run
+from Arm64.Proofs.Run use run_add, wordAt_next, wrote
+from Prim.Native.Nat use suc, ℕ, ◌<◌
+from RattleArm64.Code use
+    binary_code, compare_code, frame_register, image_register, last_bit, scratch, thread_register,
+    unary_code, unless_code
+from RattleArm64.Proofs.Counts use
+    of_count_ones, of_leading_zeros, of_sign_extend, of_trailing_zeros, of_zero_extend
+from RattleArm64.Proofs.Instructions use
+    run_and, run_binary, run_bitfield, run_cmp, run_cset, run_high, run_msub, run_multiply, run_or,
+    run_sub, run_unary, run_xor, tested
+from RattleArm64.Proofs.Numbers use
+    of_add, of_and, of_below, of_divide, of_equal, of_high, of_less, of_mul, of_or, of_remainder,
+    of_shift_left, of_shift_right, of_shift_right_signed, of_sub, of_xor
+from RattleArm64.Proofs.Scene use
+    Goes, Lies, Setting, Stands, differs, lies_head, lies_tail, put_register, register, set_x18,
+    stands_at, stands_on, take
+from RattleMini.Words use Binary, Unary
+from RattleMiniProof.Machine.Meaning use CanApply, apply, apply_unary
+from X86.Init use
+    BitVec, addBits, addNat, eqBits, mulBits, subBits, if◌then◌else◌, ◌#◌, ◌*◌, ◌+◌, ◌-◌, ◌==◌
+use X86.Std.BitVec
+from X86.Std.BitVec use toNat
+from X86.Std.List use get?, length
+from std.Bool use false
+from std.List use [], ◌∷◌
+from std.Option use some
+from std.Path use ◌∙◌, ◌≡◌
+
+-- The operands still in use are the same.
+abbrev pub Kept : (d : ℕ) (s t : Machine) → Type 0
+Kept d s t = (q : ℕ) → q < d → register t q ≡ register s q
+
+-- What follows code of `size` instructions that leaves `result` in register `d`.
+abbrev pub Then :
+    (P : Machine → Type 0) (at : Setting) (k : ℕ) (bytes : ℕ → ℕ) (d result : ℕ) (s : Machine)
+    → Type 0
+Then P at k bytes d result s =
+    (t : Machine) → Stands at k bytes t → register t d ≡ result → Kept d s t → Goes P t
+
+pub not_none : (r : ℕ) → r < 17 → (r # 5 == 31 # 5) ≡ false
+not_none r small = differs r 31 omega omega omega
+
+mod _ {P : Machine → Type 0} (at : Setting) {i : ℕ} {bytes : ℕ → ℕ} {s : Machine} where
+  pub one : {x : Instr} {v : BitVec 64} {result : ℕ} (d : ℕ)
+      → d < 16
+      → Stands at i bytes s
+      → get? at.code i ≡ some x
+      → run s x ≡ Result.ok (wrote s (d # 5) v)
+      → toNat v ≡ result
+      → Then P at (i + 1) bytes d result s
+      → Goes P s
+  one d small it found runs is rest =
+      put_register at d omega it found runs λ t it' value same.
+        rest t (stands_at at omega it') (value ∙ is) λ q below. same q omega omega
+
+  pub runs_unary : (op : Unary) (d : ℕ)
+      → d < 16
+      → Stands at i bytes s
+      → get? at.code i ≡ some (unary_code op d)
+      → Then P at (i + 1) bytes d (apply_unary op (register s d)) s
+      → Goes P s
+  unfolding unary_code
+  runs_unary (Unary.zero_extend w) d small it found rest =
+      one d small it found
+        (run_bitfield s (2 # 2) (0 # 6) (last_bit w # 6) (d # 5) (d # 5) (not_none d omega)
+          (not_none d omega))
+        (of_zero_extend w (s.regs.x (d # 5)) (s.regs.x (d # 5))) rest
+  runs_unary (Unary.sign_extend_from w) d small it found rest =
+      one d small it found
+        (run_bitfield s (0 # 2) (0 # 6) (last_bit w # 6) (d # 5) (d # 5) (not_none d omega)
+          (not_none d omega))
+        (of_sign_extend w (s.regs.x (d # 5)) (s.regs.x (d # 5))) rest
+  runs_unary Unary.leading_zeros d small it found rest =
+      one d small it found
+        (run_unary s (4 # 6) (d # 5) (d # 5) (not_none d omega) (not_none d omega))
+        (of_leading_zeros (s.regs.x (d # 5))) rest
+  runs_unary Unary.trailing_zeros d small it found rest =
+      one d small it found
+        (run_unary s (6 # 6) (d # 5) (d # 5) (not_none d omega) (not_none d omega))
+        (of_trailing_zeros (s.regs.x (d # 5))) rest
+  runs_unary Unary.count_ones d small it found rest =
+      one d small it found
+        (run_unary s (7 # 6) (d # 5) (d # 5) (not_none d omega) (not_none d omega))
+        (of_count_ones (s.regs.x (d # 5))) rest
+
+  -- CMP, then CSET
+  compares : (condition d result : ℕ)
+      → suc d < 16
+      → Stands at i bytes s
+      → Lies at.code i [ compare_code d (suc d), unless_code condition d ]
+      → toNat (
+          if holds (condition # 4) (addSub (1 # 1) (s.regs.x (d # 5)) (s.regs.x (suc d # 5))).1
+          then 0 # 64
+          else 1 # 64)
+        ≡ result
+      → Then P at (i + 2) bytes d result s
+      → Goes P s
+  unfolding withX18 tested
+  compares condition d result small it lies is rest =
+      let x = s.regs.x (d # 5) in
+      let y = s.regs.x (suc d # 5) in
+      take at it (lies_head lies)
+        (run_cmp s (suc d # 5) (d # 5) (not_none (suc d) omega) (not_none d omega))
+        λ u.
+          let t = withX18 (tested s x y) u in
+          put_register at {i = suc i} {s = t} d omega
+            (stands_on at (suc i) t.regs it (wordAt_next at.entry i s.regs.pc it.place)
+              (set_x18 s u u frame_register omega omega) (set_x18 s u u thread_register omega omega)
+              (set_x18 s u u image_register omega omega))
+            (lies_head (lies_tail lies)) (run_cset t (condition # 4) (d # 5) (not_none d omega))
+            λ w it' value same.
+              rest w (stands_at at omega it') (value ∙ is)
+                λ q below. same q omega omega ∙ set_x18 s u u q omega omega
+
+  pub runs_binary : (op : Binary) (d : ℕ)
+      → suc d < 16
+      → Stands at i bytes s
+      → Lies at.code i (binary_code op d)
+      → CanApply op (register s (suc d))
+      → Then P at
+          (i + length (binary_code op d))
+          bytes d
+          (apply op (register s d) (register s (suc d)))
+          s
+      → Goes P s
+  unfolding binary_code
+  runs_binary Binary.add d small it lies can rest =
+      one d omega it (lies_head lies)
+        (run_add s (suc d # 5) (d # 5) (d # 5) (not_none (suc d) omega) (not_none d omega)
+          (not_none d omega))
+        (of_add (s.regs.x (d # 5)) (s.regs.x (suc d # 5))) rest
+  runs_binary Binary.subtract d small it lies can rest =
+      one d omega it (lies_head lies)
+        (run_sub s (suc d # 5) (d # 5) (d # 5) (not_none (suc d) omega) (not_none d omega)
+          (not_none d omega))
+        (of_sub (s.regs.x (d # 5)) (s.regs.x (suc d # 5))) rest
+  runs_binary Binary.multiply d small it lies can rest =
+      one d omega it (lies_head lies)
+        (run_multiply s (suc d # 5) (d # 5) (d # 5) (not_none (suc d) omega) (not_none d omega)
+          (not_none d omega))
+        (of_mul (s.regs.x (d # 5)) (s.regs.x (suc d # 5))) rest
+  runs_binary Binary.multiply_high d small it lies can rest =
+      one d omega it (lies_head lies)
+        (run_high s (suc d # 5) (d # 5) (d # 5) (not_none (suc d) omega) (not_none d omega)
+          (not_none d omega))
+        (of_high (s.regs.x (d # 5)) (s.regs.x (suc d # 5))) rest
+  runs_binary Binary.and d small it lies can rest =
+      one d omega it (lies_head lies)
+        (run_and s (suc d # 5) (d # 5) (d # 5) (not_none (suc d) omega) (not_none d omega)
+          (not_none d omega))
+        (of_and (s.regs.x (d # 5)) (s.regs.x (suc d # 5))) rest
+  runs_binary Binary.or d small it lies can rest =
+      one d omega it (lies_head lies)
+        (run_or s (suc d # 5) (d # 5) (d # 5) (not_none (suc d) omega) (not_none d omega)
+          (not_none d omega))
+        (of_or (s.regs.x (d # 5)) (s.regs.x (suc d # 5))) rest
+  runs_binary Binary.xor d small it lies can rest =
+      one d omega it (lies_head lies)
+        (run_xor s (suc d # 5) (d # 5) (d # 5) (not_none (suc d) omega) (not_none d omega)
+          (not_none d omega))
+        (of_xor (s.regs.x (d # 5)) (s.regs.x (suc d # 5))) rest
+  runs_binary Binary.divide d small it lies can rest =
+      one d omega it (lies_head lies)
+        (run_binary s (suc d # 5) (2 # 6) (d # 5) (d # 5) (not_none (suc d) omega)
+          (not_none d omega) (not_none d omega))
+        (of_divide (s.regs.x (d # 5)) (s.regs.x (suc d # 5)) can) rest
+  runs_binary Binary.shift_left d small it lies can rest =
+      one d omega it (lies_head lies)
+        (run_binary s (suc d # 5) (8 # 6) (d # 5) (d # 5) (not_none (suc d) omega)
+          (not_none d omega) (not_none d omega))
+        (of_shift_left (s.regs.x (d # 5)) (s.regs.x (suc d # 5))) rest
+  runs_binary Binary.shift_right d small it lies can rest =
+      one d omega it (lies_head lies)
+        (run_binary s (suc d # 5) (9 # 6) (d # 5) (d # 5) (not_none (suc d) omega)
+          (not_none d omega) (not_none d omega))
+        (of_shift_right (s.regs.x (d # 5)) (s.regs.x (suc d # 5))) rest
+  runs_binary Binary.shift_right_signed d small it lies can rest =
+      one d omega it (lies_head lies)
+        (run_binary s (suc d # 5) (10 # 6) (d # 5) (d # 5) (not_none (suc d) omega)
+          (not_none d omega) (not_none d omega))
+        (of_shift_right_signed (s.regs.x (d # 5)) (s.regs.x (suc d # 5))) rest
+  runs_binary Binary.is_equal d small it lies can rest =
+      compares 1 d _ small it lies (of_equal (s.regs.x (d # 5)) (s.regs.x (suc d # 5))) rest
+  runs_binary Binary.is_below d small it lies can rest =
+      compares 2 d _ small it lies (of_below (s.regs.x (d # 5)) (s.regs.x (suc d # 5))) rest
+  runs_binary Binary.is_less d small it lies can rest =
+      compares 10 d _ small it lies (of_less (s.regs.x (d # 5)) (s.regs.x (suc d # 5))) rest
+  runs_binary Binary.remainder d small it lies can rest =
+      let x = s.regs.x (d # 5) in
+      let y = s.regs.x (suc d # 5) in
+      put_register at {s = s} scratch omega it (lies_head lies)
+        (run_binary s (suc d # 5) (2 # 6) (d # 5) (scratch # 5) (not_none (suc d) omega)
+          (not_none d omega) (not_none scratch omega))
+        λ t it' quotient same.
+          put_register at {i = suc i} {s = t} d omega it' (lies_head (lies_tail lies))
+            (run_msub t (suc d # 5) (d # 5) (scratch # 5) (d # 5) (not_none (suc d) omega)
+              (not_none d omega) (not_none scratch omega) (not_none d omega))
+            λ w it'' value same'.
+              rest w (stands_at at omega it'')
+                (value
+                  ∙ (λ j. toNat (
+                      BitVec.ext (t.regs.x (d # 5)) x (same d omega omega) j
+                      - BitVec.ext (t.regs.x (scratch # 5)) (binaryResult (2 # 6) x y) quotient j
+                        * BitVec.ext (t.regs.x (suc d # 5)) y (same (suc d) omega omega) j))
+                  ∙ of_remainder x y can)
+                λ q below. same' q omega omega ∙ same q omega omega

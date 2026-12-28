@@ -69,7 +69,7 @@ allows_of m p a (suc n) h =
 
 -- ## Contents
 
-byte_setByte : (m : Memory) (a : Addr) (b : BitVec 8) → (setByte m a b).byte a ≡ b
+pub byte_setByte : (m : Memory) (a : Addr) (b : BitVec 8) → (setByte m a b).byte a ≡ b
 unfolding setByte put
 byte_setByte m a b = ap (λ c. if c then b else m.byte a) (beq_self a)
 
@@ -83,7 +83,7 @@ byte_write_outside (suc n) m a b v h =
     byte_write_outside n _ (a + 1 # 64) b _ (outside_rest h)
     ∙ ap (λ c. if c then BitVec.setWidth 8 v else m.byte b) (beq_false_of_ne b a (outside_first h))
 
-toNat_read : (m : Memory) (a : Addr) (n : Nat)
+pub toNat_read : (m : Memory) (a : Addr) (n : Nat)
     → BitVec.toNat (read m a (suc n))
       ≡ BitVec.toNat (read m (a + 1 # 64) n) * 256 + BitVec.toNat (m.byte a)
 unfolding read BitVec.setWidth BitVec.append BitVec.ofNat BitVec.toNat
@@ -110,7 +110,7 @@ read_write_apart m a b n k v h =
     read_congr _ m b k λ i hi. byte_write_outside n m a (b + i # 64) v (h i hi)
 
 -- The rest of `v` after its first byte
-toNat_rest : (n : Nat) (v : BitVec (8 * suc n))
+pub toNat_rest : (n : Nat) (v : BitVec (8 * suc n))
     → BitVec.toNat (BitVec.setWidth (8 * n) (v >>> 8)) ≡ BitVec.toNat v / 256
 unfolding BitVec.setWidth BitVec.◌>>>◌ BitVec.ofNat BitVec.toNat
 toNat_rest n v =
@@ -119,7 +119,8 @@ toNat_rest n v =
     ∙ ap (◌% 2 ^ (8 * n)) (mod-eq_of_lt (lt_of_le_of_lt (div-le_self _ 256) (BitVec.toNat_lt v)))
     ∙ mod-eq_of_lt tail
 
-toNat_byte : {n : Nat} (v : BitVec n) → BitVec.toNat (BitVec.setWidth 8 v) ≡ BitVec.toNat v % 256
+pub toNat_byte :
+    {n : Nat} (v : BitVec n) → BitVec.toNat (BitVec.setWidth 8 v) ≡ BitVec.toNat v % 256
 unfolding BitVec.setWidth BitVec.ofNat BitVec.toNat
 toNat_byte v = refl
 

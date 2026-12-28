@@ -19,7 +19,7 @@ For stage 1, AnTT runs a small Rattle compiler that is itself written in AnTT. [
 
 ## On a Mac
 
-`bootstrap.sh` needs x86-64 Linux. [`apple/`](apple/README.md) reuses the reference front end and most of `backend/` to compile a program to arm64 code for macOS, through C. It is not verified.
+`bootstrap.sh` needs x86-64 Linux. [`apple/`](apple/README.md) reuses the reference front end and most of `backend/` to compile a program to arm64 code for macOS, through C. It is not verified. [`arm64/`](arm64/README.md) is the start of a verified backend for arm64.
 
 ## Rechecking proofs
 

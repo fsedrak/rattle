@@ -1,0 +1,244 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the instructions with one operand give, as numbers, and MOVK.
+
+from Arm64.Exec use leadingZeros, moveBits, trailingZeros, unaryResult
+from Prim.Native.Nat use bit_and, bit_or, min, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Instructions use Bits16, Bits32, Bits64, Bits8, Width
+from Rattle.assembler.specs.Loaded use sign_extend
+from Rattle.assembler.specs.Machine use bit_count, signed_shr
+from RattleArm64.Code use last_bit
+from RattleArm64.Proofs.Numbers use of_sshift
+from RattleLemmas.Bits use count_leading_zeros, count_low_ones, count_trailing_zeros
+from RattleLemmas.Proofs.Bits.Counting use
+    count_leading_zeros-le, count_leading_zeros_unique, count_trailing_zeros-le,
+    count_trailing_zeros_even, count_trailing_zeros_odd
+use X86.Base.Bits
+from X86.Init use BitVec, eqNat, ~~~◌, ◌#◌, ◌&&&◌, ◌<<<◌, ◌|||◌
+use X86.Std.BitVec
+from X86.Std.BitVec use toNat, toNat_lt
+use X86.Std.List
+use X86.Std.Option
+from native.Bits use
+    bit_and-bit_not-add, bit_and-le_left, bit_and-two-pow-sub-one, bit_and_comm, bit_not_of_lt,
+    bit_or_comm, mul-two-pow-bit_and, mul-two-pow-bit_or, two-pow-le-two-pow, two-pow-pos
+from native.Bool use eqb
+from native.Decide use dec_lt
+from native.Nat use
+    div-add-mod', div-div-eq-div-mul, div-eq_of_lt, div-le_self, div-lt_iff_lt-mul, lt_of_le_of_lt,
+    mod-eq_of_lt, mod-lt, mul-le-mul_right
+from std.Bool use Bool, false, true
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- ---- Extending
+
+pub of_zero_extend : (w : Width) (x old : BitVec 64)
+    → toNat (moveBits (2 # 2) (toNat (0 # 6)) (toNat (last_bit w # 6)) x old)
+      ≡ toNat x % 2 ^ bit_count w
+unfolding moveBits Bits.allOnes BitVec.allOnes BitVec.◌&&&◌ BitVec.◌<<<◌ BitVec.◌>>>◌ BitVec.ofNat
+    toNat
+of_zero_extend Bits8 x old =
+    rw (bit_and-two-pow-sub-one 8 (toNat x / 1 % 2 ^ 64)) (omega (toNat_lt x))
+of_zero_extend Bits16 x old =
+    rw (bit_and-two-pow-sub-one 16 (toNat x / 1 % 2 ^ 64)) (omega (toNat_lt x))
+of_zero_extend Bits32 x old =
+    rw (bit_and-two-pow-sub-one 32 (toNat x / 1 % 2 ^ 64)) (omega (toNat_lt x))
+of_zero_extend Bits64 x old =
+    rw (bit_and-two-pow-sub-one 64 (toNat x / 1 % 2 ^ 64)) (omega (toNat_lt x))
+
+pub of_sign_extend : (w : Width) (x old : BitVec 64)
+    → toNat (moveBits (0 # 2) (toNat (0 # 6)) (toNat (last_bit w # 6)) x old)
+      ≡ sign_extend (bit_count w) (toNat x)
+unfolding moveBits Bits.sshiftRight BitVec.sshiftRight BitVec.getLsbD BitVec.~~~◌ BitVec.◌<<<◌
+    BitVec.◌>>>◌ BitVec.ofNat toNat sign_extend signed_shr
+of_sign_extend Bits8 x old =
+    let y = BitVec.◌<<<◌ (BitVec.◌>>>◌ x 0) 56 in rw (of_sshift y 56 omega) (grind (toNat_lt x))
+of_sign_extend Bits16 x old =
+    let y = BitVec.◌<<<◌ (BitVec.◌>>>◌ x 0) 48 in rw (of_sshift y 48 omega) (grind (toNat_lt x))
+of_sign_extend Bits32 x old =
+    let y = BitVec.◌<<<◌ (BitVec.◌>>>◌ x 0) 32 in rw (of_sshift y 32 omega) (grind (toNat_lt x))
+of_sign_extend Bits64 x old =
+    let y = BitVec.◌<<<◌ (BitVec.◌>>>◌ x 0) 0 in rw (of_sshift y 0 omega) (grind (toNat_lt x))
+
+-- ---- Counting
+
+odd : (n : ℕ) → eqb (n % 2) 1 ≡ true → n % 2 ≡ 1
+odd n e = grind
+
+even : (n : ℕ) → eqb (n % 2) 1 ≡ false → n % 2 ≡ 0
+even n e = grind
+
+halve : (a k : ℕ) → a / 2 ^ k / 2 ≡ a / 2 ^ suc k
+halve a k = div-div-eq-div-mul a (2 ^ k) 2 ∙ ap (a /◌) omega
+
+high_bit : (a n : ℕ) → a < 2 ^ suc n → eqb (a / 2 ^ n % 2) 1 ≡ true → 2 ^ n ≤ a
+high_bit a n below e = elim (dec_lt a (2 ^ n)) [
+  | yes under ↦ absurd (nothing (div-eq_of_lt under))
+  | no over ↦ omega over
+]
+  where
+    nothing : a / 2 ^ n ≡ 0 → ⊥
+    nothing none = grind
+
+no_high_bit : (a n : ℕ) → a < 2 ^ suc n → eqb (a / 2 ^ n % 2) 1 ≡ false → a < 2 ^ n
+no_high_bit a n below e =
+    let quotient : a / 2 ^ n < 2 = (div-lt_iff_lt-mul (two-pow-pos n)).1 (omega below) in
+    let none : a / 2 ^ n ≡ 0 = grind in
+    omega (ap (◌* 2 ^ n) none, div-add-mod' a (2 ^ n), mod-lt a (two-pow-pos n))
+
+small_count : {n m : ℕ} → n ≡ m → m ≤ 64 → n % 2 ^ 64 ≡ m
+small_count same small = omega
+
+count_low_ones-le : (width n : ℕ) → count_low_ones width n ≤ width
+unfolding count_low_ones
+count_low_ones-le zero n = omega
+count_low_ones-le (suc width) n = omega (count_low_ones-le width (n / 2))
+
+whole : (a : ℕ) → a / 2 ^ 0 ≡ a
+whole a = omega
+
+mod _ (x : BitVec 64) where
+  bit_at : (i : ℕ) → i < 64 → Bits.bit x i ≡ eqb (toNat x / 2 ^ i % 2) 1
+  unfolding Bits.bit BitVec.getLsbD BitVec.◌>>>◌ BitVec.ofNat toNat
+  bit_at i inside =
+      let amount : min i 64 ≡ i = omega in
+      rw (amount, mod-eq_of_lt (lt_of_le_of_lt (div-le_self (toNat x) (2 ^ i)) (toNat_lt x))) grind
+
+  bit_is :
+      (start n : ℕ) → start + suc n ≡ 64 → eqb (toNat x / 2 ^ n % 2) 1 ≡ Bits.bit x (63 - start)
+  bit_is start n total =
+      let place : 63 - start ≡ n = omega in sym (bit_at n omega) ∙ ap (Bits.bit x) (sym place)
+
+  leading : (start n : ℕ)
+      → start + n ≡ 64
+      → toNat x < 2 ^ n
+      → Option.getD (List.find? (λ i. Bits.bit x (64 - 1 - i)) (List.range' start n)) 64
+        ≡ count_leading_zeros 64 (toNat x)
+  leading start zero total below = count_leading_zeros_unique 64 (toNat x) 64 0 omega below omega
+  leading start (suc n) total below =
+      go (Bits.bit x (63 - start)) refl λ less. leading (suc start) n omega less
+    where
+      go : (b : Bool)
+          → Bits.bit x (63 - start) ≡ b
+          → (toNat x < 2 ^ n
+              → Option.getD
+                  (List.find? (λ i. Bits.bit x (64 - 1 - i)) (List.range' (suc start) n))
+                  64
+                ≡ count_leading_zeros 64 (toNat x))
+          → Option.getD
+              (elim b [
+                | true ↦ Option.some start
+                | false ↦ List.find? (λ i. Bits.bit x (64 - 1 - i)) (List.range' (suc start) n)
+              ])
+              64
+            ≡ count_leading_zeros 64 (toNat x)
+      go true e later =
+          count_leading_zeros_unique 64 (toNat x) start (suc n) total below
+            (omega (high_bit (toNat x) n below (bit_is start n total ∙ e)))
+      go false e later = later (no_high_bit (toNat x) n below (bit_is start n total ∙ e))
+
+  trailing : (start n : ℕ)
+      → start + n ≡ 64
+      → Option.getD (List.find? (λ i. Bits.bit x i) (List.range' start n)) 64
+        ≡ start + count_trailing_zeros n (toNat x / 2 ^ start)
+  trailing start zero total = omega (total, count_trailing_zeros-le 0 (toNat x / 2 ^ start))
+  trailing start (suc n) total = go (Bits.bit x start) refl (trailing (suc start) n omega)
+    where
+      go : (b : Bool)
+          → Bits.bit x start ≡ b
+          → Option.getD (List.find? (λ i. Bits.bit x i) (List.range' (suc start) n)) 64
+            ≡ suc start + count_trailing_zeros n (toNat x / 2 ^ suc start)
+          → Option.getD
+              (elim b [
+                | true ↦ Option.some start
+                | false ↦ List.find? (Bits.bit x) (List.range' (suc start) n)
+              ])
+              64
+            ≡ start + count_trailing_zeros (suc n) (toNat x / 2 ^ start)
+      go true e later =
+          omega (
+            count_trailing_zeros_odd n (toNat x / 2 ^ start) (odd _ (sym (bit_at start omega) ∙ e)))
+      go false e later = omega (later,
+          count_trailing_zeros_even n (toNat x / 2 ^ start) (even _ (sym (bit_at start omega) ∙ e)),
+          ap (count_trailing_zeros n) (halve (toNat x) start))
+
+  ones : (start n : ℕ)
+      → start + n ≡ 64
+      → List.countP (λ i. Bits.bit x i) (List.range' start n)
+        ≡ count_low_ones n (toNat x / 2 ^ start)
+  unfolding count_low_ones
+  ones start zero total = refl
+  ones start (suc n) total = go (Bits.bit x start) refl (ones (suc start) n omega)
+    where
+      go : (b : Bool)
+          → Bits.bit x start ≡ b
+          → List.countP (λ i. Bits.bit x i) (List.range' (suc start) n)
+            ≡ count_low_ones n (toNat x / 2 ^ suc start)
+          → (elim b [
+            | true ↦ suc (List.countP (Bits.bit x) (List.range' (suc start) n))
+            | false ↦ List.countP (Bits.bit x) (List.range' (suc start) n)
+          ])
+            ≡ toNat x / 2 ^ start % 2 + count_low_ones n (toNat x / 2 ^ start / 2)
+      go true e later = omega (later, odd _ (sym (bit_at start omega) ∙ e),
+          ap (count_low_ones n) (halve (toNat x) start))
+      go false e later = omega (later, even _ (sym (bit_at start omega) ∙ e),
+          ap (count_low_ones n) (halve (toNat x) start))
+
+  pub of_leading_zeros : toNat (unaryResult (4 # 6) x) ≡ count_leading_zeros 64 (toNat x)
+  unfolding unaryResult leadingZeros BitVec.ofNat toNat
+  of_leading_zeros =
+      small_count (leading 0 64 refl (toNat_lt x)) (count_leading_zeros-le 64 (toNat x))
+
+  pub of_trailing_zeros : toNat (unaryResult (6 # 6) x) ≡ count_trailing_zeros 64 (toNat x)
+  unfolding unaryResult trailingZeros BitVec.ofNat toNat
+  of_trailing_zeros =
+      small_count (trailing 0 64 refl ∙ omega (ap (count_trailing_zeros 64) (whole (toNat x))))
+        (count_trailing_zeros-le 64 (toNat x))
+
+  pub of_count_ones : toNat (unaryResult (7 # 6) x) ≡ count_low_ones 64 (toNat x)
+  unfolding unaryResult BitVec.ofNat toNat
+  of_count_ones =
+      small_count (ones 0 64 refl ∙ ap (count_low_ones 64) (whole (toNat x)))
+        (count_low_ones-le 64 (toNat x))
+
+-- ---- MOVK
+
+merge : (a n s : ℕ)
+    → a < 2 ^ s
+    → n < 2 ^ 16
+    → s ≤ 48
+    → bit_or (bit_and a (2 ^ 64 - 1 - 65535 * 2 ^ s)) (n * 2 ^ s) ≡ a + n * 2 ^ s
+merge a n s below small near =
+    let power : 2 ^ s ≤ 2 ^ 48 = two-pow-le-two-pow s 48 near in
+    let mask : ℕ = 65535 * 2 ^ s in
+    let clear : bit_and a mask ≡ 0 = bit_and_comm a mask ∙ mul-two-pow-bit_and s 65535 a below in
+    let kept : bit_and a (2 ^ 64 - 1 - mask) ≡ a =
+      ap (bit_and a) (sym (bit_not_of_lt 64 mask omega))
+      ∙ omega (bit_and-bit_not-add 64 a mask, clear) in
+    ap (λ k. bit_or k (n * 2 ^ s)) kept
+    ∙ bit_or_comm a (n * 2 ^ s)
+    ∙ omega (mul-two-pow-bit_or s n a below)
+
+pub of_movk : (x : BitVec 64) (n : BitVec 16) (index : BitVec 2) (s : ℕ)
+    → 16 * toNat index ≡ s
+    → toNat x < 2 ^ s
+    → toNat (
+        (x &&& ~~~ (0xFFFF # 64 <<< (16 * toNat index)))
+        ||| (Bits.zext 64 n <<< (16 * toNat index)))
+      ≡ toNat x + toNat n * 2 ^ s
+unfolding BitVec.◌&&&◌ BitVec.◌|||◌ BitVec.~~~◌ BitVec.◌<<<◌ Bits.zext BitVec.setWidth BitVec.ofNat
+    toNat
+of_movk x n index s same below =
+    let near : s ≤ 48 = omega (same, toNat_lt index) in
+    let power : 2 ^ s ≤ 2 ^ 48 = two-pow-le-two-pow s 48 near in
+    let small = toNat_lt n in
+    let amount : min (16 * toNat index) 64 ≡ s = omega in
+    let shifted : toNat n * 2 ^ s ≤ 65535 * 2 ^ s = mul-le-mul_right (2 ^ s) omega in
+    let one : toNat n % 2 ^ 64 ≡ toNat n = omega in
+    let two : 65535 * 2 ^ s % 2 ^ 64 ≡ 65535 * 2 ^ s = omega in
+    let three : toNat n * 2 ^ s % 2 ^ 64 ≡ toNat n * 2 ^ s = omega in
+    let four : (2 ^ 64 - 1 - 65535 * 2 ^ s) % 2 ^ 64 ≡ 2 ^ 64 - 1 - 65535 * 2 ^ s = omega in
+    let five : bit_and (toNat x) (2 ^ 64 - 1 - 65535 * 2 ^ s) % 2 ^ 64
+        ≡ bit_and (toNat x) (2 ^ 64 - 1 - 65535 * 2 ^ s) =
+      omega (bit_and-le_left (toNat x) (2 ^ 64 - 1 - 65535 * 2 ^ s), toNat_lt x) in
+    rw (amount, one, two, three, four, five, merge (toNat x) (toNat n) s below small near) omega

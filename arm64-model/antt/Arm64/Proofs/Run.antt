@@ -69,7 +69,7 @@ step_known s w i aligned low right word known =
       else runWord s (word j) (decode (word j)))
     ∙ ap (runWord s w) known
 
-toNat_wordAt : (entry : Addr) (i n : Nat)
+pub toNat_wordAt : (entry : Addr) (i n : Nat)
     → BitVec.toNat entry + 4 * n ≤ 2 ^ 56
     → i < n
     → BitVec.toNat (wordAt entry i) ≡ BitVec.toNat entry + 4 * i
@@ -170,10 +170,10 @@ wordAt_next entry i pc e =
     ap (◌+ 4 # 64) e ∙ plus_plus entry (4 * i) 4 ∙ ap (λ k. entry + k # 64) omega
 
 -- Any state but for the registers, one instruction on
-advance : Memory → Regs → Machine
+unfoldable pub advance : Memory → Regs → Machine
 advance m r = record { regs = record r { pc = r.pc + 4 # 64 }; mem = m }
 
-written : (s : Machine) (r : Reg) (a v : BitVec 64)
+pub written : (s : Machine) (r : Reg) (a v : BitVec 64)
     → (r == 31 # 5) ≡ false
     → a ≡ v
     → advance s.mem (State.set s.regs r a) ≡ wrote s r v
@@ -182,7 +182,7 @@ written s r a v nz e =
     λ j. advance s.mem (if nz j then s.regs else record s.regs { x = put s.regs.x r (e j) })
 
 -- What the operands come to
-self : (x : BitVec 64) → Bits.zext 64 x ≡ x
+pub self : (x : BitVec 64) → Bits.zext 64 x ≡ x
 unfolding Bits.zext BitVec.setWidth BitVec.ofNat BitVec.toNat
 self x = BitVec.ext _ _ (omega (BitVec.toNat_lt x))
 
@@ -196,14 +196,14 @@ or_zero x =
     BitVec.ext _ _
       (ap (◌% 2 ^ 64) (zero-bit_or (BitVec.toNat x)) ∙ mod-eq_of_lt (BitVec.toNat_lt x))
 
-get_of : (s : Regs) (r : Reg) → (r == 31 # 5) ≡ false → State.get s r ≡ s.x r
+pub get_of : (s : Regs) (r : Reg) → (r == 31 # 5) ≡ false → State.get s r ≡ s.x r
 unfolding State.get
 get_of s r nz j = if nz j then 0 # 64 else s.x r
 
-reg_of : (s : Regs) (r : Reg) → (r == 31 # 5) ≡ false → Bits.zext 64 (State.get s r) ≡ s.x r
+pub reg_of : (s : Regs) (r : Reg) → (r == 31 # 5) ≡ false → Bits.zext 64 (State.get s r) ≡ s.x r
 reg_of s r nz = self _ ∙ get_of s r nz
 
-shifted_of :
+pub shifted_of :
     (s : Regs) (r : Reg) → (r == 31 # 5) ≡ false → Bits.zext 64 (State.get s r) <<< 0 ≡ s.x r
 shifted_of s r nz = unshifted _ ∙ get_of s r nz
 
@@ -376,11 +376,11 @@ run_adrp s rd nz =
     ap Result.ok (written s rd _ _ nz (self _ ∙ plus_zero (s.regs.pc &&& ~~~ (0xFFF # 64))))
 
 -- An access to an address without a tag asks memory at once.
-untagged_ok : (a : Addr) → Bits.slice a 56 8 ≡ 0 # 8 → Exec.untagged a ≡ pure tt
+pub untagged_ok : (a : Addr) → Bits.slice a 56 8 ≡ 0 # 8 → Exec.untagged a ≡ pure tt
 unfolding Exec.untagged BitVec.ofNat BitVec.toNat
 untagged_ok a tag j = if tag j == 0 # 8 then pure tt else leave Exit.stuck
 
-base_ok : (rn : Reg)
+pub base_ok : (rn : Reg)
     → (rn == 31 # 5) ≡ false
     → Exec.base rn false ≡ λ r. Prog.ret (Bits.zext 64 (r.x rn), r)
 unfolding Exec.base Exec.regSp State.getSp ◌>>=◌ Prog-bind pure regs leave
@@ -391,7 +391,7 @@ base_ok rn nz j r =
       r
 
 -- A load of 8 bytes, once its address is known to have no tag
-load_ok : (a a' : Addr) (rt : Reg)
+pub load_ok : (a a' : Addr) (rt : Reg)
     → a ≡ a'
     → Bits.slice a' 56 8 ≡ 0 # 8
     → Exec.transfer Access.load (0 # 1) 8 a rt plain ≡ λ r.

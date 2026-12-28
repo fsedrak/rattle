@@ -83,6 +83,8 @@ cd lean && lake build                            # checks all proofs, and builds
 
 To prove a function, copy its words from `xcrun llvm-objdump -d` and follow `lean/Example/Sum.lean`: `step_code` finds the instruction at PC, and `run_instr` works out what it does. For a whole program, write its file with `test/embed.py`, and follow `lean/Example/Hello.lean`: `correct_of_safe` asks for `Safe`, which `Safe.at`, `Safe.write` and `Safe.exit` take apart. `test/embed.py` with `--antt` writes the file for AnTT, where `antt/Arm64/Example` has the same two proofs.
 
-## Not connected to Rattle yet
+## What uses it in Rattle
 
-Rattle's compiler makes x86-64 programs, and proves them in AnTT against `../x86-model`. [The path to arm64](../rattle/bootstrap/apple/README.md) goes through C and clang and proves nothing, so nothing in Rattle uses this model. The AnTT version is what a proved backend for arm64 could be based on.
+[The start of a proved arm64 backend](../rattle/bootstrap/arm64/README.md) is based on the AnTT version. It compiles the small language under Rattle's bootstrap backend, except for what needs loops, and can't compile a Rattle program yet.
+
+Rattle's compiler still makes x86-64 programs, and proves them in AnTT against `../x86-model`. [The path to arm64 for whole programs](../rattle/bootstrap/apple/README.md) goes through C and clang and proves nothing.

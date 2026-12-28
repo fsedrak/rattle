@@ -1,0 +1,210 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The code of a word computes its value, and changes no memory.
+
+from Arm64.Machine use Machine
+from Arm64.Proofs.Run use run_add, run_mov
+from Prim.Native.Nat use suc, ℕ, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Machine use byte_count, load, negate, wrap
+from RattleArm64.Assembly use both
+from RattleArm64.Code use
+    Code, add_code, binary_code, compiles, depths, either, frame_register, image_register, jump,
+    load_code, put_number, subtract_code, thread_register, unary_code, word_code
+from RattleArm64.Proofs.Instructions use run_sub
+from RattleArm64.Proofs.Numbers use of_add, of_sub
+from RattleArm64.Proofs.Operators use Then, not_none, one, runs_binary, runs_unary
+from RattleArm64.Proofs.Pieces use runs_either, runs_load, runs_number, runs_over
+from RattleArm64.Proofs.Scene use
+    Goes, Lies, Setting, Stands, differs, length-append, lies_first, lies_head, lies_second,
+    register, stands_at
+from RattleMini.Item use Places
+from RattleMini.Words use Word
+from RattleMiniProof.Machine.Meaning use CanApply, CanCompute, apply, apply_unary, value
+from X86.Init use addNat, ◌#◌, ◌+◌
+from X86.Std.BitVec use toNat_lt
+from X86.Std.List use length
+from native.Bool use eqb, ltb
+from std.Bool use cond, false, false≢true, true
+from std.List use [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ap, ap₂, refl, subst, sym, ◌∙◌, ◌≡◌
+
+shallow : (d : ℕ) → ltb d depths ≡ true → d < 16
+shallow d h = grind
+
+pub if_filled : {A : Type 0} (n : ℕ) (a b : A) → ¬ (n ≡ 0) → a ≡ cond (eqb n 0) b a
+if_filled n a b filled = grind
+
+pub if_none : {A : Type 0} (n : ℕ) (a b : A) → n ≡ 0 → b ≡ cond (eqb n 0) b a
+if_none n a b is_none = grind
+
+difference : (a b : ℕ) → b ≤ a → a < 2 ^ 64 → wrap (a + negate (wrap b)) ≡ a - b
+difference a b less small = omega
+
+mod _ (places : Places) where
+  -- A word that compiles is computed in a register.
+  pub in_registers : (w : Word) (d : ℕ) → compiles places w d ≡ true → d < 16
+  unfolding compiles
+  in_registers (Word.number _) d ok = shallow d ok
+  in_registers (Word.below _) d ok = shallow d ok
+  in_registers (Word.above _) d ok = shallow d ok
+  in_registers (Word.address_of item) d ok = go (places item) ok
+    where
+      go : (o : Option ℕ) → elim o [ some offset ↦ ltb d depths | none ↦ false ] ≡ true → d < 16
+      go (some _) h = shallow d h
+      go none h = absurd (false≢true h)
+  in_registers Word.thread_pointer d ok = shallow d ok
+  in_registers (Word.load _ a) d ok = in_registers a d ok
+  in_registers (Word.unary _ a) d ok = in_registers a d ok
+  in_registers (Word.binary _ a b) d ok = in_registers a d (both ok).0
+  in_registers (Word.choose test _ _) d ok = in_registers test d (both ok).0
+  in_registers (Word.long_quotient _ _ _ _ _) d ok = absurd (false≢true ok)
+  in_registers (Word.long_remainder _ _ _ _ _) d ok = absurd (false≢true ok)
+  in_registers (Word.compare_bytes _ _ _) d ok = absurd (false≢true ok)
+
+mod _ {P : Machine → Type 0} (at : Setting) {bytes : ℕ → ℕ} where
+  abbrev meaning : Word → ℕ
+  meaning = value at.frame bytes
+
+  abbrev code_of : Word → (d : ℕ) → Code
+  code_of = word_code at.frame.places
+
+  -- An offset from a register that stays the same: the frame's or the image's
+  runs_above : (base offset n d : ℕ) {i : ℕ} {s : Machine}
+      → d < 16
+      → base < 31
+      → 16 < base
+      → Stands at i bytes s
+      → Lies at.code i (put_number d offset ++ [ add_code d base d ])
+      → ((t : Machine) → Stands at (i + length (put_number d offset)) bytes t → register t base ≡ n)
+      → n + offset < 2 ^ 64
+      → Then P at (i + length (put_number d offset ++ [ add_code d base d ])) bytes d (n + offset) s
+      → Goes P s
+  runs_above base offset n d {i} {s} small low high it lies is_base inside rest =
+      runs_number at d offset small it (lies_first lies) λ t it1 v1 k1.
+        one at d small it1 (lies_head (lies_second lies))
+          (run_add t (d # 5) (base # 5) (d # 5) (not_none d omega)
+            (differs base 31 omega omega omega) (not_none d omega))
+          (of_add (t.regs.x (base # 5)) (t.regs.x (d # 5))
+            ∙ ap₂ (λ a b. wrap (a + b)) (is_base t it1) v1
+            ∙ omega inside)
+          λ w it2 v2 k2.
+            rest w
+              (stands_at at (omega (length-append (put_number d offset) [ add_code d base d ])) it2)
+              v2 λ q below. k2 q below ∙ k1 q below
+
+  pub runs_word : (w : Word) (d : ℕ) {i : ℕ} {s : Machine}
+      → compiles at.frame.places w d ≡ true
+      → Stands at i bytes s
+      → Lies at.code i (word_code at.frame.places w d)
+      → CanCompute at.frame at.rights bytes w
+      → Then P at (i + length (word_code at.frame.places w d)) bytes d (value at.frame bytes w) s
+      → Goes P s
+  unfolding compiles word_code value CanCompute either
+  runs_word (Word.number n) d ok it lies can rest = runs_number at d n (shallow d ok) it lies rest
+  runs_word (Word.below offset) d ok it lies can rest =
+      let small = shallow d ok in
+      runs_number at d offset small it (lies_first lies) λ t it1 v1 k1.
+        let base = it1.pointer in
+        let base_small = toNat_lt (t.regs.x (frame_register # 5)) in
+        one at d small it1 (lies_head (lies_second lies))
+          (run_sub t (d # 5) (frame_register # 5) (d # 5) (not_none d omega)
+            (differs frame_register 31 omega omega omega) (not_none d omega))
+          (of_sub (t.regs.x (frame_register # 5)) (t.regs.x (d # 5))
+            ∙ ap₂ (λ a b. wrap (a + negate b)) base v1
+            ∙ difference at.frame.pointer offset can (omega (base, base_small)))
+          λ w it2 v2 k2.
+            rest w
+              (stands_at at
+                (omega (length-append (put_number d offset) [ subtract_code d frame_register d ]))
+                it2)
+              v2 λ q below. k2 q below ∙ k1 q below
+  runs_word (Word.above offset) d ok it lies can rest =
+      runs_above frame_register offset at.frame.pointer d (shallow d ok) omega omega it lies
+        (λ t it'. it'.pointer) can rest
+  runs_word (Word.address_of item) d {i} {s} ok it lies can rest =
+      go (at.frame.places item) refl ok lies rest
+    where
+      go : (o : Option ℕ)
+          → at.frame.places item ≡ o
+          → elim o [ some offset ↦ ltb d depths | none ↦ false ] ≡ true
+          → Lies at.code i (elim o [
+            | some offset ↦ put_number d offset ++ [ add_code d image_register d ]
+            | none ↦ []
+          ])
+          → Then P at
+              (i
+                + length (elim o [
+                  | some offset ↦ put_number d offset ++ [ add_code d image_register d ]
+                  | none ↦ []
+                ]))
+              bytes d
+              (elim o [ some offset ↦ at.frame.image + offset | none ↦ 0 ])
+              s
+          → Goes P s
+      go (some offset) found ok lies rest =
+          runs_above image_register offset at.frame.image d (shallow d ok) omega omega it lies
+            (λ t it'. it'.image) (omega (at.fits.places item offset found).1) rest
+      go none _ ok _ _ = absurd (false≢true ok)
+  runs_word Word.thread_pointer d {s = s} ok it lies can rest =
+      one at d (shallow d ok) it (lies_head lies)
+        (run_mov s (thread_register # 5) (d # 5) (differs thread_register 31 omega omega omega)
+          (not_none d (omega (shallow d ok))))
+        it.thread rest
+  runs_word (Word.load w a) d {i} ok it lies can rest =
+      runs_word a d ok it (lies_first lies) can.0 λ t it1 v1 k1.
+        runs_load at w d (in_registers at.frame.places a d ok) it1 (lies_head (lies_second lies))
+          (rw v1 can.1)
+          λ t2 it2 v2 k2.
+            rest t2 (stands_at at (omega (length-append (code_of a d) [ load_code w d d 0 ])) it2)
+              (v2 ∙ ap (λ a. load (byte_count w) a bytes) v1) λ q below. k2 q below ∙ k1 q below
+  runs_word (Word.unary op a) d ok it lies can rest =
+      runs_word a d ok it (lies_first lies) can λ t it1 v1 k1.
+        runs_unary at op d (in_registers at.frame.places a d ok) it1 (lies_head (lies_second lies))
+          λ t2 it2 v2 k2.
+            rest t2 (stands_at at (omega (length-append (code_of a d) [ unary_code op d ])) it2)
+              (v2 ∙ ap (apply_unary op) v1) λ q below. k2 q below ∙ k1 q below
+  runs_word (Word.binary op a b) d ok it lies can rest =
+      let l2 = lies_second lies in
+      runs_word a d (both ok).0 it (lies_first lies) can.0 λ t it1 v1 k1.
+        runs_word b (suc d) (both ok).1 it1 (lies_first l2) can.1 λ t2 it2 v2 k2.
+          let left = k2 d omega ∙ v1 in
+          runs_binary at op d (in_registers at.frame.places b (suc d) (both ok).1) it2
+            (lies_second l2) (subst (CanApply op) (sym v2) can.2)
+            λ t3 it3 v3 k3.
+              rest t3
+                (stands_at at
+                  (omega (length-append (code_of a d) (code_of b (suc d) ++ binary_code op d),
+                    length-append (code_of b (suc d)) (binary_code op d)))
+                  it3)
+                (v3 ∙ ap₂ (apply op) left v2) λ q below. k3 q below ∙ k2 q omega ∙ k1 q below
+  runs_word (Word.choose test a b) d {i} ok it lies can rest =
+      let ok2 = both ok in
+      let ok3 = both ok2.1 in
+      let ok4 = both ok3.1 in
+      let near = both ok4.1 in
+      let first = code_of a d in
+      let second = code_of b d in
+      let l2 = lies_second lies in
+      let small = in_registers at.frame.places test d ok2.0 in
+      let size = length-append (code_of test d) (either d first second) in
+      let whole = length-append first (jump (length second) ∷ second) in
+      let k = i + length (code_of test d) in
+      runs_word test d ok2.0 it (lies_first lies) can.0 λ t it1 v1 k1.
+        runs_either at d first second small it1 l2 near.0
+          (λ filled t2 it2 same l3.
+            let is_filled : ¬ (meaning test ≡ 0) = λ is_zero. filled (v1 ∙ is_zero) in
+            runs_word a d ok3.0 it2 l3 (can.1 is_filled) λ t3 it3 v3 k3.
+              runs_over at d first second it3 l2 near.1 λ t4 it4 same'.
+                rest t4 (stands_at at (omega size) it4)
+                  (same' d omega ∙ v3 ∙ if_filled (meaning test) (meaning a) (meaning b) is_filled)
+                  λ q below. same' q omega ∙ k3 q below ∙ same q omega ∙ k1 q below)
+          λ is_zero t2 it2 same l3.
+            let is_none : meaning test ≡ 0 = sym v1 ∙ is_zero in
+            runs_word b d ok4.0 it2 l3 (can.2 is_none) λ t3 it3 v3 k3.
+              rest t3 (stands_at at (omega (size, whole)) it3)
+                (v3 ∙ if_none (meaning test) (meaning a) (meaning b) is_none)
+                λ q below. k3 q below ∙ same q omega ∙ k1 q below
+  runs_word (Word.long_quotient _ _ _ _ _) d ok it lies can rest = absurd (false≢true ok)
+  runs_word (Word.long_remainder _ _ _ _ _) d ok it lies can rest = absurd (false≢true ok)
+  runs_word (Word.compare_bytes _ _ _) d ok it lies can rest = absurd (false≢true ok)
