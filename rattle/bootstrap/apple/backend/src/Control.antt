@@ -1,0 +1,214 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A function's body as C. This follows `RattleMini.Control`, which plans the frame.
+--
+-- Every `block` and `loop` ends in a local label, which is named by how many are open around it.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌-◌
+from Prim.Native.String use String, ◌++◌ as append
+from Rattle.assembler.specs.Instructions use Bits64
+from RattleApple.Statements use
+    atomic, atomic_store, fetch, float, function_call, passed_text, routine
+from RattleApple.Text use Text, empty, frame, n, t, ◌⋅◌
+from RattleApple.Words use command, value
+from RattleDenotation.Context use Context, concrete
+from RattleDenotation.Denotation use context_of
+from RattleDenotation.Tables use late_method
+from RattleLanguage.Options use all, bind, is_some, only_if, traverse, ◌>>=◌
+use RattleLanguage.Syntax as M
+from RattleLanguage.Syntax use
+    Arms, Body, Function, FunctionRef, Intrinsic, Operand, Rvalue, Statement, Ty, abort, arm,
+    assign, block, exit, intrinsic, label, local_types, loop, otherwise, return, skip, switch,
+    unreachable, user_abort, with_storage, ◌⨾◌
+from RattleLanguage.Types use Concrete, Declarations
+from RattleLanguage.Value use Callee
+from RattleMini.Control use bits_of, homes_from, is_one_of, plan_for, storage_at
+from RattleMini.Frames use Home, Plan, first_home
+from RattleMini.Item use Places
+from RattleMini.Objects use alignment, object, size
+use RattleMini.Operands
+use RattleMini.Simple
+from RattleMini.Statements.Calls use Passed, a_number, as_word, is_word
+from RattleMini.Words use above, below, store
+from native.Bool use leb, ltb
+from native.List use length, take
+from std.Bool use Bool, false, true, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+
+abbrev braced : Text → Text
+braced it = t "{" ⋅ it ⋅ t "}"
+
+label_name : (depth : ℕ) → Text
+label_name depth = t "x" ⋅ n depth
+
+labeled : (depth : ℕ) → Text → Text
+labeled depth body =
+    t "{__label__ " ⋅ label_name depth ⋅ t ";\n" ⋅ body ⋅ label_name depth ⋅ t ":;}\n"
+
+overflow : Text
+overflow = t "rattle_overflow();\n"
+
+mod _ (places : Places) (context : Context) (plan : Plan) (result : Concrete) where
+  words : (function : String) → List Operand → (more : List Passed) → Home → Option Text
+  words function operands more home =
+      bind (traverse (as_word context plan) operands)
+        λ passed. some (routine function (passed ++ more) home)
+
+  intrinsic_text : Intrinsic → List Operand → Home → Option Text
+  intrinsic_text M.map_pages [ a ] home = words "rattle_map_pages" [ a ] [] home
+  intrinsic_text M.unmap_pages [ a, b ] home = words "rattle_unmap_pages" [ a, b ] [] home
+  intrinsic_text M.remap_pages [ a, b, c ] home = words "rattle_remap_pages" [ a, b, c ] [] home
+  intrinsic_text M.spawn [ a, b, c ] home = words "rattle_spawn" [ a, b, c ] [] home
+  intrinsic_text M.wait [ a, b ] home = words "rattle_wait" [ a, b ] [ a_number 0, a_number 0 ] home
+  intrinsic_text M.wait [ a, b, c ] home =
+      words "rattle_wait" [ a, b, M.constant Ty.bool 1, c ] [] home
+  intrinsic_text M.wake [ a ] home = words "rattle_wake" [ a ] [ a_number 0xffff_ffff ] home
+  intrinsic_text M.wake [ a, b ] home = words "rattle_wake" [ a, b ] [] home
+  intrinsic_text (M.system_call name) operands home =
+      bind (traverse (as_word context plan) (take 6 operands))
+        λ passed. some (routine (append "sys_" name) passed home)
+  intrinsic_text (M.atomic_load _ ty) [ a ] home = atomic context plan ty home "atomic_load" [ a ]
+  intrinsic_text (M.atomic_store _ ty) [ a, b ] home = atomic_store context plan ty home [ a, b ]
+  intrinsic_text (M.swap _ ty) [ a, b ] home = atomic context plan ty home "atomic_swap" [ a, b ]
+  intrinsic_text (M.compare_exchange _ ty) [ a, b, c ] home =
+      atomic context plan ty home "atomic_exchange_if" [ a, b, c ]
+  intrinsic_text (M.fetch op _ ty) [ a, b ] home = fetch context plan ty home op [ a, b ]
+  intrinsic_text M.fence [] home = some (routine "atomic_fence" [] home)
+  intrinsic_text _ _ _ = none
+
+  special : Rvalue → Home → Option Text
+  special (intrinsic name operands) home = intrinsic_text name operands home
+  special rvalue home = float context plan places rvalue home
+
+  simply : Statement → (otherwise_try : Unit {0} → Option Text) → Option Text
+  simply statement other = elim (Simple.simple context plan places statement) [
+    | some it ↦ some (command it)
+    | none ↦ other tt
+  ]
+
+  call_statement : (to : ℕ) → FunctionRef → List Operand → (top : ℕ) → Option Text
+  call_statement to name arguments top = do
+    home ← plan.home to
+    target ← Operands.callee_code context plan places name
+    function_call context plan places target arguments home top
+
+  begin_storage : (pointer : ℕ) → Ty → (top : ℕ) → Option (Text × ℕ)
+  begin_storage pointer ty top = do
+    home ← plan.home pointer
+    own ← concrete context ty
+    bytes ← size context.declarations own
+    align ← alignment context.declarations own
+    let at = storage_at context top bytes align
+    only_if (leb at.0 plan.limit && ltb 0 align)
+        (command (store Bits64 (below home.depth) at.1), at.0)
+
+  -- `r` is where the caller wants a result that is no word.
+  return_text : Operand → Option Text
+  return_text a = elim (is_word result) [
+    | true ↦ bind (as_word context plan a) λ it. some (t "return " ⋅ passed_text it ⋅ t ";\n")
+    | false ↦
+        bind (Operands.write context plan places a (object (above 0) result))
+          λ writes. some (command writes ⋅ t "return 0;\n")
+  ]
+
+  mutual
+    pub statement_text : Statement → (top inside : ℕ) → Option Text
+    statement_text (assign to rvalue) top _ =
+        simply (assign to rvalue) λ _. bind (plan.home to) λ home. special rvalue home
+    statement_text (M.call to name arguments) top _ = call_statement to name arguments top
+    statement_text (with_storage pointer ty body) top inside = do
+      it ← begin_storage pointer ty top
+      rest ← body_text body it.1 inside
+      some (it.0 ⋅ rest)
+    statement_text (M.with_witness _ _ _ _ _) _ _ = some overflow
+    statement_text (M.cond condition on_true on_false) top inside = do
+      test ← Operands.read context plan places condition
+      first ← body_text on_true top inside
+      second ← body_text on_false top inside
+      some (t "if(" ⋅ value test.low ⋅ t ")" ⋅ braced first ⋅ t "else" ⋅ braced second ⋅ t "\n")
+    statement_text (switch a arms) top inside =
+        bind (bits_of places context plan result a) λ it. arms_text arms it.0 it.1 top inside
+    statement_text (block body) top inside =
+        bind (body_text body top (suc inside)) λ it. some (labeled inside it)
+    statement_text (loop body) top inside =
+        bind (body_text body top (suc inside)) λ it. some (t "for(;;)" ⋅ labeled inside it)
+    statement_text (exit depth) _ inside =
+        only_if (ltb depth inside) (t "goto " ⋅ label_name (inside - suc depth) ⋅ t ";\n")
+    statement_text (return a) _ _ = return_text a
+    statement_text (label _) _ _ = some empty
+    statement_text (abort user_abort) _ _ = some (t "rattle_panic();\n")
+    statement_text (abort _) _ _ = some overflow
+    statement_text unreachable _ _ = some (t "__builtin_trap();\n")
+    statement_text statement _ _ = simply statement λ _. none
+
+    pub body_text : Body → (top inside : ℕ) → Option Text
+    body_text skip _ _ = some empty
+    body_text (first ⨾ rest) top inside = elim (late_method first) [
+      | some _ ↦ some overflow
+      | none ↦ do
+        one ← statement_text first top inside
+        others ← body_text rest top inside
+        some (one ⋅ others)
+    ]
+
+    pub arms_text :
+        Arms → (is_long : Bool) → RattleMini.Numbers.Number → (top inside : ℕ) → Option Text
+    arms_text (otherwise body) _ _ top inside =
+        bind (body_text body top inside) λ it. some (braced it)
+    arms_text (arm keys body rest) is_long bits top inside = do
+      one ← body_text body top inside
+      others ← arms_text rest is_long bits top inside
+      some (t "if(" ⋅ value (is_one_of is_long bits keys) ⋅ t ")" ⋅ braced one ⋅ t "else " ⋅ others)
+
+-- ---- Functions
+
+receive : (index : ℕ) → Home → Text
+receive index home =
+    t "memmove("
+    ⋅ frame home.depth
+    ⋅ t ","
+    ⋅ elim (is_word home.type) [ true ↦ t "&a" | false ↦ t "(char*)a" ]
+    ⋅ n index
+    ⋅ t ","
+    ⋅ n home.size
+    ⋅ t ");\n"
+
+receive_all : Plan → (count : ℕ) → Option Text
+receive_all _ zero = some empty
+receive_all plan (suc index) = do
+  earlier ← receive_all plan index
+  home ← plan.home index
+  some (earlier ⋅ receive index home)
+
+-- What the driver needs to declare the frame: each home's depth and size, and then the rest of it.
+homes_text : List Home → Text
+homes_text [] = empty
+homes_text (home ∷ rest) = n home.depth ⋅ t ":" ⋅ n home.size ⋅ t " " ⋅ homes_text rest
+
+mod _ (declarations : Declarations) (places : Places) where
+  pub compiled_in : Context → Function → Option Text
+  compiled_in context f = do
+    _ ← only_if (all is_some context.environment) tt
+    result ← concrete context f.result
+    _ ← size declarations result
+    plan ← plan_for context f
+    homes ← homes_from context first_home (local_types f)
+    received ← receive_all plan (length f.parameters)
+    body ← body_text places context plan result f.body plan.homes_end 0
+    some (
+        t "function "
+        ⋅ n (length f.parameters)
+        ⋅ t " "
+        ⋅ n plan.homes_end
+        ⋅ t " "
+        ⋅ n plan.limit
+        ⋅ t " "
+        ⋅ homes_text homes.0
+        ⋅ t "\n"
+        ⋅ received
+        ⋅ body)
+
+  pub compiled : Function → Callee → Option Text
+  compiled f callee =
+      bind (context_of declarations f callee.generic_args) λ context. compiled_in context f

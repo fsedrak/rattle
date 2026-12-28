@@ -1,0 +1,10 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A second end for the bootstrap backend, which writes C for Apple silicon instead of x86-64. It takes over
+-- where `RattleMini.Words` leaves off, and nothing about it is proved.
+
+pub mod Text
+pub mod Words
+pub mod Statements
+pub mod Control
+pub mod Emit

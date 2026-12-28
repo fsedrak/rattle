@@ -2,8 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! The process-level system calls that std does not offer safely: an exit status in place of an abort where memory runs out
-//! ([`exit_where_memory_ran_out`]), no huge pages ([`no_huge_pages`]), an exit that runs nothing more ([`exit_now`]), and two
-//! questions about processes. Each unsafe block carries its safety argument; nothing here touches antt's own data.
+//! ([`exit_where_memory_ran_out`]), no huge pages ([`no_huge_pages`]), an exit that runs nothing more ([`exit_now`]), two
+//! questions about processes, and on macOS the running executable's id (`linker_uuid`). Each unsafe block carries its safety argument; nothing here touches antt's own data.
 #![allow(unsafe_code)]
 #![deny(unsafe_op_in_unsafe_fn, clippy::undocumented_unsafe_blocks)]
 
@@ -101,4 +101,31 @@ pub fn pid_alive(pid: u32) -> bool {
     // SAFETY: kill with signal 0 performs only the existence and permission check.
     let r = unsafe { libc::kill(pid, 0) };
     r == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+}
+
+/// The UUID that the linker wrote into the running executable, which it makes from the file's contents. It is read from
+/// the image in memory, so a rebuild that has put another file at the executable's path does not change it. `None` if
+/// the executable was linked without one.
+#[cfg(target_os = "macos")]
+#[allow(deprecated)] // libc would rather have another crate offer these
+pub fn linker_uuid() -> Option<[u8; 16]> {
+    const LC_UUID: u32 = 0x1b;
+    // SAFETY: image 0 is the main executable, which stays mapped as long as the process lives. dyld has checked its
+    // header: 64-bit on every Mac that Rust builds for, and followed by `sizeofcmds` bytes that hold `ncmds` load
+    // commands, each `cmdsize` bytes long and aligned to 8. An LC_UUID command is its two u32s and then the 16 bytes.
+    unsafe {
+        let header = libc::_dyld_get_image_header(0).cast::<libc::mach_header_64>();
+        if header.is_null() || (*header).magic != libc::MH_MAGIC_64 {
+            return None;
+        }
+        let mut at = header.add(1).cast::<u8>();
+        for _ in 0..(*header).ncmds {
+            let command = at.cast::<libc::load_command>().read_unaligned();
+            if command.cmd == LC_UUID {
+                return Some(at.add(8).cast::<[u8; 16]>().read_unaligned());
+            }
+            at = at.add(command.cmdsize as usize);
+        }
+    }
+    None
 }

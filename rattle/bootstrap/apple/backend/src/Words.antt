@@ -1,0 +1,104 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- C for the words and commands of `RattleMini.Words`. `rattle.h` has the functions that this calls.
+
+from Prim.Native.Nat use ◌%◌, ◌^◌
+from Prim.Native.String use String
+from Rattle.assembler.specs.Instructions use Bits16, Bits32, Bits64, Bits8, Width
+from RattleApple.Text use Text, call, empty, frame, literal, n, name, t, ◌⋅◌
+from RattleMini.Words use
+    Binary, Command, Half, Unary, Word, above, add, address_of, and, below, binary, branch, choose,
+    compare_bytes, copy, count_ones, divide, fill_bytes, high, is_below, is_equal, is_less,
+    leading_zeros, load, long_quotient, long_remainder, low, move_bytes, multiply, multiply_high,
+    number, or, remainder, shift_left, shift_right, shift_right_signed, sign_extend_from, skip,
+    spread, store, store_long, subtract, then, thread_pointer, trailing_zeros, unary, xor,
+    zero_extend
+from std.List use [], ◌∷◌
+
+abbrev pub bits : Width → String
+bits Bits8 = "8"
+bits Bits16 = "16"
+bits Bits32 = "32"
+bits Bits64 = "64"
+
+abbrev pub unary_name : Unary → String
+unary_name (zero_extend Bits8) = "zx8"
+unary_name (zero_extend Bits16) = "zx16"
+unary_name (zero_extend Bits32) = "zx32"
+unary_name (zero_extend Bits64) = "zx64"
+unary_name (sign_extend_from Bits8) = "sx8"
+unary_name (sign_extend_from Bits16) = "sx16"
+unary_name (sign_extend_from Bits32) = "sx32"
+unary_name (sign_extend_from Bits64) = "sx64"
+unary_name leading_zeros = "lzcnt"
+unary_name trailing_zeros = "tzcnt"
+unary_name count_ones = "popcnt"
+
+abbrev pub between : String → Text → Text → Text
+between operator a b = t "(" ⋅ a ⋅ t operator ⋅ b ⋅ t ")"
+
+abbrev pub binary_text : Binary → Text → Text → Text
+binary_text add a b = between "+" a b
+binary_text subtract a b = between "-" a b
+binary_text multiply a b = between "*" a b
+binary_text and a b = between "&" a b
+binary_text or a b = between "|" a b
+binary_text xor a b = between "^" a b
+binary_text is_equal a b = t "(W)" ⋅ between "==" a b
+binary_text is_below a b = t "(W)" ⋅ between "<" a b
+binary_text is_less a b = call "less" [ a, b ]
+binary_text multiply_high a b = call "mulhi" [ a, b ]
+binary_text divide a b = call "udiv" [ a, b ]
+binary_text remainder a b = call "urem" [ a, b ]
+binary_text shift_left a b = call "shl" [ a, b ]
+binary_text shift_right a b = call "shr" [ a, b ]
+binary_text shift_right_signed a b = call "sar" [ a, b ]
+
+abbrev pub half_name : Half → String
+half_name low = "low"
+half_name high = "high"
+
+mutual
+  pub value : Word → Text
+  value (number it) = literal (it % 2 ^ 64)
+  value (below depth) = t "(W)" ⋅ frame depth
+  value (above offset) = t "(r+" ⋅ n offset ⋅ t ")"
+  value (address_of item) = t "(W)" ⋅ name item
+  value thread_pointer = t "0ull"  -- a thread local goes by its whole address
+  value (load w at) = t "L" ⋅ t (bits w) ⋅ t "(" ⋅ place at (value at) ⋅ t ")"
+  value (unary op a) = t (unary_name op) ⋅ t "(" ⋅ value a ⋅ t ")"
+  value (binary op a b) = binary_text op (value a) (value b)
+  value (choose test a b) = t "(" ⋅ value test ⋅ t "?" ⋅ value a ⋅ t ":" ⋅ value b ⋅ t ")"
+  value (long_quotient half a b c d) =
+      t (half_name half) ⋅ call "(udiv128" [ value a, value b, value c, value d ] ⋅ t ")"
+  value (long_remainder half a b c d) =
+      t (half_name half) ⋅ call "(urem128" [ value a, value b, value c, value d ] ⋅ t ")"
+  value (compare_bytes a b count) = call "compare" [ value a, value b, value count ]
+
+  -- An address as a `char *`, so that clang sees which variable it is in. The second argument is its `value`.
+  pub place : Word → Text → Text
+  place (below depth) _ = frame depth
+  place (address_of item) _ = t "(char*)" ⋅ name item
+  place (binary add a (number it)) _ =
+      t "(" ⋅ place a (value a) ⋅ t "+" ⋅ literal (it % 2 ^ 64) ⋅ t ")"
+  place (binary add a (load w b)) _ = t "(" ⋅ place a (value a) ⋅ t "+" ⋅ value (load w b) ⋅ t ")"
+  place (binary add a (binary op b c)) _ =
+      t "(" ⋅ place a (value a) ⋅ t "+" ⋅ value (binary op b c) ⋅ t ")"
+  place _ it = t "(char*)" ⋅ it
+
+abbrev pub pointer : Word → Text
+pointer word = place word (value word)
+
+pub command : Command → Text
+command skip = empty
+command (then first rest) = command first ⋅ command rest
+command (branch test a b) =
+    t "if(" ⋅ value test ⋅ t "){" ⋅ command a ⋅ t "}else{" ⋅ command b ⋅ t "}\n"
+command (store w to a) = t "S" ⋅ t (bits w) ⋅ t "(" ⋅ pointer to ⋅ t "," ⋅ value a ⋅ t ");\n"
+command (store_long to a b) = call "S128" [ pointer to, value a, value b ] ⋅ t ";\n"
+command (copy size to from) = call "memmove" [ pointer to, pointer from, n size ] ⋅ t ";\n"
+command (move_bytes to from count) =
+    call "memmove" [ pointer to, pointer from, value count ] ⋅ t ";\n"
+command (fill_bytes to byte count) =
+    call "memset" [ pointer to, t "(int)zx8(" ⋅ value byte ⋅ t ")", value count ] ⋅ t ";\n"
+command (spread to size count) = call "spread" [ pointer to, n size, n count ] ⋅ t ";\n"

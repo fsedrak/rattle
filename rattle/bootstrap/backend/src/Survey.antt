@@ -43,7 +43,7 @@ digits (suc fuel) n =
     let last = slice "0123456789" (n % 10) (n % 10 + 1) in
     elim (ltb n 10) [ true ↦ last | false ↦ digits fuel (n / 10) ++ last ]
 
-decimal : ℕ → String
+pub decimal : ℕ → String
 decimal = digits 200
 
 int_name : IntTy → String
@@ -115,7 +115,7 @@ routine_text Runtime.IgnoreAction = "R.IgnoreAction"
 routine_text (Runtime.SystemCall id) = "(R.SystemCall " ++ (decimal id ++ ")")
 routine_text _ = "none"
 
-item_text : Item → String
+pub item_text : Item → String
 item_text (function_item it) = "function_item " ++ callee_text it
 item_text (descriptor_item it) = "descriptor_item " ++ callee_text it
 item_text (table_item it) = "table_item " ++ type_text it

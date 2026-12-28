@@ -451,7 +451,16 @@ fn build_stamp() -> &'static (String, Option<String>) {
 /// The running executable's build id, in hex: the linker's own hash of the file it wrote, kept in
 /// a note inside the file ([`build_id_of`]). Read from the file the process was started from:
 /// `/proc/self/exe` opens that file even after a rebuild has put another at its path. `Err`: why
-/// there is none to read, and what to do about it.
+/// there is none to read, and what to do about it. On macOS it is the UUID in the image that was loaded.
+#[cfg(target_os = "macos")]
+fn linker_build_id() -> Result<String, String> {
+    let id = antt_process_sys::linker_uuid().ok_or(
+        "its executable has no LC_UUID, which macOS's linker writes unless it is told -no_uuid",
+    )?;
+    Ok(id.iter().map(|b| format!("{b:02x}")).collect())
+}
+
+#[cfg(not(target_os = "macos"))]
 fn linker_build_id() -> Result<String, String> {
     let mut exe = std::fs::File::open("/proc/self/exe").map_err(|e| {
         format!("it cannot open its own executable to read the build id (/proc/self/exe: {e}). antt finds its executable through /proc, as on Linux: on a system without it there is no cache")
@@ -465,6 +474,7 @@ fn linker_build_id() -> Result<String, String> {
 /// linked without a build id, and for one whose headers do not hold together. It is the note
 /// named `GNU` of type 3 in a `PT_NOTE` segment. Three reads where the first such segment holds it:
 /// the file header, the table of program headers, the segment.
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 fn build_id_of(file: &mut (impl std::io::Read + std::io::Seek)) -> Option<String> {
     use std::io::SeekFrom;
     let u16_at =

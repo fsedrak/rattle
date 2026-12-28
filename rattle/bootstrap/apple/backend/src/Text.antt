@@ -1,0 +1,49 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Text, as a list of pieces that the driver joins. Appending to a `String` would copy it each time.
+--
+-- The driver replaces two marks: `$8$` is the place 8 bytes below the frame's top, and `{{..}}` an item's name.
+
+from Prim.Native.Nat use ℕ
+from Prim.Native.String use String
+from RattleLanguage.Options use bind
+from RattleMini.Item use Item
+from RattleMini.Survey use decimal, item_text
+from std.List use List, [], ◌∷◌
+from std.Option use Option, some
+
+abbrev pub Text : Type 0
+Text = List String → List String
+
+abbrev pub t : String → Text
+t piece = λ rest. piece ∷ rest
+
+abbrev pub empty : Text
+empty = λ rest. rest
+
+infixr 30 ◌⋅◌
+abbrev pub ◌⋅◌ : Text → Text → Text
+a ⋅ b = λ rest. a (b rest)
+
+abbrev pub n : ℕ → Text
+n number = t (decimal number)
+
+abbrev pub literal : ℕ → Text
+literal number = n number ⋅ t "ull"
+
+abbrev pub frame : (depth : ℕ) → Text
+frame depth = t "$" ⋅ n depth ⋅ t "$"
+
+abbrev pub name : Item → Text
+name item = t "{{" ⋅ t (item_text item) ⋅ t "}}"
+
+abbrev pub separated : List Text → Text
+separated [] = empty
+separated [ first ] = first
+separated (first ∷ next ∷ rest) = first ⋅ t "," ⋅ separated (next ∷ rest)
+
+abbrev pub call : String → List Text → Text
+call function arguments = t function ⋅ t "(" ⋅ separated arguments ⋅ t ")"
+
+abbrev pub joined : Option Text → Option Text → Option Text
+joined a b = bind a λ first. bind b λ second. some (first ⋅ second)

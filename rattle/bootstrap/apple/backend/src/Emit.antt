@@ -1,0 +1,64 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the driver asks for: each item's C, which also names the items that it needs.
+
+from Prim.Native.Nat use ℕ
+from Prim.Native.String use String
+from Rattle.object.types use contents-Contents as Kinds
+from RattleApple.Control use compiled
+from RattleApple.Text use Text, empty, n, name, t, ◌⋅◌
+from RattleLanguage.Options use bind
+from RattleMini.Chunks use Chunk, Datum, literal, pointer, zeros
+from RattleMini.Data use descriptor_datum, local_contents, static_datum, table_datum
+from RattleMini.Item use
+    Item, descriptor_item, function_item, local_item, routine_item, static_item, table_item
+from RattleMini.Program use anywhere
+from RattleMini.Source use Source
+from native.List use length
+from std.Bool use false, true
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+
+bytes_text : List ℕ → Text
+bytes_text [] = empty
+bytes_text (first ∷ rest) = n first ⋅ t "," ⋅ bytes_text rest
+
+chunks_text : List Chunk → Text
+chunks_text [] = empty
+chunks_text (literal bytes ∷ rest) =
+    t "bytes " ⋅ n (length bytes) ⋅ t " " ⋅ bytes_text bytes ⋅ t "\n" ⋅ chunks_text rest
+chunks_text (zeros size ∷ rest) = t "zeros " ⋅ n size ⋅ t "\n" ⋅ chunks_text rest
+chunks_text (pointer item addend ∷ rest) =
+    t "pointer " ⋅ n addend ⋅ t " " ⋅ name item ⋅ t "\n" ⋅ chunks_text rest
+
+datum_text : Option Datum → Text
+datum_text none = t "missing\n"
+datum_text (some it) =
+    elim it.is_writable [ true ↦ t "variable " | false ↦ t "constant " ]
+    ⋅ n it.align
+    ⋅ t "\n"
+    ⋅ chunks_text it.chunks
+
+mod _ (source : Source) where
+  one : Item → Text
+  one (function_item it) = elim (source.functions it.id) [
+    | some f ↦ elim (compiled source.declarations anywhere f it) [
+      | some text ↦ text
+      | none ↦ t "stub " ⋅ n (length f.parameters) ⋅ t "\n"
+    ]
+    | none ↦ t "missing\n"
+  ]
+  one (descriptor_item it) = datum_text (some (descriptor_datum it))
+  one (table_item it) = datum_text (table_datum source.declarations it)
+  one (static_item id) =
+      datum_text (bind (source.statics id) (static_datum source.declarations (λ _. true) anywhere))
+  one (local_item id) = elim (local_contents source.declarations id) [
+    | some (Kinds.ThreadLocal size align) ↦ t "local " ⋅ n size ⋅ t " " ⋅ n align ⋅ t "\n"
+    | _ ↦ t "missing\n"
+  ]
+  one (routine_item _) = t "missing\n"
+
+  -- Each item's text, then a separator.
+  pub emit : List Item → List String
+  emit [] = []
+  emit (first ∷ rest) = one first ("\n====\n" ∷ emit rest)

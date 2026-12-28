@@ -1,0 +1,37 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//= 800000 800000 8
+//= returns 0
+
+// Eight threads that contend for a lock, wait for it, and wake each other.
+
+#![dialect(Rust)]
+
+use std::lang::rust::native::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::thread;
+
+static COUNT: AtomicUsize = AtomicUsize::new(0);
+
+fn add(total: &Mutex<usize>) -> usize {
+    for _ in 0..100000 {
+        *total.lock() += 1;
+        COUNT.fetch_add(1, Ordering::Relaxed);
+    }
+    1
+}
+
+fn split(total: &Mutex<usize>, depth: usize) -> usize {
+    if depth == 0 {
+        return add(total);
+    }
+    let (first, second) = thread::join(|| split(total, depth - 1), || split(total, depth - 1));
+    first + second
+}
+
+fn main() -> u8 {
+    let total = Mutex::new(0usize);
+    let threads = split(&total, 3);
+    println!("{} {} {threads}", *total.lock(), COUNT.load(Ordering::Relaxed));
+    0
+}

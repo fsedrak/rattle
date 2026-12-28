@@ -1,0 +1,54 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//= first
+//= second
+//= 13
+//= true
+//= NotFound
+//= AlreadyExists
+//= IsADirectory
+//= 200000
+//= returns 0
+
+// Files, whose flags, errors and metadata have other numbers on macOS than on Linux.
+
+#![dialect(Rust)]
+
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Seek, SeekFrom, Write};
+
+fn main() -> u8 {
+    let (one, two) = ("rattle-files-one.tmp", "rattle-files-two.tmp");
+    let _ = fs::remove_file(one);
+    let _ = fs::remove_file(two);
+
+    let mut file = File::create(one).unwrap();
+    file.write_all(b"first\n").unwrap();
+    drop(file);
+    let mut file = OpenOptions::new().append(true).open(one).unwrap();
+    file.write_all(b"second\n").unwrap();
+    drop(file);
+    fs::rename(one, two).unwrap();
+    print!("{}", fs::read_to_string(two).unwrap());
+    let known = fs::metadata(two).unwrap();
+    println!("{}", known.len());
+    println!("{}", known.is_file());
+
+    println!("{:?}", File::open(one).err().unwrap().kind());
+    println!("{:?}", OpenOptions::new().write(true).create_new(true).open(two).err().unwrap().kind());
+    println!("{:?}", fs::read(".").err().unwrap().kind());
+
+    let mut file = File::create(two).unwrap();
+    let block = vec![7u8; 200000];
+    file.write_all(&block).unwrap();
+    drop(file);
+    let mut file = File::open(two).unwrap();
+    let mut all = Vec::new();
+    println!("{}", file.read_to_end(&mut all).unwrap());
+    assert!(all == block);
+    assert!(file.seek(SeekFrom::Start(199999)).unwrap() == 199999);
+    let mut last = [0u8; 4];
+    assert!(file.read(&mut last).unwrap() == 1);
+    fs::remove_file(two).unwrap();
+    0
+}

@@ -1,0 +1,243 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- C for the statements that `RattleMini.Simple` leaves out: calls, atomics and floats.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌/◌, ◌^◌
+from Prim.Native.String use String
+from RattleApple.Text use Text, call, frame, literal, n, name, separated, t, ◌⋅◌
+from RattleApple.Words use bits, command, value
+from RattleDenotation.Context use Context, concrete
+from RattleIeee.Arithmetic use
+    Rounding, ties_away, ties_even, toward_negative, toward_positive, toward_zero
+from RattleIeee.Float use Format, binary32, binary64
+from RattleLanguage.Options use bind, traverse, ◌>>=◌
+from RattleLanguage.Syntax use
+    BinaryOp, IntTy, Operand, Rvalue, Ty, UnaryOp, add, binary, bit_and, bit_nand, bit_or, bit_xor,
+    canonical, cast, copy_sign, div, eq, ge, gt, is_nan, le, lt, max, maximum, min, minimum, mul,
+    mul_add, ne, rem, rounding_cast, saturating_cast, sqrt, sub, to_whole, unary
+from RattleLanguage.Types use Concrete, scalar
+from RattleLanguage.Value use is_signed, width
+from RattleMini.Frames use Home, Plan
+from RattleMini.Item use Places
+from RattleMini.Objects use as_integer, width_for
+from RattleMini.Operands use read
+from RattleMini.Statements.Calls use Passed, a_number, address_at, as_word, is_word, lay, word_at
+from RattleMini.Words use Word, address_of
+from native.Bool use eqb, leb
+from std.Bool use Bool, false, true
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+
+-- ---- Words that are passed
+
+pub passed_text : Passed → Text
+passed_text (word_at depth) = t "L64(" ⋅ frame depth ⋅ t ")"
+passed_text (address_at depth) = t "(W)" ⋅ frame depth
+passed_text (a_number it) = literal (it % 2 ^ 64)
+
+-- A home has room for a whole word, unless it is empty.
+pub keep : Home → Text → Text
+keep home it = elim (eqb home.size 0) [
+  | true ↦ t "(void)" ⋅ it ⋅ t ";\n"
+  | false ↦ t "S64(" ⋅ frame home.depth ⋅ t "," ⋅ it ⋅ t ");\n"
+]
+
+-- A routine of `runtime.c`, whose result is a word.
+pub routine : String → List Passed → Home → Text
+routine function passed home = keep home (call function (map passed_text passed))
+
+-- ---- Calls. The last argument is where a result goes that is no word.
+
+word_types : List Passed → Text
+word_types [] = t "W"
+word_types (_ ∷ rest) = t "W," ⋅ word_types rest
+
+target_text : Word → List Passed → Text
+target_text (address_of item) _ = name item
+target_text word passed = t "((W(*)(" ⋅ word_types passed ⋅ t "))" ⋅ value word ⋅ t ")"
+
+mod _ (context : Context) (plan : Plan) (places : Places) where
+  pub function_call : (target : Word) → List Operand → (result : Home) (top : ℕ) → Option Text
+  function_call target arguments result top = bind (lay context plan places arguments top) λ laid.
+      let made : (last : Text) → Text = λ last.
+        target_text target laid.passed
+        ⋅ t "("
+        ⋅ separated (map passed_text laid.passed ++ [ last ])
+        ⋅ t ")" in
+      some (
+        command laid.command ⋅ elim (is_word result.type) [
+          | true ↦ keep result (made (t "0"))
+          | false ↦ made (t "(W)" ⋅ frame result.depth) ⋅ t ";\n"
+        ])
+
+-- ---- Atomics, all of them sequentially consistent
+
+mod _ (context : Context) (plan : Plan) (ty : Ty) (result : Home) where
+  abbrev atomic_width : Option (IntTy × String)
+  atomic_width = do
+    own ← concrete context ty >>= as_integer
+    w ← width_for (width own / 8)
+    some (own, bits w)
+
+  pub atomic : (function : String) → List Operand → Option Text
+  atomic function operands = do
+    own ← atomic_width
+    passed ← traverse (as_word context plan) operands
+    some (keep result (t function ⋅ t own.1 ⋅ call "" (map passed_text passed)))
+
+  -- The result has no bytes.
+  pub atomic_store : List Operand → Option Text
+  atomic_store operands = do
+    own ← atomic_width
+    passed ← traverse (as_word context plan) operands
+    some (t "atomic_store" ⋅ t own.1 ⋅ call "" (map passed_text passed) ⋅ t ";\n")
+
+  pub fetch_name : BinaryOp → (is_signed : Bool) → Option String
+  fetch_name (add _) _ = some "atomic_add"
+  fetch_name (sub _) _ = some "atomic_sub"
+  fetch_name bit_and _ = some "atomic_and"
+  fetch_name bit_or _ = some "atomic_or"
+  fetch_name bit_xor _ = some "atomic_xor"
+  fetch_name bit_nand _ = some "atomic_nand"
+  fetch_name (min _) true = some "atomic_smin"
+  fetch_name (min _) false = some "atomic_umin"
+  fetch_name (max _) true = some "atomic_smax"
+  fetch_name (max _) false = some "atomic_umax"
+  fetch_name _ _ = none
+
+  pub fetch : BinaryOp → List Operand → Option Text
+  fetch op operands =
+      bind atomic_width
+        λ own. fetch_name op (is_signed own.0) >>= λ function. atomic function operands
+
+-- ---- Floats, which are passed around as their bits
+
+abbrev format_of : Concrete → Option Format
+format_of (scalar (Ty.float format)) = some format
+format_of (scalar (Ty.maybe_nan format)) = some format
+format_of _ = none
+
+abbrev suffix : Format → String
+suffix binary32 = "32"
+suffix binary64 = "64"
+
+abbrev same_format : Format → Format → Bool
+same_format binary32 binary32 = true
+same_format binary64 binary64 = true
+same_format _ _ = false
+
+abbrev int_of : Concrete → Option IntTy
+int_of (scalar (Ty.int ty)) = some ty
+int_of _ = none
+
+abbrev binary_name : BinaryOp → Option String
+binary_name (add _) = some "fadd"
+binary_name (sub _) = some "fsub"
+binary_name (mul _) = some "fmul"
+binary_name (div _) = some "fdiv"
+binary_name (rem _) = some "frem"
+binary_name (min _) = some "fmin"
+binary_name (max _) = some "fmax"
+binary_name (minimum _) = some "fminimum"
+binary_name (maximum _) = some "fmaximum"
+binary_name copy_sign = some "fcopysign"
+binary_name eq = some "feq"
+binary_name ne = some "fne"
+binary_name lt = some "flt"
+binary_name le = some "fle"
+binary_name gt = some "fgt"
+binary_name ge = some "fge"
+binary_name _ = none
+
+abbrev whole_name : Rounding → String
+whole_name toward_zero = "ftrunc"
+whole_name toward_negative = "ffloor"
+whole_name toward_positive = "fceil"
+whole_name ties_away = "fround"
+whole_name ties_even = "froundeven"
+
+abbrev unary_name : UnaryOp → Option String
+unary_name (sqrt _) = some "fsqrt"
+unary_name is_nan = some "fisnan"
+unary_name canonical = some "fsame"
+unary_name (to_whole _ way) = some (whole_name way)
+unary_name _ = none
+
+mod _ (context : Context) (plan : Plan) (places : Places) where
+  abbrev bits_in : Operand → Option Text
+  bits_in a = bind (read context plan places a) λ it. some (value it.low)
+
+  -- A result of 16 bytes takes two calls.
+  abbrev keep_number : Home → (low high : Text) → Text
+  keep_number home low high = elim (leb home.size 8) [
+    | true ↦ keep home low
+    | false ↦ call "S128" [ frame home.depth, low, high ] ⋅ t ";\n"
+  ]
+
+  sign_name : IntTy → String
+  sign_name ty = elim (is_signed ty) [ true ↦ "i" | false ↦ "u" ]
+
+  from_float : Format → Concrete → Operand → Home → Option Text
+  from_float old to a home = elim (format_of to) [
+    | some new ↦ bind (bits_in a) λ x. some (
+        keep home (elim (same_format old new) [
+          | true ↦ x
+          | false ↦ t "fconvert" ⋅ t (suffix old) ⋅ t "(" ⋅ x ⋅ t ")"
+        ]))
+    | none ↦ do
+      ty ← int_of to
+      x ← bits_in a
+      let part : String → Text = λ half.
+          t half
+          ⋅ t "("
+          ⋅ t (sign_name ty)
+          ⋅ t "from"
+          ⋅ t (suffix old)
+          ⋅ call "" [ x, n (width ty) ]
+          ⋅ t ")"
+      some (keep_number home (part "low") (part "high"))
+  ]
+
+  to_float : Concrete → Concrete → Operand → Home → Option Text
+  to_float from to a home = do
+    ty ← int_of from
+    new ← format_of to
+    x ← read context plan places a
+    some (
+        keep home (
+          t "f" ⋅ t (suffix new) ⋅ t "from" ⋅ t (sign_name ty) ⋅ elim (leb (width ty) 64) [
+            | true ↦ call "64" [ value x.low ]
+            | false ↦ call "128" [ value x.low, value x.high ]
+          ]))
+
+  abbrev converted : (from to : Ty) → Operand → Home → Option Text
+  converted from to a home = do
+    old ← concrete context from
+    new ← concrete context to
+    elim (format_of old) [
+      | some format ↦ from_float format new a home
+      | none ↦ to_float old new a home
+    ]
+
+  pub float : Rvalue → (result : Home) → Option Text
+  float (binary op ty a b) home = do
+    format ← concrete context ty >>= format_of
+    function ← binary_name op
+    x ← bits_in a
+    y ← bits_in b
+    some (keep home (t function ⋅ t (suffix format) ⋅ call "" [ x, y ]))
+  float (unary op ty a) home = do
+    format ← concrete context ty >>= format_of
+    function ← unary_name op
+    x ← bits_in a
+    some (keep home (t function ⋅ t (suffix format) ⋅ call "" [ x ]))
+  float (mul_add _ ty a b c) home = do
+    format ← concrete context ty >>= format_of
+    x ← bits_in a
+    y ← bits_in b
+    z ← bits_in c
+    some (keep home (t "fma" ⋅ t (suffix format) ⋅ call "" [ x, y, z ]))
+  float (rounding_cast _ from to a) home = converted from to a home
+  float (saturating_cast from to a) home = converted from to a home
+  float (cast from to a) home = converted from to a home
+  float _ _ = none
