@@ -6,8 +6,8 @@ from Arm64.Decode use decode
 from Arm64.Encode use encode
 from Arm64.Instr use Instr
 from Arm64.Instr.Instr use
-    addSubReg, binary, bitfield, branch, compareBranch, condSelect, logicReg, memImm12, moveWide,
-    multiply, unary
+    addSubImm, addSubReg, binary, bitfield, branch, compareBranch, condSelect, logicReg, memImm12,
+    moveWide, multiply, unary
 from RattleArm64.Code use Code, command_code, command_compiles
 from RattleMini.Item use Places
 from RattleMini.Words use Command
@@ -23,6 +23,8 @@ from std.Path use ap, ◌≡◌
 unfoldable pub same : Instr → Instr → Bool
 same (addSubReg a b c d e f g h) (addSubReg a' b' c' d' e' f' g' h') =
     a == a' && (b == b' && (c == c' && (d == d' && (e == e' && (f == f' && (g == g' && h == h'))))))
+same (addSubImm a b c d e f g) (addSubImm a' b' c' d' e' f' g') =
+    a == a' && (b == b' && (c == c' && (d == d' && (e == e' && (f == f' && g == g')))))
 same (bitfield a b c d e f) (bitfield a' b' c' d' e' f') =
     a == a' && (b == b' && (c == c' && (d == d' && (e == e' && f == f'))))
 same (branch a b) (branch a' b') = a == a' && b == b'
@@ -75,6 +77,18 @@ same_is_equal (addSubReg a b c d e f g h) (addSubReg a' b' c' d' e' f' g' h') h0
         (eq_of_beq d d' h4.0 j) (eq_of_beq e e' h5.0 j) (eq_of_beq f f' h6.0 j)
         (eq_of_beq g g' h7.0 j) (eq_of_beq h h' h7.1 j)
 same_is_equal (addSubReg _ _ _ _ _ _ _ _) _ h = absurd (false≢true h)
+same_is_equal (addSubImm a b c d e f g) (addSubImm a' b' c' d' e' f' g') h0 =
+    let h1 = both h0 in
+    let h2 = both h1.1 in
+    let h3 = both h2.1 in
+    let h4 = both h3.1 in
+    let h5 = both h4.1 in
+    let h6 = both h5.1 in
+    λ j.
+      addSubImm (eq_of_beq a a' h1.0 j) (eq_of_beq b b' h2.0 j) (eq_of_beq c c' h3.0 j)
+        (eq_of_beq d d' h4.0 j) (eq_of_beq e e' h5.0 j) (eq_of_beq f f' h6.0 j)
+        (eq_of_beq g g' h6.1 j)
+same_is_equal (addSubImm _ _ _ _ _ _ _) _ h = absurd (false≢true h)
 same_is_equal (bitfield a b c d e f) (bitfield a' b' c' d' e' f') h0 =
     let h1 = both h0 in
     let h2 = both h1.1 in

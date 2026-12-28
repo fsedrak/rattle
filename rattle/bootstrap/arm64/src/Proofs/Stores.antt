@@ -1,0 +1,155 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Storing part of a register changes these bytes of memory, and none of the code.
+
+from Arm64.MacOS.Process use withX18
+from Arm64.Machine use Machine
+from Arm64.Proofs.Memory use allows_write, perm_write, read_write_apart
+from Arm64.Proofs.Run use CodeAt, get?_lt, toNat_wordAt, wordAt, wordAt_next
+from Arm64.Proofs.Words use toNat_plus
+from Arm64.State use Memory, write
+from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌*◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Instructions use Bits16, Bits32, Bits64, Bits8, Width
+from Rattle.assembler.specs.Machine use byte_count, stored
+from RattleArm64.Assembly use words
+from RattleArm64.Code use Code, frame_register, image_register, size_of, store_code, thread_register
+from RattleArm64.Proofs.Instructions use run_store, saved
+from RattleArm64.Proofs.Memory use
+    address_number, allows_all, next_address, untagged_address, write_stored
+from RattleArm64.Proofs.Operators use not_none
+from RattleArm64.Proofs.Pieces use Everything, bytes_of, count_small
+from RattleArm64.Proofs.Scene use Goes, Setting, Stands, register, set_x18, take
+from RattleMiniProof.Machine.Meaning use AllIn
+use X86.Base.Bits
+from X86.Init use BitVec, addBits, addNat, eqBits, inl, inr, ◌#◌, ◌+◌, ◌<<<◌, ◌⊎◌
+use X86.Std.BitVec
+from X86.Std.BitVec use toNat
+from X86.Std.List use get?, length
+from std.Bool use true
+from std.List use [], ◌∷◌
+from std.Option use some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+scaled : (w : Width) (x : BitVec 64) (offset a : ℕ)
+    → offset < 4096
+    → toNat x + offset * byte_count w ≡ a
+    → a < 2 ^ 64
+    → Bits.zext 64 x + (Bits.zext 64 (offset # 12) <<< toNat (size_of w # 2)) ≡ a # 64
+unfolding Bits.zext BitVec.setWidth BitVec.◌<<<◌ BitVec.add BitVec.ofNat BitVec.toNat
+scaled Bits8 x offset a small is low = BitVec.ext _ _ (omega is)
+scaled Bits16 x offset a small is low = BitVec.ext _ _ (omega is)
+scaled Bits32 x offset a small is low = BitVec.ext _ _ (omega is)
+scaled Bits64 x offset a small is low = BitVec.ext _ _ (omega is)
+
+narrowed : (n : ℕ) (x : BitVec 64) → toNat (Bits.zext n x) ≡ toNat x % 2 ^ n
+unfolding Bits.zext BitVec.setWidth BitVec.ofNat BitVec.toNat
+narrowed n x = refl
+
+pub words_length : (code : Code) → length (words code) ≡ length code
+words_length [] = refl
+words_length (_ ∷ code) = ap suc (words_length code)
+
+mod _ (at : Setting) where
+  pub stands_same : {i : ℕ} {f g : ℕ → ℕ} {s : Machine}
+      → ((a : ℕ) → f a ≡ g a)
+      → Stands at i f s
+      → Stands at i g s
+  stands_same same it = record {
+    place = it.place;
+    pointer = it.pointer;
+    thread = it.thread;
+    image = it.image;
+    loaded = it.loaded;
+    perms = it.perms;
+    has = λ a small. it.has a small ∙ same a;
+  }
+
+  outside_code : {e x c n i k : ℕ}
+      → (x < e) ⊎ (e + 4 * c ≤ x)
+      → n ≡ c
+      → i < n
+      → k < 4
+      → e + (4 * i + k) ≡ x
+      → ⊥
+  outside_code (inl before) same within less is = omega
+  outside_code (inr behind) same within less is = omega
+
+  pub stands_with : {i : ℕ} {f g : ℕ → ℕ} {s : Machine} → f ≡ g → Stands at i f s → Stands at i g s
+  stands_with {i} {s = s} same it = subst (λ f. Stands at i f s) same it
+
+  -- Code is where nothing may be written.
+  keeps_code : (m : Memory) (a n : ℕ) (v : BitVec (8 * n))
+      → AllIn at.rights.may_write a n
+      → CodeAt m at.entry (words at.code)
+      → CodeAt (write m (a # 64) n v) at.entry (words at.code)
+  keeps_code m a n v may it = record {
+    aligned = it.aligned;
+    low = it.low;
+    words = λ i w found.
+        read_write_apart m (a # 64) (wordAt at.entry i) n 4 v (λ k less j inside same.
+          let length_of = get?_lt (words at.code) i w found in
+          let place = toNat_wordAt at.entry i (length (words at.code)) it.low length_of in
+          let one = toNat_plus (wordAt at.entry i) k (omega (place, it.low, length_of, less)) in
+          let two =
+            address_number (a + j) (omega (at.writes (a + j) (may (a + j) omega omega)).0) in
+          let e : toNat at.entry + (4 * i + k) ≡ a + j =
+            omega (place, one, ap toNat (same ∙ next_address a j), two) in
+          absurd (
+            outside_code (at.writes (a + j) (may (a + j) omega omega)).2 (words_length at.code)
+              (get?_lt (words at.code) i w found) less e))
+        ∙ it.words i w found;
+    rights = λ i less.
+        allows_write m (a # 64) n v (λ p. p.exec) (wordAt at.entry i) 4 ∙ it.rights i less;
+  }
+
+  pub runs_store :
+      {P : Machine → Type 0} (w : Width) (rt rn offset a : ℕ) {i : ℕ} {bytes : ℕ → ℕ} {s : Machine}
+      → rt < 16
+      → rn < 16
+      → offset < 4096
+      → Stands at i bytes s
+      → get? at.code i ≡ some (store_code w rt rn offset)
+      → register s rn + offset * byte_count w ≡ a
+      → AllIn at.rights.may_write a (byte_count w)
+      → ((t : Machine)
+          → Stands at (i + 1) (stored (byte_count w) a (register s rt) bytes) t
+          → Everything s t
+          → Goes P t)
+      → Goes P s
+  unfolding withX18 saved
+  runs_store w rt rn offset a {i} {bytes} {s} small small' small'' it found is may rest =
+      let size = 2 ^ toNat (size_of w # 2) in
+      let count = count_small w in
+      let x = s.regs.x (rn # 5) in
+      let v = Bits.zext (8 * size) (s.regs.x (rt # 5)) in
+      let can : (k : ℕ)
+          → k < byte_count w
+          → (a + k < 2 ^ 56) × ((at.perm ((a + k) # 64)).write ≡ true) =
+        λ k less. let it = at.writes (a + k) (may (a + k) omega omega) in (it.0, it.1) in
+      let all_of : AllIn at.rights.may_write a size =
+        subst (AllIn at.rights.may_write a) (sym (bytes_of w)) may in
+      take at it found
+        (run_store s (size_of w # 2) (offset # 12) (rn # 5) (rt # 5) (a # 64) (not_none rn omega)
+          (not_none rt omega) (scaled w x offset a small'' is (omega (can 0 omega).0))
+          (untagged_address a (omega (can 0 omega).0))
+          (allows_all s.mem (λ p. p.write) a size
+            λ k less.
+              ap (λ f. (f ((a + k) # 64)).write) it.perms ∙ (can k (omega (less, bytes_of w))).1))
+        λ u.
+          let t = withX18 (saved s (a # 64) size v) u in
+          let stands : Stands at (i + 1) (stored size a (register s rt) bytes) t = record {
+            place = wordAt_next at.entry i s.regs.pc it.place ∙ ap (wordAt at.entry) omega;
+            pointer = set_x18 s u u frame_register omega omega ∙ it.pointer;
+            thread = set_x18 s u u thread_register omega omega ∙ it.thread;
+            image = set_x18 s u u image_register omega omega ∙ it.image;
+            loaded = keeps_code s.mem a size v all_of it.loaded;
+            perms = perm_write size s.mem (a # 64) v ∙ it.perms;
+            has = λ b small_b.
+                write_stored size a b (register s rt) s.mem bytes v
+                  (narrowed (8 * size) (s.regs.x (rt # 5)))
+                  (omega (bytes_of w, count.1, (can 0 omega).0)) small_b (it.has b small_b);
+          } in
+          rest t
+            (subst (λ n. Stands at (i + 1) (stored n a (register s rt) bytes) t) (bytes_of w)
+              stands)
+            λ q less. set_x18 s u u q omega omega

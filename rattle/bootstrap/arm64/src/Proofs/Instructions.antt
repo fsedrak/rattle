@@ -6,14 +6,15 @@
 use Arm64.Exec
 from Arm64.Exec use Access, Act, addSub, binaryResult, holds, moveBits, unaryResult
 from Arm64.Instr.Instr use
-    addSubReg, binary, bitfield, branch, condSelect, logicReg, memImm12, moveWide, multiply, unary
+    addSubImm, addSubReg, binary, bitfield, branch, condSelect, logicReg, memImm12, moveWide,
+    multiply, unary
 use Arm64.Machine
 from Arm64.Machine use Machine, Result, Stop, run
 use Arm64.Prog
 from Arm64.Prog use Prog, Req, Sem, plain, pure, request, ◌>>=◌, ◌>>◌
 from Arm64.Proofs.Run use
-    addSub_sub, advance, base_ok, get_of, jumped, reg_of, self, shifted_of, untagged_ok, written,
-    wrote
+    addSub_sub, advance, base_ok, get_of, jumped, reg_of, self, shifted_of, unshifted, untagged_ok,
+    written, wrote
 use Arm64.State
 from Arm64.State use Addr, Memory, Reg, Regs, allows, read, write
 use X86.Base.Bits
@@ -21,7 +22,7 @@ from X86.Init use
     BitVec, Nat, addBits, addNat, eqBits, false, mulBits, mulNat, refl, subBits, true,
     if◌then◌else◌, ~~~◌, ◌#◌, ◌&&&◌, ◌*◌, ◌+◌, ◌-◌, ◌<<<◌, ◌==◌, ◌^^^◌, ◌^◌, ◌|||◌, ◌≡◌
 use X86.Std.BitVec
-from std.Path use ap, ap₂, ◌∙◌
+from std.Path use ap, ap₂, sym, ◌∙◌
 
 mod _ (s : Machine) where
   -- UDIV, LSLV, LSRV, ASRV
@@ -147,6 +148,17 @@ mod _ (s : Machine) where
         self _
         ∙ addSub_sub (Bits.zext 64 (State.get s.regs rn)) (Bits.zext 64 (State.get s.regs rm) <<< 0)
         ∙ ap₂ (λ x y. x - y) (reg_of s.regs rn nzn) (shifted_of s.regs rm nzm)))
+
+  pub run_subImm : (imm : BitVec 12) (rn rd : Reg)
+      → run s (addSubImm (1 # 1) (1 # 1) (0 # 1) (0 # 1) imm rn rd)
+        ≡ Result.ok (wrote s rd (s.regs.x rn - Bits.zext 64 imm))
+  unfolding Arm64.Unfold.all wrote
+  run_subImm imm rn rd =
+      ap (λ v. Result.ok (wrote s rd v))
+        (self _
+          ∙ addSub_sub (Bits.zext 64 (s.regs.x rn)) (Bits.zext 64 imm <<< 0)
+          ∙ ap₂ (λ x y. x - y) (self (s.regs.x rn))
+              (ap (◌<<< 0) (sym (self (Bits.zext 64 imm))) ∙ unshifted (Bits.zext 64 imm)))
 
   -- `s` one instruction on, with the flags of `a - b`
   unfoldable pub tested : (a b : BitVec 64) → Machine

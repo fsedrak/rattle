@@ -9,13 +9,14 @@
 
 from Arm64.Instr use Instr
 from Arm64.Instr.Instr use
-    addSubReg, binary, bitfield, branch, compareBranch, condSelect, logicReg, memImm12, moveWide,
-    multiply, unary
-from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌*◌, ◌/◌, ◌^◌
+    addSubImm, addSubReg, binary, bitfield, branch, compareBranch, condSelect, logicReg, memImm12,
+    moveWide, multiply, unary
+from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌*◌, ◌-◌, ◌/◌, ◌^◌
 from Rattle.assembler.specs.Instructions use Bits16, Bits32, Bits64, Bits8, Width
+from Rattle.assembler.specs.Machine use byte_count
 from RattleMini.Item use Places
 from RattleMini.Words use Binary, Command, Unary, Word
-from X86.Init use ◌#◌
+from X86.Init use addNat, ◌#◌, ◌+◌
 from X86.Std.List use length
 from native.Bool use eqb, ltb
 from std.Bool use Bool, cond, false, true, ◌&&◌
@@ -64,6 +65,14 @@ abbrev pub unless_code : (condition rd : ℕ) → Instr
 unless_code condition rd =
     condSelect (1 # 1) (0 # 1) (31 # 5) (condition # 4) (1 # 1) (31 # 5) (rd # 5)
 
+-- `rd = rn + number`, `rd = rn - number`, for numbers below 4096
+abbrev pub add_number : (rd rn number : ℕ) → Instr
+add_number rd rn number = addSubImm (1 # 1) (0 # 1) (0 # 1) (0 # 1) (number # 12) (rn # 5) (rd # 5)
+
+abbrev pub subtract_number : (rd rn number : ℕ) → Instr
+subtract_number rd rn number =
+    addSubImm (1 # 1) (1 # 1) (0 # 1) (0 # 1) (number # 12) (rn # 5) (rd # 5)
+
 -- AND, ORR, EOR
 abbrev pub logic_code : (operation rd rn rm : ℕ) → Instr
 logic_code operation rd rn rm =
@@ -72,6 +81,12 @@ logic_code operation rd rn rm =
 -- UDIV, LSLV, LSRV, ASRV
 abbrev pub operate_code : (operation rd rn rm : ℕ) → Instr
 operate_code operation rd rn rm = binary (1 # 1) (rm # 5) (operation # 6) (rn # 5) (rd # 5)
+
+abbrev pub move_code : (rd rm : ℕ) → Instr
+move_code rd rm = logic_code 1 rd none_register rm
+
+abbrev pub zero_code : (rd : ℕ) → Instr
+zero_code rd = moveWide (1 # 1) (2 # 2) (0 # 2) (0 # 16) (rd # 5)
 
 abbrev pub multiply_code : (rd rn rm : ℕ) → Instr
 multiply_code rd rn rm = multiply (1 # 1) (0 # 3) (rm # 5) (0 # 1) (31 # 5) (rn # 5) (rd # 5)
@@ -108,9 +123,13 @@ load_code w rt rn offset = memImm12 (size_of w # 2) (0 # 1) (1 # 2) (offset # 12
 abbrev pub store_code : Width → (rt rn offset : ℕ) → Instr
 store_code w rt rn offset = memImm12 (size_of w # 2) (0 # 1) (0 # 2) (offset # 12) (rn # 5) (rt # 5)
 
--- Go on `distance` instructions after this one: always, or if the register is zero.
+-- Leave out the next `distance` instructions: always, or if the register is zero.
 abbrev pub jump : (distance : ℕ) → Instr
 jump distance = branch (0 # 1) (suc distance # 26)
+
+-- Go back `distance` instructions.
+abbrev pub jump_back : (distance : ℕ) → Instr
+jump_back distance = branch (0 # 1) ((2 ^ 26 - distance) # 26)
 
 abbrev pub jump_if_zero : (r distance : ℕ) → Instr
 jump_if_zero r distance = compareBranch (1 # 1) (0 # 1) (suc distance # 19) (r # 5)
@@ -170,6 +189,111 @@ reach = 2 ^ 17
 abbrev pub in_reach : Code → Bool
 in_reach code = ltb (length code) reach
 
+-- `body` for as long as the register isn't zero
+unfoldable pub repeat : (r : ℕ) (body : Code) → Code
+repeat r body = jump_if_zero r (suc (length body)) ∷ (body ++ [ jump_back (suc (length body)) ])
+
+-- ---- Runs of bytes
+--
+-- X0 and X1 are where the bytes go and come from, and X2 is how many there are. X3 counts the steps of
+-- eight bytes that are left, and X4 those of one byte.
+
+pub data Direction : Type 0 where
+  upward downward : Direction
+
+-- X3 and X4 get this register's number divided by eight, and what remains.
+unfoldable pub split_count : (r : ℕ) → Code
+split_count r =
+    move_code 3 r
+    ∷ (put_number 4 3
+        ++ (binary_code Binary.shift_right 3
+            ++ (move_code 4 r ∷ (put_number 5 8 ++ binary_code Binary.remainder 4))))
+
+unfoldable pub move_step : Direction → Width → (r : ℕ) → Code
+move_step Direction.upward w r = [ load_code w 5 1 0, store_code w 5 0 0,
+    add_number 0 0 (byte_count w), add_number 1 1 (byte_count w), subtract_number r r 1 ]
+move_step Direction.downward w r = [ subtract_number 0 0 (byte_count w),
+    subtract_number 1 1 (byte_count w), load_code w 5 1 0, store_code w 5 0 0,
+    subtract_number r r 1 ]
+
+unfoldable pub moves : Direction → Code
+moves way = repeat 3 (move_step way Bits64 3) ++ repeat 4 (move_step way Bits8 4)
+
+unfoldable pub moves_down : Code
+moves_down = add_code 0 0 2 ∷ (add_code 1 1 2 ∷ moves Direction.downward)
+
+-- Down from the end if the bytes go less than their number above where they are, else up. So no byte is
+-- read once it is written.
+unfoldable pub moves_either_way : Code
+moves_either_way =
+    split_count 2
+    ++ (move_code 5 0
+        ∷ (move_code 6 1
+            ∷ (binary_code Binary.subtract 5
+                ++ (move_code 6 2
+                    ∷ (binary_code Binary.is_below 5
+                        ++ either 5 moves_down (moves Direction.upward))))))
+
+unfoldable pub fill_step : Width → (r : ℕ) → Code
+fill_step w r = [ store_code w 2 0 0, add_number 0 0 (byte_count w), subtract_number r r 1 ]
+
+-- X1 is how many bytes to fill, and X2 has the byte, which gets copied to all of X2.
+unfoldable pub fills : Code
+fills =
+    unary_code (Unary.zero_extend Bits8) 2
+    ∷ (put_number 3 0x0101010101010101
+        ++ (binary_code Binary.multiply 2
+            ++ (split_count 1 ++ (repeat 3 (fill_step Bits64 3) ++ repeat 4 (fill_step Bits8 4)))))
+
+-- The first `size` bytes at X1 get repeated. Bytes are read again soon after they are written, so there
+-- must be eight of them to read eight at once.
+unfoldable pub spreads : (size more : ℕ) → Code
+spreads size more =
+    put_number 2 size
+    ++ (add_code 0 1 2
+        ∷ (put_number 2 more
+            ++ cond (ltb size 8) (move_code 4 2 ∷ repeat 4 (move_step Direction.upward Bits8 4))
+                (split_count 2 ++ moves Direction.upward)))
+
+-- ---- Comparing bytes
+--
+-- X`d` and the next register are where the bytes are, and the one after is how many are left.
+
+-- Skips eight bytes that are the same, or ends the loop.
+unfoldable pub skip_step : (d : ℕ) → Code
+skip_step d =
+    load_code Bits64 (d + 3) d 0
+    ∷ (load_code Bits64 (d + 4) (d + 1) 0
+        ∷ (subtract_code (d + 3) (d + 3) (d + 4)
+            ∷ either (d + 3) [ zero_code (d + 5) ] [ add_number d d 8, add_number (d + 1) (d + 1) 8,
+                  subtract_number (d + 2) (d + 2) 8, subtract_number (d + 5) (d + 5) 1 ]))
+
+-- -1 or 1, by the sign of a difference that isn't zero
+unfoldable pub sign_code : (d : ℕ) → Code
+sign_code d =
+    put_number (suc d) 63
+    ++ (binary_code Binary.shift_right_signed d
+        ++ (put_number (suc d) 1 ++ binary_code Binary.or d))
+
+-- The result is in the register after these three. It is zero while the bytes are the same.
+unfoldable pub compare_step : (d : ℕ) → Code
+compare_step d =
+    load_code Bits8 (d + 3) d 0
+    ∷ (load_code Bits8 (d + 4) (d + 1) 0
+        ∷ (subtract_code (d + 3) (d + 3) (d + 4)
+            ∷ either (d + 3) (sign_code (d + 3) ++ [ zero_code (d + 2) ]) [ add_number d d 1,
+                add_number (d + 1) (d + 1) 1, subtract_number (d + 2) (d + 2) 1 ]))
+
+unfoldable pub compares_bytes : (d : ℕ) → Code
+compares_bytes d =
+    move_code (d + 3) (d + 2)
+    ∷ (put_number (suc (d + 3)) 3
+        ++ (binary_code Binary.shift_right (d + 3)
+            ++ (move_code (d + 5) (d + 3)
+                ∷ (repeat (d + 5) (skip_step d)
+                    ++ (zero_code (d + 3)
+                        ∷ (repeat (d + 2) (compare_step d) ++ [ move_code d (d + 3) ]))))))
+
 mod _ (places : Places) where
   unfoldable pub word_code : Word → (d : ℕ) → Code
   word_code (Word.number n) d = put_number d n
@@ -184,10 +308,11 @@ mod _ (places : Places) where
   word_code (Word.unary op a) d = word_code a d ++ [ unary_code op d ]
   word_code (Word.binary op a b) d = word_code a d ++ (word_code b (suc d) ++ binary_code op d)
   word_code (Word.choose test a b) d = word_code test d ++ either d (word_code a d) (word_code b d)
+  word_code (Word.compare_bytes left right count) d =
+      word_code left d ++ (word_code right (d + 1) ++ (word_code count (d + 2) ++ compares_bytes d))
   word_code _ d = []
 
-  -- Whether `word_code` compiles this word. It has no loops yet, so it leaves out division of 128
-  -- bits and comparing bytes.
+  -- Whether `word_code` compiles this word. It leaves out division of 128 bits.
   unfoldable pub compiles : Word → (d : ℕ) → Bool
   compiles (Word.address_of item) d = elim (places item) [
     | some offset ↦ ltb d depths
@@ -201,7 +326,8 @@ mod _ (places : Places) where
       && (compiles a d && (compiles b d && (in_reach (word_code a d) && in_reach (word_code b d))))
   compiles (Word.long_quotient _ _ _ _ _) d = false
   compiles (Word.long_remainder _ _ _ _ _) d = false
-  compiles (Word.compare_bytes _ _ _) d = false
+  compiles (Word.compare_bytes left right count) d =
+      ltb (d + 5) depths && (compiles left d && (compiles right (d + 1) && compiles count (d + 2)))
   compiles _ d = ltb d depths
 
   -- ---- Commands
@@ -215,9 +341,17 @@ mod _ (places : Places) where
   command_code (Command.store_long to a b) =
       word_code to 0
       ++ (word_code a 1 ++ (word_code b 2 ++ [ store_code Bits64 1 0 0, store_code Bits64 2 0 1 ]))
-  command_code _ = []
+  command_code (Command.copy size to from) =
+      word_code to 0
+      ++ (word_code from 1 ++ (put_number 2 size ++ (split_count 2 ++ moves Direction.upward)))
+  command_code (Command.move_bytes to from count) =
+      word_code to 0 ++ (word_code from 1 ++ (word_code count 2 ++ moves_either_way))
+  command_code (Command.fill_bytes to byte count) =
+      word_code to 0 ++ (word_code count 1 ++ (word_code byte 2 ++ fills))
+  command_code (Command.spread to size count) =
+      cond (eqb size 1) (word_code to 0 ++ (put_number 1 count ++ (load_code Bits8 2 0 0 ∷ fills)))
+        (word_code to 1 ++ spreads size (size * (count - 1)))
 
-  -- The commands for runs of bytes also need loops.
   unfoldable pub command_compiles : Command → Bool
   command_compiles Command.skip = true
   command_compiles (Command.then first rest) = command_compiles first && command_compiles rest
@@ -227,4 +361,9 @@ mod _ (places : Places) where
           && (command_compiles b && (in_reach (command_code a) && in_reach (command_code b))))
   command_compiles (Command.store w to a) = compiles to 0 && compiles a 1
   command_compiles (Command.store_long to a b) = compiles to 0 && (compiles a 1 && compiles b 2)
-  command_compiles _ = false
+  command_compiles (Command.copy _ to from) = compiles to 0 && compiles from 1
+  command_compiles (Command.move_bytes to from count) =
+      compiles to 0 && (compiles from 1 && compiles count 2)
+  command_compiles (Command.fill_bytes to byte count) =
+      compiles to 0 && (compiles count 1 && compiles byte 2)
+  command_compiles (Command.spread to size count) = compiles to (cond (eqb size 1) 0 1)

@@ -8,8 +8,10 @@ from Prim.Native.Nat use suc, ℕ, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
 from Rattle.assembler.specs.Machine use byte_count, load, negate, wrap
 from RattleArm64.Assembly use both
 from RattleArm64.Code use
-    Code, add_code, binary_code, compiles, depths, either, frame_register, image_register, jump,
-    load_code, put_number, subtract_code, thread_register, unary_code, word_code
+    Code, add_code, binary_code, compares_bytes, compiles, depths, either, frame_register,
+    image_register, jump, load_code, put_number, subtract_code, thread_register, unary_code,
+    word_code
+from RattleArm64.Proofs.Compare use runs_compare
 from RattleArm64.Proofs.Instructions use run_sub
 from RattleArm64.Proofs.Numbers use of_add, of_sub
 from RattleArm64.Proofs.Operators use Then, not_none, one, runs_binary, runs_unary
@@ -60,7 +62,7 @@ mod _ (places : Places) where
   in_registers (Word.choose test _ _) d ok = in_registers test d (both ok).0
   in_registers (Word.long_quotient _ _ _ _ _) d ok = absurd (false≢true ok)
   in_registers (Word.long_remainder _ _ _ _ _) d ok = absurd (false≢true ok)
-  in_registers (Word.compare_bytes _ _ _) d ok = absurd (false≢true ok)
+  in_registers (Word.compare_bytes left _ _) d ok = in_registers left d (both (both ok).1).0
 
 mod _ {P : Machine → Type 0} (at : Setting) {bytes : ℕ → ℕ} where
   abbrev meaning : Word → ℕ
@@ -207,4 +209,26 @@ mod _ {P : Machine → Type 0} (at : Setting) {bytes : ℕ → ℕ} where
                 λ q below. k3 q below ∙ same q omega ∙ k1 q below
   runs_word (Word.long_quotient _ _ _ _ _) d ok it lies can rest = absurd (false≢true ok)
   runs_word (Word.long_remainder _ _ _ _ _) d ok it lies can rest = absurd (false≢true ok)
-  runs_word (Word.compare_bytes _ _ _) d ok it lies can rest = absurd (false≢true ok)
+  runs_word (Word.compare_bytes left right count) d ok it lies can rest =
+      let ok1 = both ok in
+      let ok2 = both ok1.1 in
+      let ok3 = both ok2.1 in
+      let deep = shallow (d + 5) ok1.0 in
+      let l2 = lies_second lies in
+      let l3 = lies_second l2 in
+      let tail = compares_bytes d in
+      runs_word left d ok2.0 it (lies_first lies) can.0 λ t1 it1 v1 k1.
+        runs_word right (d + 1) ok3.0 it1 (lies_first l2) can.1 λ t2 it2 v2 k2.
+          runs_word count (d + 2) ok3.1 it2 (lies_first l3) can.2 λ t3 it3 v3 k3.
+            runs_compare at d (meaning left) (meaning right) (meaning count) deep it3
+              (k3 d omega ∙ k2 d omega ∙ v1) (k3 (d + 1) omega ∙ v2) v3 (lies_second l3) can.3 can.4
+              λ t4 it4 v4 k4.
+                rest t4
+                  (stands_at at
+                    (omega
+                      (length-append (code_of left d)
+                          (code_of right (d + 1) ++ (code_of count (d + 2) ++ tail)),
+                        length-append (code_of right (d + 1)) (code_of count (d + 2) ++ tail),
+                        length-append (code_of count (d + 2)) tail))
+                    it4)
+                  v4 λ q less. k4 q less ∙ k3 q omega ∙ k2 q omega ∙ k1 q less

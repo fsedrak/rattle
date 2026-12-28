@@ -186,7 +186,7 @@ pub self : (x : BitVec 64) → Bits.zext 64 x ≡ x
 unfolding Bits.zext BitVec.setWidth BitVec.ofNat BitVec.toNat
 self x = BitVec.ext _ _ (omega (BitVec.toNat_lt x))
 
-unshifted : (x : BitVec 64) → Bits.zext 64 x <<< 0 ≡ x
+pub unshifted : (x : BitVec 64) → Bits.zext 64 x <<< 0 ≡ x
 unfolding Bits.zext BitVec.setWidth BitVec.◌<<<◌ BitVec.ofNat BitVec.toNat
 unshifted x = BitVec.ext _ _ (omega (BitVec.toNat_lt x))
 

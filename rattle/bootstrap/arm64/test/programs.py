@@ -38,6 +38,70 @@ def number(r):
     return r.getrandbits(r.choice((8, 16, 32, 64, 70)))
 
 
+def count(r, most):
+    """A number of bytes, often zero, or near a multiple of eight."""
+    n = r.choice((0, 1, 7, 8, 9, 16, 23, r.randrange(1, 64), r.randrange(1, 200)))
+    return min(n, most)
+
+
+def place(r, at):
+    at -= SIZE // 2
+    return f"(Word.below {-at})" if at < 0 else f"(Word.above {at})"
+
+
+def two_places(r, n):
+    """Two places for `n` bytes that often overlap."""
+    a = r.randrange(SIZE - n + 1)
+    near = a + r.randrange(-20, 21)
+    return a, near if r.random() < 0.6 and 0 <= near <= SIZE - n else r.randrange(SIZE - n + 1)
+
+
+def compare(r, depth):
+    n = count(r, 100)
+    a, b = two_places(r, n)
+    size = f"(Word.number {n})"
+    if depth and r.random() < 0.3:  # one that the program computes
+        size = f"(Word.binary Binary.and {word(r, 1)} (Word.number {2 ** r.randrange(6) - 1}))"
+        a, b = min(a, SIZE - 32), min(b, SIZE - 32)
+    return f"(Word.compare_bytes {place(r, a)} {place(r, b)} {size})"
+
+
+def alike(r):
+    """Compares bytes that are the same but for one, which is often the last, or the first that doesn't count."""
+    half = SIZE // 2
+    n = count(r, 100)
+    a = r.randrange(half - n)
+    at = r.choice((a + n, a + n, a + max(n, 1) - 1, r.randrange(a, a + n + 1)))
+    same = f"(Command.copy {half} (Word.above 0) (Word.below {half}))"
+    byte = f"(Word.unary Unary.count_ones (Word.load Bits8 {place(r, at)}))"  # nearly always another byte
+    change = f"(Command.store Bits8 {place(r, half + at)} {r.choice((byte, word(r, 1)))})"
+    sides = [place(r, a), place(r, half + a)]
+    r.shuffle(sides)
+    result = f"(Command.store Bits64 {place(r, r.randrange(SIZE - 7))} (Word.compare_bytes {' '.join(sides)} (Word.number {n})))"
+    return f"(Command.then {same} (Command.then {change} {result}))"
+
+
+def bulk(r):
+    kind = r.randrange(5)
+    n = count(r, 200)
+    if kind == 0:  # apart, or the same
+        a, b = two_places(r, n)
+        if a != b and abs(a - b) < n:
+            b = a + n if a + 2 * n <= SIZE else a - n if a >= n else a
+        return f"(Command.copy {n} {place(r, a)} {place(r, b)})"
+    if kind == 1:
+        a, b = two_places(r, n)
+        return f"(Command.move_bytes {place(r, a)} {place(r, b)} (Word.number {n}))"
+    if kind == 2:
+        a = r.randrange(SIZE - n + 1)
+        return f"(Command.fill_bytes {place(r, a)} {word(r, 1)} (Word.number {n}))"
+    if kind == 3:
+        size = r.choice((1, 1, 2, 3, 4, 7, 7, 7, 8, 8, 9, 16, 24))
+        times = r.randrange(1, 200 // size + 1)
+        return f"(Command.spread {place(r, r.randrange(SIZE - size * times + 1))} {size} {times})"
+    return alike(r)
+
+
 def address(r, size, depth):
     if r.random() < 0.3 and depth:  # one that depends on a computed word
         return (f"(Word.binary Binary.add (Word.below {SIZE // 2}) "
@@ -50,6 +114,8 @@ def address(r, size, depth):
 
 def word(r, depth):
     kind = r.randrange(12) if depth else r.randrange(3)
+    if depth and r.random() < 0.04:
+        return compare(r, depth - 1)
     if kind < 2:
         return f"(Word.number {number(r)})"
     if kind == 2 or kind == 3:
@@ -77,6 +143,8 @@ def test(r, depth):
 
 
 def command(r, depth):
+    if r.random() < 0.35:
+        return bulk(r)
     kind = r.randrange(6) if depth else r.randrange(2)
     if kind == 0:
         w = r.choice(list(WIDTHS))

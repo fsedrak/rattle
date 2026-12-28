@@ -12,9 +12,10 @@ from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌<◌, ◌^◌, ◌≤◌
 from RattleArm64.Assembly use both, compile, survives, survives_decodes, words
 from RattleArm64.Code use
     Code, command_code, command_compiles, frame_register, image_register, thread_register
-from RattleArm64.Proofs.Commands use runs_command, words_length
+from RattleArm64.Proofs.Commands use runs_command
 from RattleArm64.Proofs.Memory use Has
 from RattleArm64.Proofs.Scene use Goes, Setting, Stands, register
+from RattleArm64.Proofs.Stores use words_length
 from RattleMini.Words use Command
 from RattleMiniProof.Machine.Meaning use CanRun, Frame, Rights, after
 from RattleMiniProof.Machine.Scene use Fits

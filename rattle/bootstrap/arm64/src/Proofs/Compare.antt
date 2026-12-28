@@ -1,0 +1,642 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The code that compares bytes finds the first that differs.
+
+from Arm64.Machine use Machine
+from Prim.Native.Nat use bit_or, suc, zero, ℕ, ◌%◌, ◌*◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Instructions use Bits64, Bits8
+from Rattle.assembler.specs.Machine use invert, load, negate, signed_shr, wrap
+from RattleArm64.Code use
+    Code, add_number, binary_code, compare_step, compares_bytes, either, in_reach, move_code,
+    put_number, put_part, repeat, sign_code, skip_step, subtract_number, zero_code
+from RattleArm64.Proofs.Moves use eighth
+from RattleArm64.Proofs.Operators use Kept, Then, runs_binary
+from RattleArm64.Proofs.Pieces use
+    Everything, length_either, runs_either, runs_load_at, runs_number, runs_over
+from RattleArm64.Proofs.Scene use
+    Goes, Lies, Setting, Stands, length-append, lies_first, lies_head, lies_second, lies_tail,
+    register, stands_at
+from RattleArm64.Proofs.Steps use
+    adds_number, clears, is_byte, moves_to, runs_repeat, subtracts, subtracts_number
+from RattleMini.Words use Binary
+from RattleMiniProof.Machine.Meaning use AllIn, compared
+from X86.Init use addNat, inl, inr, ◌#◌, ◌+◌, ◌⊎◌
+from X86.Std.BitVec use toNat_lt
+from X86.Std.List use length
+from native.Bool use leb, ltb
+from native.Decide use dec_lt
+from std.Bool use cond, false, true
+from std.List use [], ◌++◌, ◌∷◌
+from std.Logic use ◌≢◌
+from std.Path use ap, ap₂, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- What the comparison means
+
+abbrev Bytes : Type 0
+Bytes = ℕ → ℕ
+
+-- The result for two bytes that differ
+abbrev order : (a b : ℕ) → ℕ
+order a b = cond (ltb a b) (2 ^ 64 - 1) 1
+
+differ_first : (count left right : ℕ) (bytes : Bytes)
+    → bytes left ≢ bytes right
+    → compared (suc count) left right bytes ≡ order (bytes left) (bytes right)
+unfolding compared
+differ_first count left right bytes other = grind
+
+same_first : (count left right : ℕ) (bytes : Bytes)
+    → bytes left ≡ bytes right
+    → compared (suc count) left right bytes ≡ compared count (left + 1) (right + 1) bytes
+unfolding compared
+same_first count left right bytes same = grind
+
+-- Bytes that give the same number are the same.
+same_word : (n count left right : ℕ) (bytes : Bytes)
+    → ((k : ℕ) → k < n → bytes (left + k) < 256)
+    → ((k : ℕ) → k < n → bytes (right + k) < 256)
+    → load n left bytes ≡ load n right bytes
+    → compared (n + count) left right bytes ≡ compared count (left + n) (right + n) bytes
+unfolding load
+same_word zero count left right bytes small small' same =
+    let (a, b, c) : (0 + count ≡ count) × (left ≡ left + 0) × (right ≡ right + 0) = omega in
+    λ j. compared (a j) (b j) (c j) bytes
+same_word (suc n) count left right bytes small small' same =
+    let first = small 0 omega in
+    let first' = small' 0 omega in
+    let (z, z') : (left + 0 ≡ left) × (right + 0 ≡ right) = omega in
+    let head : bytes left ≡ bytes right = omega (first, first', ap bytes z, ap bytes z', same) in
+    let rest : load n (left + 1) bytes ≡ load n (right + 1) bytes = omega (head, same) in
+    let (a, b, c) : (suc n + count ≡ suc (n + count))
+        × (left + 1 + n ≡ left + suc n)
+        × (right + 1 + n ≡ right + suc n) =
+      omega in
+    ap (λ m. compared m left right bytes) a
+    ∙ same_first (n + count) left right bytes head
+    ∙ same_word n count (left + 1) (right + 1) bytes
+        (λ k less.
+          let e : left + 1 + k ≡ left + suc k = omega in omega (ap bytes e, small (suc k) omega))
+        (λ k less.
+          let e : right + 1 + k ≡ right + suc k = omega in omega (ap bytes e, small' (suc k) omega))
+        rest
+    ∙ ap₂ (λ a b. compared count a b bytes) b c
+
+-- The sign of a difference of bytes
+sign : (a b : ℕ)
+    → a < 256
+    → b < 256
+    → a ≢ b
+    → bit_or (signed_shr (wrap (a + negate b)) (wrap 63 % 64)) (wrap 1) ≡ order a b
+unfolding signed_shr
+sign a b small small' other = elim (dec_lt a b) [
+  | yes below ↦
+      let n = wrap (a + negate b) in
+      let negative : leb (2 ^ 63) n ≡ true = grind in
+      let gone : (2 ^ 64 - 1 - n) / 2 ^ 63 ≡ 0 = omega in
+      let is : ltb a b ≡ true = grind in
+      ap (λ c. bit_or (cond c (invert (invert n / 2 ^ 63)) (n / 2 ^ 63)) 1) negative
+      ∙ ap (λ m. bit_or (invert m) 1) gone
+      ∙ ap (λ c. cond c (2 ^ 64 - 1) 1) (sym is)
+  | no above ↦
+      let n = wrap (a + negate b) in
+      let positive : leb (2 ^ 63) n ≡ false = grind in
+      let gone : n / 2 ^ 63 ≡ 0 = omega in
+      let is : ltb a b ≡ false = grind in
+      ap (λ c. bit_or (cond c (invert (invert n / 2 ^ 63)) (n / 2 ^ 63)) 1) positive
+      ∙ ap (λ m. bit_or m 1) gone
+      ∙ ap (λ c. cond c (2 ^ 64 - 1) 1) (sym is)
+]
+
+pub one_byte : (a : ℕ) (bytes : Bytes) → bytes a < 256 → load 1 a bytes ≡ bytes a
+unfolding load
+one_byte a bytes small = omega
+
+no_bytes : (left right : ℕ) (bytes : Bytes) → compared 0 left right bytes ≡ 0
+unfolding compared
+no_bytes left right bytes = refl
+
+nothing : (a b : ℕ) → b < 2 ^ 64 → a ≡ b → wrap (a + negate b) ≡ 0
+nothing a b small same = omega
+
+no_difference : (a b : ℕ) → a < 2 ^ 64 → b < 2 ^ 64 → wrap (a + negate b) ≡ 0 → a ≡ b
+no_difference a b small small' none = omega
+
+near_skip : (d : ℕ) → in_reach (skip_step d) ≡ true
+unfolding skip_step either
+near_skip d = refl
+
+near_sign : (d : ℕ) → in_reach (sign_code (d + 3) ++ [ zero_code (d + 2) ]) ≡ true
+unfolding sign_code put_number put_part binary_code
+near_sign d = refl
+
+near_compare : (d : ℕ) → in_reach (compare_step d) ≡ true
+unfolding compare_step either sign_code put_number put_part binary_code
+near_compare d = refl
+
+mod _ {P : Machine → Type 0} (at : Setting) {bytes : ℕ → ℕ} where
+  runs_sign : (d a b : ℕ) {i : ℕ} {s : Machine}
+      → suc d < 16
+      → Stands at i bytes s
+      → a < 256
+      → b < 256
+      → a ≢ b
+      → register s d ≡ wrap (a + negate b)
+      → Lies at.code i (sign_code d)
+      → Then P at (i + length (sign_code d)) bytes d (order a b) s
+      → Goes P s
+  unfolding sign_code
+  runs_sign d a b {i} {s} small it small_a small_b other is lies rest =
+      let shifts = binary_code Binary.shift_right_signed d in
+      let ors = binary_code Binary.or d in
+      let l1 = lies_second lies in
+      let l2 = lies_second l1 in
+      runs_number at (suc d) 63 small it (lies_first lies) λ t1 it1 v1 k1.
+        runs_binary at Binary.shift_right_signed d small it1 (lies_first l1) tt λ t2 it2 v2 k2.
+          runs_number at (suc d) 1 small it2 (lies_first l2) λ t3 it3 v3 k3.
+            runs_binary at Binary.or d small it3 (lies_second l2) tt λ t4 it4 v4 k4.
+              rest t4
+                (stands_at at
+                  (omega
+                    (length-append (put_number (suc d) 63)
+                        (shifts ++ (put_number (suc d) 1 ++ ors)),
+                      length-append shifts (put_number (suc d) 1 ++ ors),
+                      length-append (put_number (suc d) 1) ors))
+                  it4)
+                (v4
+                  ∙ ap₂ bit_or
+                      (k3 d omega ∙ v2 ∙ ap₂ (λ a b. signed_shr a (b % 64)) (k1 d omega ∙ is) v1) v3
+                  ∙ sign a b small_a small_b other)
+                λ q less. k4 q less ∙ k3 q omega ∙ k2 q less ∙ k1 q omega
+
+  -- What is left to compare gives the whole result.
+  record Tail (d result : ℕ) (s : Machine) (count : ℕ) (t : Machine) : Type 0 where
+    pub left : ℕ
+    pub right : ℕ
+    pub at_left : register t d ≡ left
+    pub at_right : register t (d + 1) ≡ right
+    pub at_count : register t (d + 2) ≡ count
+    pub is : compared count left right bytes ≡ result
+    pub reads : AllIn at.rights.may_read left count
+    pub reads' : AllIn at.rights.may_read right count
+    pub keeps : Kept d s t
+
+  tail_same : {d result count : ℕ} {s t u : Machine}
+      → d + 5 < 16
+      → ((q : ℕ) → q < d + 3 → register u q ≡ register t q)
+      → Tail d result s count t
+      → Tail d result s count u
+  tail_same small same h = record {
+    left = h.left;
+    right = h.right;
+    at_left = same _ omega ∙ h.at_left;
+    at_right = same _ omega ∙ h.at_right;
+    at_count = same _ omega ∙ h.at_count;
+    is = h.is;
+    reads = h.reads;
+    reads' = h.reads';
+    keeps = λ q less. same q omega ∙ h.keeps q less;
+  }
+
+  -- `n` steps of eight are left.
+  record Skips (d result : ℕ) (s : Machine) (n : ℕ) (now : Bytes) (t : Machine) : Type 0 where
+    pub same_bytes : now ≡ bytes
+    pub count : ℕ
+    pub at_steps : register t (d + 5) ≡ n
+    pub enough : 8 * n ≤ count
+    pub tail : Tail d result s count t
+
+  runs_skips : (d result count n : ℕ) {i : ℕ} {s t : Machine}
+      → d + 5 < 16
+      → Stands at i bytes t
+      → Lies at.code i (repeat (d + 5) (skip_step d))
+      → register t (d + 5) ≡ n
+      → 8 * n ≤ count
+      → Tail d result s count t
+      → ((u : Machine) (count' : ℕ)
+          → Stands at (i + length (repeat (d + 5) (skip_step d))) bytes u
+          → Tail d result s count' u
+          → Goes P u)
+      → Goes P t
+  unfolding skip_step either
+  runs_skips d result count n {i} {s} {t} small it lies steps enough tail rest =
+      runs_repeat {P = P} at (d + 5) (skip_step d) i (Skips d result s) omega (near_skip d) lies
+        (λ n now t u same h. record {
+          same_bytes = h.same_bytes;
+          count = h.count;
+          at_steps = same (d + 5) omega ∙ h.at_steps;
+          enough = h.enough;
+          tail = tail_same small (λ q less. same q omega) h.tail;
+        })
+        (λ n now t it' lies h filled again.
+          let it = subst (λ now. Stands at (suc i) now t) h.same_bytes it' in
+          let tail = h.tail in
+          let m = n - 1 in
+          let is : suc m ≡ n = omega (filled, h.at_steps) in
+          let some : 8 ≤ h.count = omega (is, h.enough) in
+          let l1 = lies_tail lies in
+          let l2 = lies_tail l1 in
+          let l3 = lies_tail l2 in
+          let a = load 8 tail.left bytes in
+          let b = load 8 tail.right bytes in
+          runs_load_at at Bits64 (d + 3) d omega omega it (lies_head lies)
+            (λ x above below.
+              tail.reads x (omega (above, tail.at_left)) (omega (below, tail.at_left, some)))
+            λ t1 it1 v1 k1.
+              let right1 = k1 (d + 1) omega omega ∙ tail.at_right in
+              runs_load_at at Bits64 (d + 4) (d + 1) omega omega it1 (lies_head l1)
+                (λ x above below.
+                  tail.reads' x (omega (above, right1)) (omega (below, right1, some)))
+                λ t2 it2 v2 k2.
+                  let has_a : register t2 (d + 3) ≡ a =
+                    k2 (d + 3) omega omega ∙ v1 ∙ ap (λ x. load 8 x bytes) tail.at_left in
+                  let has_b : register t2 (d + 4) ≡ b = v2 ∙ ap (λ x. load 8 x bytes) right1 in
+                  subtracts at it2 (d + 3) (d + 3) (d + 4) (wrap (a + negate b)) omega omega omega
+                    (lies_head l2) (ap₂ (λ a b. wrap (a + negate b)) has_a has_b)
+                    λ t3 it3 v3 k3.
+                      let kept : (q : ℕ)
+                          → q < 17
+                          → q ≢ d + 3
+                          → q ≢ d + 4
+                          → register t3 q ≡ register t q =
+                        λ q less x y. k3 q less x ∙ k2 q less y ∙ k1 q less x in
+                      runs_either at (d + 3) [ zero_code (d + 5) ] skipped omega it3 l3 refl
+                        (λ _ t4 it4 same4 l4.
+                          clears at it4 (d + 5) omega (lies_head l4) λ t5 it5 v5 k5.
+                            runs_over at (d + 3) [ zero_code (d + 5) ] skipped
+                              (stands_at at omega it5) l3 refl
+                              λ t6 it6 same6.
+                                again 0 bytes t6 omega (stands_at at omega it6) (record {
+                                  same_bytes = refl;
+                                  count = h.count;
+                                  at_steps = same6 (d + 5) omega ∙ v5;
+                                  enough = omega;
+                                  tail =
+                                      tail_same small
+                                        (λ q less.
+                                          same6 q omega
+                                          ∙ k5 q omega omega
+                                          ∙ same4 q omega
+                                          ∙ kept q omega omega omega)
+                                        tail;
+                                }))
+                        λ none t4 it4 same4 l4.
+                          let equal : a ≡ b =
+                            no_difference a b (omega (has_a, toNat_lt (t2.regs.x ((d + 3) # 5))))
+                              (omega (has_b, toNat_lt (t2.regs.x ((d + 4) # 5)))) (sym v3 ∙ none) in
+                          let now4 : (q : ℕ)
+                              → q < 17
+                              → q ≢ d + 3
+                              → q ≢ d + 4
+                              → register t4 q ≡ register t q =
+                            λ q less x y. same4 q less ∙ kept q less x y in
+                          let left = tail.left in
+                          let right = tail.right in
+                          let end = (at.reads (left + 7) (tail.reads _ omega omega)).0 in
+                          let end' = (at.reads (right + 7) (tail.reads' _ omega omega)).0 in
+                          let fewer : 8 + (h.count - 8) ≡ h.count = omega in
+                          adds_number at it4 d 8 (left + 8) omega omega (lies_head l4)
+                            (omega (now4 d omega omega omega, tail.at_left)) omega
+                            λ t5 it5 v5 k5.
+                              adds_number at it5 (d + 1) 8 (right + 8) omega omega
+                                (lies_head (lies_tail l4))
+                                (omega (k5 (d + 1) omega omega, now4 (d + 1) omega omega omega,
+                                  tail.at_right))
+                                omega
+                                λ t6 it6 v6 k6.
+                                  subtracts_number at it6 (d + 2) 8 (h.count - 8) omega omega
+                                    (lies_head (lies_tail (lies_tail l4)))
+                                    (omega (k6 (d + 2) omega omega, k5 (d + 2) omega omega,
+                                      now4 (d + 2) omega omega omega, tail.at_count, some))
+                                    λ t7 it7 v7 k7.
+                                      subtracts_number at it7 (d + 5) 1 m omega omega
+                                        (lies_head (lies_tail (lies_tail (lies_tail l4))))
+                                        (omega (k7 (d + 5) omega omega, k6 (d + 5) omega omega,
+                                          k5 (d + 5) omega omega, now4 (d + 5) omega omega omega,
+                                          h.at_steps, is))
+                                        λ t8 it8 v8 k8.
+                                          again m bytes t8 omega (stands_at at omega it8) (record {
+                                            same_bytes = refl;
+                                            count = h.count - 8;
+                                            at_steps = v8;
+                                            enough = omega (h.enough, is);
+                                            tail = record {
+                                              left = left + 8;
+                                              right = right + 8;
+                                              at_left =
+                                                  k8 d omega omega
+                                                  ∙ k7 d omega omega
+                                                  ∙ k6 d omega omega
+                                                  ∙ v5;
+                                              at_right =
+                                                  k8 (d + 1) omega omega
+                                                  ∙ k7 (d + 1) omega omega
+                                                  ∙ v6;
+                                              at_count = k8 (d + 2) omega omega ∙ v7;
+                                              is =
+                                                  sym (
+                                                    same_word 8 (h.count - 8) left right bytes
+                                                      (λ k less. is_byte at it (left + k) omega)
+                                                      (λ k less. is_byte at it (right + k) omega)
+                                                      equal)
+                                                  ∙ ap (λ m. compared m left right bytes) fewer
+                                                  ∙ tail.is;
+                                              reads = λ x above below. tail.reads x omega omega;
+                                              reads' = λ x above below. tail.reads' x omega omega;
+                                              keeps = λ q less.
+                                                  k8 q omega omega
+                                                  ∙ k7 q omega omega
+                                                  ∙ k6 q omega omega
+                                                  ∙ k5 q omega omega
+                                                  ∙ now4 q omega omega omega
+                                                  ∙ tail.keeps q less;
+                                            };
+                                          }))
+        (λ n now u it' h none.
+          rest u h.count (subst (λ now. Stands at _ now u) h.same_bytes it') h.tail)
+        n it
+        (record {
+          same_bytes = refl;
+          count = count;
+          at_steps = steps;
+          enough = enough;
+          tail = tail;
+        })
+    where
+      skipped : Code
+      skipped = [ add_number d d 8, add_number (d + 1) (d + 1) 8, subtract_number (d + 2) (d + 2) 8,
+          subtract_number (d + 5) (d + 5) 1 ]
+
+  -- `n` bytes are left, or the result is known.
+  record Finds (d result : ℕ) (s : Machine) (n : ℕ) (now : Bytes) (t : Machine) : Type 0 where
+    pub same_bytes : now ≡ bytes
+    pub at_count : register t (d + 2) ≡ n
+    pub either_way :
+        (Tail d result s n t × (register t (d + 3) ≡ 0))
+        ⊎ ((n ≡ 0) × (register t (d + 3) ≡ result) × Kept d s t)
+
+  abbrev Either : (d result : ℕ) (s : Machine) (n : ℕ) (t : Machine) → Type 0
+  Either d result s n t =
+      (Tail d result s n t × (register t (d + 3) ≡ 0))
+      ⊎ ((n ≡ 0) × (register t (d + 3) ≡ result) × Kept d s t)
+
+  moved : {d result n : ℕ} {s t u : Machine}
+      → d + 5 < 16
+      → Everything t u
+      → Either d result s n t
+      → Either d result s n u
+  moved {d} small same (inl (tail, none)) =
+      inl (tail_same small (λ q less. same q omega) tail, same (d + 3) omega ∙ none)
+  moved {d} small same (inr (over, is, keeps)) =
+      inr (over, same (d + 3) omega ∙ is, λ q less. same q omega ∙ keeps q less)
+
+  still : {d result n : ℕ} {s t : Machine}
+      → Either d result s n t
+      → ¬ (n ≡ 0)
+      → Tail d result s n t × (register t (d + 3) ≡ 0)
+  still (inl it) _ = it
+  still (inr it) more = absurd (more it.0)
+
+  ended : {d result n : ℕ} {s t : Machine}
+      → n ≡ 0
+      → Either d result s n t
+      → (register t (d + 3) ≡ result) × Kept d s t
+  ended none (inl (tail, is)) =
+      (is
+          ∙ sym (no_bytes tail.left tail.right bytes)
+          ∙ ap (λ m. compared m tail.left tail.right bytes) (sym none)
+          ∙ tail.is,
+        tail.keeps)
+  ended none (inr (_, is, keeps)) = (is, keeps)
+
+  runs_finds : (d result n : ℕ) {i : ℕ} {s t : Machine}
+      → d + 5 < 16
+      → Stands at i bytes t
+      → Lies at.code i (repeat (d + 2) (compare_step d))
+      → register t (d + 3) ≡ 0
+      → Tail d result s n t
+      → ((u : Machine)
+          → Stands at (i + length (repeat (d + 2) (compare_step d))) bytes u
+          → register u (d + 3) ≡ result
+          → Kept d s u
+          → Goes P u)
+      → Goes P t
+  unfolding compare_step
+  runs_finds d result n {i} {s} {t} small it lies none tail rest =
+      runs_repeat {P = P} at (d + 2) (compare_step d) i (Finds d result s) omega (near_compare d)
+        lies
+        (λ n now t u same h. record {
+          same_bytes = h.same_bytes;
+          at_count = same (d + 2) omega ∙ h.at_count;
+          either_way = moved small same h.either_way;
+        })
+        (λ n now t it' lies h filled again.
+          let it = subst (λ now. Stands at (suc i) now t) h.same_bytes it' in
+          let m = n - 1 in
+          let is : suc m ≡ n = omega (filled, h.at_count) in
+          let tail = (still h.either_way λ none. filled (h.at_count ∙ none)).0 in
+          let left = tail.left in
+          let right = tail.right in
+          let a = bytes left in
+          let b = bytes right in
+          let end = (at.reads left (tail.reads _ omega omega)).0 in
+          let end' = (at.reads right (tail.reads' _ omega omega)).0 in
+          let small_a = is_byte at it left omega in
+          let small_b = is_byte at it right omega in
+          let l1 = lies_tail lies in
+          let l2 = lies_tail l1 in
+          let l3 = lies_tail l2 in
+          runs_load_at at Bits8 (d + 3) d omega omega it (lies_head lies)
+            (λ x above below.
+              tail.reads x (omega (above, tail.at_left)) (omega (below, tail.at_left, is)))
+            λ t1 it1 v1 k1.
+              let right1 = k1 (d + 1) omega omega ∙ tail.at_right in
+              runs_load_at at Bits8 (d + 4) (d + 1) omega omega it1 (lies_head l1)
+                (λ x above below. tail.reads' x (omega (above, right1)) (omega (below, right1, is)))
+                λ t2 it2 v2 k2.
+                  let has_a : register t2 (d + 3) ≡ a =
+                    k2 (d + 3) omega omega
+                    ∙ v1
+                    ∙ ap (λ x. load 1 x bytes) tail.at_left
+                    ∙ one_byte left bytes small_a in
+                  let has_b : register t2 (d + 4) ≡ b =
+                    v2 ∙ ap (λ x. load 1 x bytes) right1 ∙ one_byte right bytes small_b in
+                  subtracts at it2 (d + 3) (d + 3) (d + 4) (wrap (a + negate b)) omega omega omega
+                    (lies_head l2) (ap₂ (λ a b. wrap (a + negate b)) has_a has_b)
+                    λ t3 it3 v3 k3.
+                      let kept : (q : ℕ)
+                          → q < 17
+                          → q ≢ d + 3
+                          → q ≢ d + 4
+                          → register t3 q ≡ register t q =
+                        λ q less x y. k3 q less x ∙ k2 q less y ∙ k1 q less x in
+                      runs_either at (d + 3) found next_byte omega it3 l3 (near_sign d)
+                        (λ differs t4 it4 same4 l4.
+                          let other : a ≢ b =
+                            λ same. differs (v3 ∙ nothing a b (omega small_b) same) in
+                          runs_sign (d + 3) a b omega it4 small_a small_b other
+                            (same4 (d + 3) omega ∙ v3) (lies_first l4)
+                            λ t5 it5 v5 k5.
+                              clears at it5 (d + 2) omega (lies_head (lies_second l4))
+                                λ t6 it6 v6 k6.
+                                  runs_over at (d + 3) found next_byte
+                                    (stands_at at
+                                      (omega
+                                        (length-append (sign_code (d + 3)) [ zero_code (d + 2) ]))
+                                      it6)
+                                    l3 refl
+                                    λ t7 it7 same7.
+                                      again 0 bytes t7 omega (stands_at at omega it7) (record {
+                                        same_bytes = refl;
+                                        at_count = same7 (d + 2) omega ∙ v6;
+                                        either_way = inr (refl,
+                                            same7 (d + 3) omega
+                                              ∙ k6 (d + 3) omega omega
+                                              ∙ v5
+                                              ∙ sym (differ_first m left right bytes other)
+                                              ∙ ap (λ m. compared m left right bytes) is
+                                              ∙ tail.is,
+                                            λ q less.
+                                              same7 q omega
+                                              ∙ k6 q omega omega
+                                              ∙ k5 q omega
+                                              ∙ same4 q omega
+                                              ∙ kept q omega omega omega
+                                              ∙ tail.keeps q less);
+                                      }))
+                        λ none t4 it4 same4 l4.
+                          let equal : a ≡ b = no_difference a b omega omega (sym v3 ∙ none) in
+                          let now4 : (q : ℕ)
+                              → q < 17
+                              → q ≢ d + 3
+                              → q ≢ d + 4
+                              → register t4 q ≡ register t q =
+                            λ q less x y. same4 q less ∙ kept q less x y in
+                          adds_number at it4 d 1 (left + 1) omega omega (lies_head l4)
+                            (omega (now4 d omega omega omega, tail.at_left)) omega
+                            λ t5 it5 v5 k5.
+                              adds_number at it5 (d + 1) 1 (right + 1) omega omega
+                                (lies_head (lies_tail l4))
+                                (omega (k5 (d + 1) omega omega, now4 (d + 1) omega omega omega,
+                                  tail.at_right))
+                                omega
+                                λ t6 it6 v6 k6.
+                                  subtracts_number at it6 (d + 2) 1 m omega omega
+                                    (lies_head (lies_tail (lies_tail l4)))
+                                    (omega (k6 (d + 2) omega omega, k5 (d + 2) omega omega,
+                                      now4 (d + 2) omega omega omega, tail.at_count, is))
+                                    λ t7 it7 v7 k7.
+                                      again m bytes t7 omega
+                                        (stands_at at
+                                          (omega (length_either (d + 3) found next_byte)) it7)
+                                        (record {
+                                          same_bytes = refl;
+                                          at_count = v7;
+                                          either_way =
+                                              inl
+                                                (record {
+                                                  left = left + 1;
+                                                  right = right + 1;
+                                                  at_left =
+                                                      k7 d omega omega ∙ k6 d omega omega ∙ v5;
+                                                  at_right = k7 (d + 1) omega omega ∙ v6;
+                                                  at_count = v7;
+                                                  is =
+                                                      sym (same_first m left right bytes equal)
+                                                      ∙ ap (λ m. compared m left right bytes) is
+                                                      ∙ tail.is;
+                                                  reads = λ x above below. tail.reads x omega omega;
+                                                  reads' =
+                                                      λ x above below. tail.reads' x omega omega;
+                                                  keeps = λ q less.
+                                                      k7 q omega omega
+                                                      ∙ k6 q omega omega
+                                                      ∙ k5 q omega omega
+                                                      ∙ now4 q omega omega omega
+                                                      ∙ tail.keeps q less;
+                                                },
+                                                  k7 (d + 3) omega omega
+                                                    ∙ k6 (d + 3) omega omega
+                                                    ∙ k5 (d + 3) omega omega
+                                                    ∙ same4 (d + 3) omega
+                                                    ∙ none);
+                                        }))
+        (λ n now u it' h none.
+          let done = ended (sym h.at_count ∙ none) h.either_way in
+          rest u (subst (λ now. Stands at _ now u) h.same_bytes it') done.0 done.1)
+        n it (record { same_bytes = refl; at_count = tail.at_count; either_way = inl (tail, none) })
+    where
+      found : Code
+      found = sign_code (d + 3) ++ [ zero_code (d + 2) ]
+
+      next_byte : Code
+      next_byte =
+          [ add_number d d 1, add_number (d + 1) (d + 1) 1, subtract_number (d + 2) (d + 2) 1 ]
+
+  pub runs_compare : (d left right count : ℕ) {i : ℕ} {s : Machine}
+      → d + 5 < 16
+      → Stands at i bytes s
+      → register s d ≡ left
+      → register s (d + 1) ≡ right
+      → register s (d + 2) ≡ count
+      → Lies at.code i (compares_bytes d)
+      → AllIn at.rights.may_read left count
+      → AllIn at.rights.may_read right count
+      → Then P at (i + length (compares_bytes d)) bytes d (compared count left right bytes) s
+      → Goes P s
+  unfolding compares_bytes
+  runs_compare d left right count {i} {s} small it has_left has_right has_count lies reads reads'
+        rest =
+      let result = compared count left right bytes in
+      let shifts = binary_code Binary.shift_right (d + 3) in
+      let skips = repeat (d + 5) (skip_step d) in
+      let finds = repeat (d + 2) (compare_step d) in
+      let last = [ move_code d (d + 3) ] in
+      let l1 = lies_tail lies in
+      let l2 = lies_second l1 in
+      let l3 = lies_second l2 in
+      let l4 = lies_tail l3 in
+      let l5 = lies_second l4 in
+      let l6 = lies_tail l5 in
+      moves_to at it (d + 3) (d + 2) omega omega (lies_head lies) λ t1 it1 v1 k1.
+        runs_number at (suc (d + 3)) 3 omega it1 (lies_first l1) λ t2 it2 v2 k2.
+          runs_binary at Binary.shift_right (d + 3) omega it2 (lies_first l2) tt λ t3 it3 v3 k3.
+            moves_to at it3 (d + 5) (d + 3) omega omega (lies_head l3) λ t4 it4 v4 k4.
+              let kept : (q : ℕ) → q < d + 3 → register t4 q ≡ register s q =
+                λ q less. k4 q omega omega ∙ k3 q less ∙ k2 q omega ∙ k1 q omega omega in
+              let steps : register t4 (d + 5) ≡ count / 8 =
+                v4
+                ∙ v3
+                ∙ eighth (register t2 (d + 3)) count (register t2 (suc (d + 3)))
+                    (k2 (d + 3) omega ∙ v1 ∙ has_count) v2 in
+              runs_skips d result count (count / 8) {s = s} small it4 (lies_first l4) steps omega
+                (tail_same {t = s} small kept (record {
+                  left = left;
+                  right = right;
+                  at_left = has_left;
+                  at_right = has_right;
+                  at_count = has_count;
+                  is = refl;
+                  reads = reads;
+                  reads' = reads';
+                  keeps = λ q _. refl;
+                }))
+                λ t5 count5 it5 tail5. clears at it5 (d + 3) omega (lies_head l5) λ t6 it6 v6 k6.
+                  runs_finds d result count5 {s = s} small it6 (lies_first l6) v6
+                    (tail_same small (λ q less. k6 q omega omega) tail5)
+                    λ t7 it7 v7 k7.
+                      moves_to at it7 d (d + 3) omega omega (lies_head (lies_second l6))
+                        λ t8 it8 v8 k8.
+                          rest t8
+                            (stands_at at
+                              (omega
+                                (length-append (put_number (suc (d + 3)) 3) (
+                                    shifts
+                                    ++ (move_code (d + 5) (d + 3)
+                                        ∷ (skips ++ (zero_code (d + 3) ∷ (finds ++ last))))),
+                                  length-append shifts (
+                                    move_code (d + 5) (d + 3)
+                                    ∷ (skips ++ (zero_code (d + 3) ∷ (finds ++ last)))),
+                                  length-append skips (zero_code (d + 3) ∷ (finds ++ last)),
+                                  length-append finds last))
+                              it8)
+                            (v8 ∙ v7) λ q less. k8 q omega omega ∙ k7 q less

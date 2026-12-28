@@ -20,8 +20,8 @@ from RattleArm64.Proofs.Memory use
     address_number, allows_all, number_address, read_load, untagged_address
 from RattleArm64.Proofs.Operators use Then, not_none, one
 from RattleArm64.Proofs.Scene use
-    Goes, Lies, Setting, Stands, go_to, length-append, lies_at, lies_first, lies_head, lies_second,
-    lies_tail, register, stands_at
+    Goes, Lies, Same, Setting, Stands, go_to, length-append, lies_at, lies_first, lies_head,
+    lies_second, lies_tail, put_register, register, stands_at
 from RattleMiniProof.Machine.Meaning use AllIn
 use X86.Base.Bits
 from X86.Init use BitVec, addBits, addNat, eqBits, subInt, if◌then◌else◌, ◌#◌, ◌+◌, ◌-◌, ◌<<<◌, ◌==◌
@@ -128,8 +128,13 @@ count_small Bits16 = (omega, omega)
 count_small Bits32 = (omega, omega)
 count_small Bits64 = (omega, omega)
 
-near_enough : (code : Code) → in_reach code ≡ true → length code < 2 ^ 17
+pub near_enough : (code : Code) → in_reach code ≡ true → length code < 2 ^ 17
 near_enough code near = grind
+
+pub length_either : (r : ℕ) (first second : Code)
+    → length (either r first second) ≡ length first + length second + 2
+unfolding either
+length_either r first second = omega (length-append first (jump (length second) ∷ second))
 
 mod _ {P : Machine → Type 0} (at : Setting) {bytes : ℕ → ℕ} where
   runs_part : (k n d : ℕ) {i : ℕ} {s : Machine}
@@ -194,6 +199,41 @@ mod _ {P : Machine → Type 0} (at : Setting) {bytes : ℕ → ℕ} where
                       it4)
                     v4 λ q below. k4 q below ∙ k3 q below ∙ k2 q below ∙ k1 q below
 
+  pub runs_load_at : (w : Width) (d r : ℕ) {i : ℕ} {s : Machine}
+      → d < 17
+      → r < 17
+      → Stands at i bytes s
+      → get? at.code i ≡ some (load_code w d r 0)
+      → AllIn at.rights.may_read (register s r) (byte_count w)
+      → ((t : Machine)
+          → Stands at (suc i) bytes t
+          → register t d ≡ load (byte_count w) (register s r) bytes
+          → Same d s t
+          → Goes P t)
+      → Goes P s
+  runs_load_at w d r {i} {s} small small' it found may rest =
+      let a = register s r in
+      let x = s.regs.x (r # 5) in
+      let count = count_small w in
+      let can : (k : ℕ)
+          → k < byte_count w
+          → (a + k < 2 ^ 56) × ((at.perm ((a + k) # 64)).read ≡ true) =
+        λ k less. at.reads (a + k) (may (a + k) omega omega) in
+      let is : toNat (Bits.zext 64 (read s.mem (a # 64) (2 ^ toNat (size_of w # 2))))
+          ≡ load (byte_count w) a bytes =
+        widened w (read s.mem (a # 64) (2 ^ toNat (size_of w # 2)))
+        ∙ read_load (2 ^ toNat (size_of w # 2)) a s.mem bytes it.has
+            (omega (bytes_of w, count.1, (can 0 omega).0))
+        ∙ ap (λ n. load n a bytes) (bytes_of w) in
+      put_register at d small it found
+        (run_load s (size_of w # 2) (0 # 12) (r # 5) (d # 5) (a # 64) (not_none r small')
+          (not_none d small) (no_offset x (toNat (size_of w # 2)) ∙ sym (number_address x))
+          (untagged_address a (omega (can 0 omega).0))
+          (allows_all s.mem (λ p. p.read) a (2 ^ toNat (size_of w # 2))
+            λ k less.
+              ap (λ f. (f ((a + k) # 64)).read) it.perms ∙ (can k (omega (less, bytes_of w))).1))
+        λ t it' v same. rest t it' (v ∙ is) same
+
   pub runs_load : (w : Width) (d : ℕ) {i : ℕ} {s : Machine}
       → d < 16
       → Stands at i bytes s
@@ -201,26 +241,41 @@ mod _ {P : Machine → Type 0} (at : Setting) {bytes : ℕ → ℕ} where
       → AllIn at.rights.may_read (register s d) (byte_count w)
       → Then P at (i + 1) bytes d (load (byte_count w) (register s d) bytes) s
       → Goes P s
-  runs_load w d {i} {s} small it found may rest =
-      let a = register s d in
-      let x = s.regs.x (d # 5) in
-      let count = count_small w in
-      let can : (k : ℕ)
-          → k < byte_count w
-          → (a + k < 2 ^ 56) × ((at.perm ((a + k) # 64)).read ≡ true) =
-        λ k less. at.reads (a + k) (may (a + k) omega omega) in
-      one at d small it found
-        (run_load s (size_of w # 2) (0 # 12) (d # 5) (d # 5) (a # 64) (not_none d omega)
-          (not_none d omega) (no_offset x (toNat (size_of w # 2)) ∙ sym (number_address x))
-          (untagged_address a (omega (can 0 omega).0))
-          (allows_all s.mem (λ p. p.read) a (2 ^ toNat (size_of w # 2))
-            λ k less.
-              ap (λ f. (f ((a + k) # 64)).read) it.perms ∙ (can k (omega (less, bytes_of w))).1))
-        (widened w (read s.mem (a # 64) (2 ^ toNat (size_of w # 2)))
-          ∙ read_load (2 ^ toNat (size_of w # 2)) a s.mem bytes it.has
-              (omega (bytes_of w, count.1, (can 0 omega).0))
-          ∙ ap (λ n. load n a bytes) (bytes_of w))
-        rest
+  runs_load w d small it found may rest =
+      runs_load_at w d d omega omega it found may
+        λ t it' v same. rest t (stands_at at omega it') v λ q below. same q omega omega
+
+  -- CBZ goes on here, or leaves out `n` instructions.
+  pub runs_test : (r n : ℕ) {i : ℕ} {s : Machine}
+      → r < 17
+      → suc n < 2 ^ 18
+      → Stands at i bytes s
+      → get? at.code i ≡ some (jump_if_zero r n)
+      → (¬ (register s r ≡ 0)
+          → (t : Machine) → Stands at (suc i) bytes t
+          → Everything s t
+          → Goes P t)
+      → (register s r ≡ 0
+          → (t : Machine) → Stands at (i + suc n) bytes t
+          → Everything s t
+          → Goes P t)
+      → Goes P s
+  runs_test r n {i} {s} small small_n it found one_way other =
+      let x = s.regs.x (r # 5) in
+      let goes : (c : Bool)
+          → (x == 0 # 64) ≡ c
+          → run s (jump_if_zero r n)
+            ≡ Result.ok (jumped s (if c then (4 * suc n) # 64 else 4 # 64)) =
+        λ c test. run_cbz s (suc n # 19) (r # 5) (not_none r small) ∙ λ j.
+        Result.ok (jumped s (if test j then forward (suc n) small_n j else 4 # 64)) in
+      elim (ℕ_discrete (register s r) 0) [
+        | yes none ↦
+            go_to at (i + suc n) it found (goes true (is_zero x none))
+              (ahead at.entry s.regs.pc i (suc n) it.place) (other none)
+        | no filled ↦
+            go_to at (suc i) it found (goes false (not_zero x filled))
+              (wordAt_next at.entry i s.regs.pc it.place) (one_way filled)
+      ]
 
   -- Code that goes one of two ways. `rest` is for where each way starts.
   pub runs_either : (r : ℕ) (first second : Code) {i : ℕ} {s : Machine}
@@ -240,30 +295,14 @@ mod _ {P : Machine → Type 0} (at : Setting) {bytes : ℕ → ℕ} where
           → Goes P t)
       → Goes P s
   unfolding either
-  runs_either r first second {i} {s} small it lies near one_way other =
-      let n = suc (suc (length first)) in
-      let small_n : n < 2 ^ 18 = omega (near_enough first near) in
-      let x = s.regs.x (r # 5) in
-      let goes : (c : Bool)
-          → (x == 0 # 64) ≡ c
-          → run s (jump_if_zero r (suc (length first)))
-            ≡ Result.ok (jumped s (if c then (4 * n) # 64 else 4 # 64)) =
-        λ c test. run_cbz s (n # 19) (r # 5) (not_none r omega) ∙ λ j.
-        Result.ok (jumped s (if test j then forward n small_n j else 4 # 64)) in
-      elim (ℕ_discrete (register s r) 0) [
-        | yes none ↦
-            go_to at (i + n) it (lies_head lies) (goes true (is_zero x none))
-              (ahead at.entry s.regs.pc i n it.place)
-              λ t it' same.
-                let l2 = lies_tail (lies_second (lies_tail lies)) in
-                other none t (stands_at at omega it') same (lies_at omega l2)
-        | no filled ↦
-            go_to at (suc i) it (lies_head lies) (goes false (not_zero x filled))
-              (wordAt_next at.entry i s.regs.pc it.place)
-              λ t it' same.
-                one_way filled t (stands_at at omega it') same
-                  (lies_at omega (lies_first (lies_tail lies)))
-      ]
+  runs_either r first second small it lies near one_way other =
+      runs_test r (suc (length first)) omega (omega (near_enough first near)) it (lies_head lies)
+        (λ filled t it' same.
+          one_way filled t (stands_at at omega it') same
+            (lies_at omega (lies_first (lies_tail lies))))
+        λ none t it' same.
+          other none t (stands_at at omega it') same
+            (lies_at omega (lies_tail (lies_second (lies_tail lies))))
 
   -- The end of the first way
   pub runs_over : (r : ℕ) (first second : Code) {i : ℕ} {s : Machine}

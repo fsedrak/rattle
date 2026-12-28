@@ -1,0 +1,229 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Steps that change one register and keep the others, and code that repeats.
+
+use Arm64.Exec
+from Arm64.Machine use Machine, Result
+from Arm64.Proofs.Run use jumped, run_add, run_addImm, run_mov, run_movz, wordAt
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Machine use negate, wrap
+from RattleArm64.Code use
+    Code, add_code, add_number, in_reach, jump_back, move_code, repeat, subtract_code,
+    subtract_number, zero_code
+from RattleArm64.Proofs.Instructions use run_b, run_sub, run_subImm
+from RattleArm64.Proofs.Numbers use of_add, of_sub
+from RattleArm64.Proofs.Operators use not_none
+from RattleArm64.Proofs.Pieces use Everything, near_enough, runs_test
+from RattleArm64.Proofs.Scene use
+    Goes, Lies, Same, Setting, Stands, go_to, length-append, lies_first, lies_head, lies_second,
+    lies_tail, put_register, register, stands_at
+use X86.Base.Bits
+from X86.Init use
+    BitVec, addBits, addNat, eqBits, modInt, subBits, subInt, subNat, if◌then◌else◌, ◌#◌, ◌+◌, ◌-◌
+use X86.Std.BitVec
+from X86.Std.BitVec use toNat, toNat_lt
+use X86.Std.Int
+from X86.Std.List use get?, length
+use X86.Std.Nat
+from std.Bool use false, true
+from std.List use [], ◌∷◌
+from std.Option use some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+twelve : (n : ℕ) → n < 4096 → toNat (Bits.zext 64 (n # 12)) ≡ n
+unfolding Bits.zext BitVec.setWidth BitVec.ofNat BitVec.toNat
+twelve n small = omega
+
+zero_wide : toNat (Bits.zext 64 (0 # 16)) ≡ 0
+unfolding toNat Bits.zext BitVec.setWidth BitVec.ofNat
+zero_wide = refl
+
+mod _ {P : Machine → Type 0} (at : Setting) {bytes : ℕ → ℕ} where
+  -- What follows an instruction that leaves `result` in register `r`.
+  abbrev pub Next : (i r result : ℕ) (s : Machine) → Type 0
+  Next i r result s =
+      (t : Machine) → Stands at (suc i) bytes t → register t r ≡ result → Same r s t → Goes P t
+
+  mod _ {i : ℕ} {s : Machine} (it : Stands at i bytes s) where
+    pub moves_to : (d r : ℕ)
+        → d < 17
+        → r < 17
+        → get? at.code i ≡ some (move_code d r)
+        → Next i d (register s r) s
+        → Goes P s
+    moves_to d r small small' found rest =
+        put_register at d small it found
+          (run_mov s (r # 5) (d # 5) (not_none r small') (not_none d small)) rest
+
+    pub clears : (d : ℕ) → d < 17 → get? at.code i ≡ some (zero_code d) → Next i d 0 s → Goes P s
+    clears d small found rest =
+        put_register at d small it found (run_movz s (0 # 16) (d # 5) (not_none d small))
+          λ t it' v same. rest t it' (v ∙ zero_wide) same
+
+    pub adds : (d a b result : ℕ)
+        → d < 17
+        → a < 17
+        → b < 17
+        → get? at.code i ≡ some (add_code d a b)
+        → wrap (register s a + register s b) ≡ result
+        → Next i d result s
+        → Goes P s
+    adds d a b result small small' small'' found is rest =
+        put_register at d small it found
+          (run_add s (b # 5) (a # 5) (d # 5) (not_none b small'') (not_none a small')
+            (not_none d small))
+          λ t it' v same. rest t it' (v ∙ of_add (s.regs.x (a # 5)) (s.regs.x (b # 5)) ∙ is) same
+
+    pub subtracts : (d a b result : ℕ)
+        → d < 17
+        → a < 17
+        → b < 17
+        → get? at.code i ≡ some (subtract_code d a b)
+        → wrap (register s a + negate (register s b)) ≡ result
+        → Next i d result s
+        → Goes P s
+    subtracts d a b result small small' small'' found is rest =
+        put_register at d small it found
+          (run_sub s (b # 5) (a # 5) (d # 5) (not_none b small'') (not_none a small')
+            (not_none d small))
+          λ t it' v same. rest t it' (v ∙ of_sub (s.regs.x (a # 5)) (s.regs.x (b # 5)) ∙ is) same
+
+    pub adds_number : (d n result : ℕ)
+        → d < 17
+        → n < 4096
+        → get? at.code i ≡ some (add_number d d n)
+        → register s d + n ≡ result
+        → result < 2 ^ 64
+        → Next i d result s
+        → Goes P s
+    adds_number d n result small few found is inside rest =
+        put_register at d small it found (run_addImm s (n # 12) (d # 5) (d # 5)) λ t it' v same.
+          rest t it'
+            (v
+              ∙ of_add (s.regs.x (d # 5)) (Bits.zext 64 (n # 12))
+              ∙ omega (twelve n few, is, inside))
+            same
+
+    pub subtracts_number : (d n result : ℕ)
+        → d < 17
+        → n < 4096
+        → get? at.code i ≡ some (subtract_number d d n)
+        → register s d ≡ result + n
+        → Next i d result s
+        → Goes P s
+    subtracts_number d n result small few found is rest =
+        put_register at d small it found (run_subImm s (n # 12) (d # 5) (d # 5)) λ t it' v same.
+          rest t it'
+            (v
+              ∙ of_sub (s.regs.x (d # 5)) (Bits.zext 64 (n # 12))
+              ∙ omega (twelve n few, is, toNat_lt (s.regs.x (d # 5))))
+            same
+
+mod _ (at : Setting) where
+  pub is_byte : {i : ℕ} {bytes : ℕ → ℕ} {s : Machine}
+      → Stands at i bytes s
+      → (a : ℕ) → a < 2 ^ 64
+      → bytes a < 256
+  is_byte {s = s} it a small = omega (it.has a small, toNat_lt (s.mem.byte (a # 64)))
+
+-- ---- Loops
+
+below_zero : (m k : ℕ) → suc k ≤ m → Int.subNatNat (m - suc k) m ≡ Int.Int.negSucc k
+below_zero m k less =
+    let e : m - (m - suc k) ≡ suc k = omega in
+    ap (λ d. elim d [ zero ↦ Int.Int.ofNat (m - suc k - m) | suc j ↦ Int.Int.negSucc j ]) e
+
+negative : (k : ℕ) → k < 2 ^ 32 → BitVec.ofInt 64 (Int.Int.negSucc k) ≡ (2 ^ 64 - suc k) # 64
+unfolding BitVec.ofInt
+negative k small =
+    let whole : k % 2 ^ 64 ≡ k = omega in
+    let none : suc k - 2 ^ 64 ≡ 0 = omega in
+    ap (λ m. BitVec.ofNat 64 (Int.toNat (Int.subNatNat (2 ^ 64) (suc m)))) whole
+    ∙ ap
+        (λ d. BitVec.ofNat 64 (
+          Int.toNat (elim d [ zero ↦ Int.Int.ofNat (2 ^ 64 - suc k) | suc j ↦ Int.Int.negSucc j ])))
+        none
+
+backward : (n : ℕ) → n < 2 ^ 18 → 0 < n → Exec.words ((2 ^ 26 - n) # 26) ≡ (2 ^ 64 - 4 * n) # 64
+unfolding Exec.words BitVec.append BitVec.ofNat BitVec.toNat Bits.sext BitVec.signExtend
+    BitVec.toInt
+backward n small some_way =
+    let x = BitVec.append ((2 ^ 26 - n) # 26) (0 # 2) in
+    let is : toNat x ≡ 2 ^ 28 - 4 * n = omega in
+    let first : 2 ^ 28 - 4 * n ≡ 2 ^ 28 - suc (4 * n - 1) = omega in
+    let last : 2 ^ 64 - suc (4 * n - 1) ≡ 2 ^ 64 - 4 * n = omega in
+    let large : Nat.blt (2 * toNat x) (2 ^ 28) ≡ false = grind in
+    ap
+      (λ c.
+        BitVec.ofInt 64
+          (if c then Int.Int.ofNat (toNat x) else Int.Int.ofNat (toNat x) - Int.Int.ofNat (2 ^ 28)))
+      large
+    ∙ ap (λ m. BitVec.ofInt 64 (Int.Int.ofNat m - Int.Int.ofNat (2 ^ 28))) is
+    ∙ ap (BitVec.ofInt 64)
+        (ap (λ m. Int.subNatNat m (2 ^ 28)) first ∙ below_zero (2 ^ 28) (4 * n - 1) omega)
+    ∙ negative (4 * n - 1) omega
+    ∙ ap (◌# 64) last
+
+back : (entry pc : BitVec 64) (i n : ℕ)
+    → n < 2 ^ 18
+    → pc ≡ wordAt entry (i + n)
+    → pc + (2 ^ 64 - 4 * n) # 64 ≡ wordAt entry i
+unfolding wordAt BitVec.add BitVec.ofNat BitVec.toNat
+back entry pc i n small at = BitVec.ext _ _ (omega (ap toNat at, toNat_lt entry))
+
+-- `Holds n` is what is true of the bytes and the machine before each time that the body runs, and after the
+-- last. `n` goes down each time.
+mod _ {P : Machine → Type 0} (at : Setting) (r : ℕ) (body : Code) (i : ℕ)
+    (Holds : (n : ℕ) (bytes : ℕ → ℕ) → Machine → Type 0) (small : r < 17)
+    (near : in_reach body ≡ true) (lies : Lies at.code i (repeat r body))
+    (same_holds : (n : ℕ) (bytes : ℕ → ℕ) (s t : Machine)
+      → Everything s t
+      → Holds n bytes s
+      → Holds n bytes t)
+    (once : (n : ℕ) (bytes : ℕ → ℕ) (s : Machine)
+      → Stands at (suc i) bytes s
+      → Lies at.code (suc i) body
+      → Holds n bytes s
+      → ¬ (register s r ≡ 0)
+      → ((m : ℕ) (bytes' : ℕ → ℕ) (t : Machine)
+          → m < n
+          → Stands at (suc i + length body) bytes' t
+          → Holds m bytes' t
+          → Goes P t)
+      → Goes P s)
+    (rest : (n : ℕ) (bytes : ℕ → ℕ) (s : Machine)
+      → Stands at (i + length (repeat r body)) bytes s
+      → Holds n bytes s
+      → register s r ≡ 0
+      → Goes P s) where
+  again : (fuel n : ℕ) (bytes : ℕ → ℕ) (s : Machine)
+      → n < fuel
+      → Stands at i bytes s
+      → Holds n bytes s
+      → Goes P s
+  unfolding repeat
+  again zero n bytes s less it holds = absurd omega
+  again (suc fuel) n bytes s less it holds =
+      let size = length body in
+      let few = near_enough body near in
+      let end : length (repeat r body) ≡ suc (size + 1) =
+        ap suc (length-append body [ jump_back (suc size) ]) in
+      runs_test at r (suc size) small omega it (lies_head lies)
+        (λ filled t it1 same1.
+          once n bytes t it1 (lies_first (lies_tail lies)) (same_holds n bytes s t same1 holds)
+            (λ none. filled (sym (same1 r small) ∙ none))
+            λ m bytes' u down it2 holds'.
+              go_to at i it2 (lies_head (lies_second (lies_tail lies)))
+                (run_b u ((2 ^ 26 - suc size) # 26)
+                  ∙ ap (λ o. Result.ok (jumped u o)) (backward (suc size) omega omega))
+                (back at.entry u.regs.pc i (suc size) omega
+                  (it2.place ∙ ap (wordAt at.entry) omega))
+                λ w it3 same3.
+                  again fuel m bytes' w omega it3 (same_holds m bytes' u w same3 holds'))
+        λ none t it1 same1.
+          rest n bytes t (stands_at at (omega end) it1) (same_holds n bytes s t same1 holds)
+            (same1 r small ∙ none)
+
+  pub runs_repeat :
+      (n : ℕ) {bytes : ℕ → ℕ} {s : Machine} → Stands at i bytes s → Holds n bytes s → Goes P s
+  runs_repeat n {bytes} {s} it holds = again (suc n) n bytes s omega it holds

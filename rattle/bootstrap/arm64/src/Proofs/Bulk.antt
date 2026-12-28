@@ -1,0 +1,548 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The code for runs of bytes does what `written` says.
+
+from Arm64.Machine use Machine
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Instructions use Bits64, Bits8, Width
+from Rattle.assembler.specs.Machine use bit, byte_count, negate, wrap
+from Rattle.x64_refinement.specs.Convention use word_bytes
+from RattleArm64.Code use
+    Code, Direction, add_code, binary_code, either, fill_step, fills, in_reach, move_code,
+    move_step, moves, moves_down, moves_either_way, put_number, repeat, split_count, spreads
+from RattleArm64.Proofs.Moves use runs_moves_down, runs_moves_up, runs_split, runs_up
+from RattleArm64.Proofs.Operators use runs_binary, runs_unary
+from RattleArm64.Proofs.Pieces use count_small, length_either, runs_either, runs_number, runs_over
+from RattleArm64.Proofs.Scene use
+    Goes, Lies, Setting, Stands, length-append, lies_first, lies_head, lies_second, lies_tail,
+    register, stands_at
+from RattleArm64.Proofs.Steps use
+    adds, adds_number, is_byte, moves_to, runs_repeat, subtracts_number
+from RattleArm64.Proofs.Stores use runs_store, stands_same
+from RattleMini.Words use Binary, Unary
+from RattleMiniProof.Machine.Commands.Written use Written, is_written, nothing_written, written_more
+from RattleMiniProof.Machine.Meaning use AllIn, written
+from X86.Init use addNat, inl, inr, ◌+◌, ◌⊎◌
+from X86.Std.List use length
+from native.Bool use ltb
+from native.Decide use dec_lt
+from native.Nat use add-mod_left, mod-eq_of_lt, mod-lt, mul-suc
+from std.Bool use Bool, cond, false, true
+from std.List use ◌++◌, ◌∷◌
+from std.Logic use ◌≢◌
+from std.Path use ap, ap₂, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- Eight copies of a byte
+
+pattern_bytes : (v k : ℕ) → v < 256 → k < 8 → word_bytes (wrap (v * wrap 0x0101010101010101)) k ≡ v
+pattern_bytes v zero small _ = omega
+pattern_bytes v (suc zero) small _ = omega
+pattern_bytes v (suc (suc zero)) small _ = omega
+pattern_bytes v (suc (suc (suc zero))) small _ = omega
+pattern_bytes v (suc (suc (suc (suc zero)))) small _ = omega
+pattern_bytes v (suc (suc (suc (suc (suc zero))))) small _ = omega
+pattern_bytes v (suc (suc (suc (suc (suc (suc zero)))))) small _ = omega
+pattern_bytes v (suc (suc (suc (suc (suc (suc (suc zero))))))) small _ = omega
+pattern_bytes v (suc (suc (suc (suc (suc (suc (suc (suc _)))))))) small less = absurd (omega less)
+
+-- ---- Which way
+
+-- The bytes go to a place among those that they come from.
+overlaps : (target origin total : ℕ)
+    → ¬ (bit (ltb (wrap (target + negate origin)) total) ≡ 0)
+    → (0 < total → target + total < 2 ^ 57)
+    → (0 < total → origin + total < 2 ^ 57)
+    → (0 < total) × (origin ≤ target) × (target < origin + total)
+overlaps target origin total test low low' = elim (dec_lt (wrap (target + negate origin)) total) [
+  | yes less ↦ omega (less, low, low')
+  | no more ↦ absurd (test grind)
+]
+
+apart : (target origin total : ℕ)
+    → bit (ltb (wrap (target + negate origin)) total) ≡ 0
+    → target < 2 ^ 57
+    → origin < 2 ^ 57
+    → (target < origin) ⊎ (origin + total ≤ target)
+apart target origin total test low low' = elim (dec_lt (wrap (target + negate origin)) total) [
+  | yes less ↦
+      let e : bit (ltb (wrap (target + negate origin)) total) ≡ 1 = grind in
+      absurd (omega (test, e))
+  | no more ↦ elim (dec_lt target origin) [
+    | yes before ↦ inl before
+    | no after ↦ inr (omega (more, after, low, low'))
+  ]
+]
+
+down_is : moves_down ≡ add_code 0 0 2 ∷ (add_code 1 1 2 ∷ moves Direction.downward)
+unfolding moves_down
+down_is = refl
+
+near_ways :
+    (way : Direction) → (in_reach moves_down ≡ true) × (in_reach (moves Direction.upward) ≡ true)
+unfolding moves_down moves repeat move_step
+near_ways _ = (refl, refl)
+
+-- ---- Repeating bytes
+
+around : (size k : ℕ) → (size + k) % size ≡ k % size
+around size k = add-mod_left size k
+
+whole_size : (size count : ℕ) → 0 < count → size * count ≡ size + size * (count - 1)
+whole_size size count any =
+    omega (mul-suc size (count - 1), ap (λ n. size * n) {x = suc (count - 1)} {y = count} omega)
+
+-- Writing after the first `size` bytes what they have, again and again
+repeats : {target size count : ℕ} {bytes now : ℕ → ℕ}
+    → 0 < count
+    → Written
+        (target + size)
+        0
+        (size * (count - 1))
+        (λ k. bytes (target + (size + k) % size))
+        bytes now
+    → Written target 0 (size * count) (λ k. bytes (target + k % size)) bytes now
+repeats {target} {size} {count} {bytes} {now} any whole =
+    let all : size * count ≡ size + size * (count - 1) = whole_size size count any in
+    record {
+      keeps = λ a outside. whole.keeps a (omega (outside, all));
+      each = λ k _ less. elim (dec_lt k size) [
+        | yes first ↦
+            whole.keeps (target + k) (inl omega)
+            ∙ ap (λ k. bytes (target + k)) (sym (mod-eq_of_lt first))
+        | no later ↦
+            let back : size + (k - size) ≡ k = omega in
+            ap now (omega back)
+            ∙ whole.each (k - size) omega (omega (all, less))
+            ∙ ap (λ k. bytes (target + k % size)) back
+      ];
+    }
+
+mod _ (at : Setting) where
+  -- Once all is written, memory is what a command means.
+  finished : {i target size : ℕ} {new old now : ℕ → ℕ} {t : Machine}
+      → Written target 0 size new old now
+      → Stands at i now t
+      → Stands at i (written target size new old) t
+  finished whole it = stands_same at (is_written whole) it
+
+-- ---- Filling
+
+mod _ {P : Machine → Type 0} (at : Setting) (target total byte : ℕ) (old : ℕ → ℕ)
+    (writes : AllIn at.rights.may_write target total) where
+  record Filled (size r finish : ℕ) (s : Machine) (n : ℕ) (bytes : ℕ → ℕ) (t : Machine)
+      : Type 0 where
+    pub done : ℕ
+    pub left : done + size * n ≡ finish
+    pub to : register t 0 ≡ target + done
+    pub count : register t r ≡ n
+    pub so_far : Written target 0 done (λ _. byte) old bytes
+    pub keeps : (q : ℕ) → q < 17 → 0 < q → q ≢ r → register t q ≡ register s q
+
+  runs_fill : (w : Width) (r start steps finish : ℕ) {i : ℕ} {bytes : ℕ → ℕ} {s : Machine}
+      → 2 < r
+      → r < 5
+      → start + byte_count w * steps ≡ finish
+      → finish ≤ total
+      → Stands at i bytes s
+      → Lies at.code i (repeat r (fill_step w r))
+      → register s 0 ≡ target + start
+      → register s r ≡ steps
+      → ((k : ℕ) → k < 8 → word_bytes (register s 2) k ≡ byte)
+      → Written target 0 start (λ _. byte) old bytes
+      → ((t : Machine) (bytes' : ℕ → ℕ)
+          → Stands at (i + length (repeat r (fill_step w r))) bytes' t
+          → register t 0 ≡ target + finish
+          → Written target 0 finish (λ _. byte) old bytes'
+          → ((q : ℕ) → q < 17 → 0 < q → q ≢ r → register t q ≡ register s q)
+          → Goes P t)
+      → Goes P s
+  unfolding fill_step
+  runs_fill w r start steps finish {i} {bytes} {s} some_r small_r whole inside it lies to count each
+        so_far rest =
+      let size = byte_count w in
+      let sizes = count_small w in
+      runs_repeat {P = P} at r (fill_step w r) i (Filled size r finish s) omega refl lies
+        (λ n bytes t u same h. record {
+          done = h.done;
+          left = h.left;
+          to = same 0 omega ∙ h.to;
+          count = same r omega ∙ h.count;
+          so_far = h.so_far;
+          keeps = λ q a b c. same q a ∙ h.keeps q a b c;
+        })
+        (λ n bytes t it lies h filled again.
+          let m = n - 1 in
+          let is : suc m ≡ n = omega (filled, h.count) in
+          let next : h.done + size + size * m ≡ finish =
+            omega (mul-suc size m, ap (λ n. size * n) is, h.left) in
+          let l1 = lies_tail lies in
+          let end_to = (at.writes (target + h.done + size - 1) (writes _ omega omega)).0 in
+          runs_store at w 2 0 0 (target + h.done) omega omega omega it (lies_head lies) (omega h.to)
+            (λ a above below. writes a omega omega)
+            λ t1 it1 k1.
+              adds_number at (stands_at at omega it1) 0 size (target + (h.done + size)) omega omega
+                (lies_head l1) (omega (k1 0 omega, h.to)) omega
+                λ t2 it2 v2 k2.
+                  subtracts_number at it2 r 1 m omega omega (lies_head (lies_tail l1))
+                    (omega (k2 r omega omega, k1 r omega, h.count, is))
+                    λ t3 it3 v3 k3. again m _ t3 omega (stands_at at omega it3) (record {
+                      done = h.done + size;
+                      left = next;
+                      to = k3 0 omega omega ∙ v2;
+                      count = v3;
+                      so_far =
+                          written_more h.so_far h.done size (register t 2) 0 (h.done + size)
+                            (omega, inl (refl, refl, refl))
+                            λ k less.
+                              ap (λ v. word_bytes v k) (h.keeps 2 omega omega omega) ∙ each k omega;
+                      keeps = λ q a b c. k3 q a c ∙ k2 q a omega ∙ k1 q a ∙ h.keeps q a b c;
+                    }))
+        (λ n bytes t it h none.
+          let over : h.done ≡ finish = omega (h.left, ap (λ n. size * n) (sym h.count ∙ none)) in
+          rest t bytes it (h.to ∙ ap (target +◌) over)
+            (subst (λ d. Written target 0 d (λ _. byte) old bytes) over h.so_far) h.keeps)
+        steps it
+        (record {
+          done = start;
+          left = whole;
+          to = to;
+          count = count;
+          so_far = so_far;
+          keeps = λ q _ _ _. refl;
+        })
+
+abbrev refill_code : Bool → Code
+refill_code b =
+    cond b (move_code 4 2 ∷ repeat 4 (move_step Direction.upward Bits8 4))
+      (split_count 2 ++ moves Direction.upward)
+
+abbrev again_from : (target size : ℕ) (bytes : ℕ → ℕ) (k : ℕ) → ℕ
+again_from target size bytes k = bytes (target + (size + k) % size)
+
+mod _ {P : Machine → Type 0} (at : Setting) (target size more : ℕ) (old : ℕ → ℕ) (any : 1 ≤ size)
+    (reads : AllIn at.rights.may_read target more)
+    (writes : AllIn at.rights.may_write (target + size) more)
+    (right : (w : Width)
+      → byte_count w ≤ size
+      → (done : ℕ) (now : ℕ → ℕ) → done + byte_count w ≤ more
+      → Written (target + size) 0 done (again_from target size old) old now
+      → (k : ℕ) → k < byte_count w
+      → now (target + done + k) % 256 ≡ again_from target size old (done + k)) where
+  runs_refill : (b : Bool)
+      → ltb size 8 ≡ b
+      → {i : ℕ} {s : Machine} → Stands at i old s
+      → register s 0 ≡ target + size
+      → register s 1 ≡ target
+      → register s 2 ≡ more
+      → Lies at.code i (refill_code b)
+      → ((t : Machine) (bytes' : ℕ → ℕ)
+          → Stands at (i + length (refill_code b)) bytes' t
+          → Written (target + size) 0 more (again_from target size old) old bytes'
+          → Goes P t)
+      → Goes P s
+  runs_refill true is_short it to from count lies rest =
+      let new = again_from target size old in
+      moves_to at it 4 2 omega omega (lies_head lies) λ t1 it1 v1 k1.
+        runs_up at (target + size) target more new old reads writes Bits8 4 0 more more omega omega
+          omega omega it1 (lies_tail lies) (omega (k1 0 omega omega, to))
+          (omega (k1 1 omega omega, from)) (v1 ∙ count)
+          (nothing_written (target + size) 0 0 new old omega) (right Bits8 any)
+          λ t2 bytes2 it2 _ _ done _. rest t2 bytes2 (stands_at at omega it2) done
+  runs_refill false is_long it to from count lies rest =
+      let new = again_from target size old in
+      let wide : 8 ≤ size = grind in
+      runs_split at 2 omega it (lies_first lies) λ t1 it1 v1 v1' k1.
+        runs_moves_up at (target + size) target more new old reads writes it1 (v1 ∙ ap (◌/ 8) count)
+          (v1' ∙ ap (◌% 8) count) (lies_second lies) (k1 0 omega ∙ to) (k1 1 omega ∙ from)
+          (nothing_written (target + size) 0 0 new old omega)
+          (λ w. right w (omega (wide, (count_small w).1)))
+          λ t2 bytes2 it2 done.
+            rest t2 bytes2
+              (stands_at at (omega (length-append (split_count 2) (moves Direction.upward))) it2)
+              done
+
+mod _ {P : Machine → Type 0} (at : Setting) {i : ℕ} {bytes : ℕ → ℕ} {s : Machine}
+    (it : Stands at i bytes s) where
+  -- A byte that isn't written yet
+  original : (a b : ℕ) {low high target : ℕ} {new now : ℕ → ℕ}
+      → Written target low high new bytes now
+      → a ≡ b
+      → a < 2 ^ 64
+      → (a < target + low) ⊎ (target + high ≤ a)
+      → now a % 256 ≡ bytes b
+  original a b so_far same small outside =
+      ap (◌% 256) (so_far.keeps a outside) ∙ omega (is_byte at it a small) ∙ ap bytes same
+
+  -- X0 is where, X1 how many, and X2 has the byte.
+  pub runs_fills : (target total whole : ℕ)
+      → register s 0 ≡ target
+      → register s 1 ≡ total
+      → register s 2 ≡ whole
+      → Lies at.code i fills
+      → AllIn at.rights.may_write target total
+      → ((t : Machine)
+          → Stands at (i + length fills) (written target total (λ _. whole % 256) bytes) t
+          → Goes P t)
+      → Goes P s
+  unfolding fills
+  runs_fills target total whole to count is lies may rest =
+      let byte = whole % 256 in
+      let some = 8 * (total / 8) in
+      let l1 = lies_tail lies in
+      let l2 = lies_second l1 in
+      let l3 = lies_second l2 in
+      let l4 = lies_second l3 in
+      let long = repeat 3 (fill_step Bits64 3) in
+      let short = repeat 4 (fill_step Bits8 4) in
+      let times = binary_code Binary.multiply 2 in
+      let number = put_number 3 0x0101010101010101 in
+      runs_unary at (Unary.zero_extend Bits8) 2 omega it (lies_head lies) λ t1 it1 v1 k1.
+        runs_number at 3 0x0101010101010101 omega (stands_at at omega it1) (lies_first l1)
+          λ t2 it2 v2 k2.
+            runs_binary at Binary.multiply 2 omega it2 (lies_first l2) tt λ t3 it3 v3 k3.
+              runs_split at 1 omega it3 (lies_first l3) λ t4 it4 v4 v4' k4.
+                let where_to : register t4 0 ≡ target =
+                  k4 0 omega ∙ k3 0 omega ∙ k2 0 omega ∙ k1 0 omega ∙ to in
+                let how_many : register t3 1 ≡ total =
+                  k3 1 omega ∙ k2 1 omega ∙ k1 1 omega ∙ count in
+                let pattern : register t4 2 ≡ wrap (byte * wrap 0x0101010101010101) =
+                  k4 2 omega
+                  ∙ v3
+                  ∙ ap₂ (λ a b. wrap (a * b)) (k2 2 omega ∙ v1 ∙ ap (◌% 256) is) v2 in
+                let each : (k : ℕ) → k < 8 → word_bytes (register t4 2) k ≡ byte =
+                  λ k less. ap (λ v. word_bytes v k) pattern ∙ pattern_bytes byte k omega less in
+                runs_fill at target total byte bytes may Bits64 3 0 (total / 8) some omega omega
+                  omega omega it4 (lies_first l4) (omega where_to) (v4 ∙ ap (◌/ 8) how_many) each
+                  (nothing_written target 0 0 (λ _. byte) bytes omega)
+                  λ t5 bytes5 it5 to5 so_far5 k5.
+                    runs_fill at target total byte bytes may Bits8 4 some (total % 8) total omega
+                      omega omega omega it5 (lies_second l4) to5
+                      (k5 4 omega omega omega ∙ v4' ∙ ap (◌% 8) how_many)
+                      (λ k less. ap (λ v. word_bytes v k) (k5 2 omega omega omega) ∙ each k less)
+                      so_far5
+                      λ t6 bytes6 it6 _ so_far6 _. rest t6 (
+                        stands_at at
+                          (omega
+                            (length-append number (times ++ (split_count 1 ++ (long ++ short))),
+                              length-append times (split_count 1 ++ (long ++ short)),
+                              length-append (split_count 1) (long ++ short),
+                              length-append long short))
+                          (finished at so_far6 it6))
+
+  -- X0 and X1 are where to and from, and X2 is how many. Going up is right unless the bytes go to the
+  -- places after the first.
+  pub runs_copy : (target origin total : ℕ)
+      → register s 0 ≡ target
+      → register s 1 ≡ origin
+      → register s 2 ≡ total
+      → Lies at.code i (split_count 2 ++ moves Direction.upward)
+      → AllIn at.rights.may_write target total
+      → AllIn at.rights.may_read origin total
+      → (target ≤ origin) ⊎ (origin + total ≤ target)
+      → ((t : Machine)
+          → Stands at
+              (i + length (split_count 2 ++ moves Direction.upward))
+              (written target total (λ k. bytes (origin + k)) bytes)
+              t
+          → Goes P t)
+      → Goes P s
+  runs_copy target origin total to from count lies writes reads apart rest =
+      let new = λ (k : ℕ). bytes (origin + k) in
+      let ways = moves Direction.upward in
+      runs_split at 2 omega it (lies_first lies) λ t1 it1 v1 v1' k1.
+        runs_moves_up at target origin total new bytes reads writes it1 (v1 ∙ ap (◌/ 8) count)
+          (v1' ∙ ap (◌% 8) count) (lies_second lies) (k1 0 omega ∙ to) (k1 1 omega ∙ from)
+          (nothing_written target 0 0 new bytes omega)
+          (λ w done now inside so_far k less.
+            original (origin + done + k) (origin + (done + k)) so_far omega
+              (omega (at.reads (origin + done + k) (reads _ omega omega)).0) omega)
+          λ t2 bytes2 it2 whole.
+            rest t2
+              (stands_at at (omega (length-append (split_count 2) ways)) (finished at whole it2))
+
+  pub runs_either_way : (target origin total : ℕ)
+      → register s 0 ≡ target
+      → register s 1 ≡ origin
+      → register s 2 ≡ total
+      → Lies at.code i moves_either_way
+      → AllIn at.rights.may_write target total
+      → AllIn at.rights.may_read origin total
+      → ((t : Machine)
+          → Stands at
+              (i + length moves_either_way)
+              (written target total (λ k. bytes (origin + k)) bytes)
+              t
+          → Goes P t)
+      → Goes P s
+  unfolding moves_either_way
+  runs_either_way target origin total to from count lies writes reads rest =
+      let new = λ (k : ℕ). bytes (origin + k) in
+      let l1 = lies_second lies in
+      let l2 = lies_tail l1 in
+      let l3 = lies_tail l2 in
+      let l4 = lies_second l3 in
+      let l5 = lies_tail l4 in
+      let l6 = lies_second l5 in
+      let up = moves Direction.upward in
+      let less_code = binary_code Binary.is_below 5 in
+      let difference = binary_code Binary.subtract 5 in
+      let ways = either 5 moves_down up in
+      let sizes : length moves_either_way
+          ≡ length (split_count 2) + 2 + length difference + 1 + length less_code + length ways =
+        omega
+          (length-append (split_count 2) (
+              move_code 5 0
+              ∷ (move_code 6 1 ∷ (difference ++ (move_code 6 2 ∷ (less_code ++ ways))))),
+            length-append difference (move_code 6 2 ∷ (less_code ++ ways)),
+            length-append less_code ways) in
+      runs_split at 2 omega it (lies_first lies) λ t1 it1 v1 v1' k1.
+        moves_to at it1 5 0 omega omega (lies_head l1) λ t2 it2 v2 k2.
+          moves_to at it2 6 1 omega omega (lies_head l2) λ t3 it3 v3 k3.
+            runs_binary at Binary.subtract 5 omega it3 (lies_first l3) tt λ t4 it4 v4 k4.
+              moves_to at it4 6 2 omega omega (lies_head l4) λ t5 it5 v5 k5.
+                runs_binary at Binary.is_below 5 omega it5 (lies_first l5) tt λ t6 it6 v6 k6.
+                  let kept : (q : ℕ) → q < 5 → register t6 q ≡ register t1 q = λ q less.
+                    k6 q less
+                    ∙ k5 q omega omega
+                    ∙ k4 q less
+                    ∙ k3 q omega omega
+                    ∙ k2 q omega omega in
+                  let test : register t6 5 ≡ bit (ltb (wrap (target + negate origin)) total) =
+                    v6
+                    ∙ ap₂ (λ a b. bit (ltb a b))
+                        (k5 5 omega omega
+                          ∙ v4
+                          ∙ ap₂ (λ a b. wrap (a + negate b))
+                              (k3 5 omega omega ∙ v2 ∙ k1 0 omega ∙ to)
+                              (v3 ∙ k2 1 omega omega ∙ k1 1 omega ∙ from))
+                        (v5
+                          ∙ k4 2 omega
+                          ∙ k3 2 omega omega
+                          ∙ k2 2 omega omega
+                          ∙ k1 2 omega
+                          ∙ count) in
+                  let has_to = kept 0 omega ∙ k1 0 omega ∙ to in
+                  let has_from = kept 1 omega ∙ k1 1 omega ∙ from in
+                  let has_count = kept 2 omega ∙ k1 2 omega ∙ count in
+                  let eights = kept 3 omega ∙ v1 ∙ ap (◌/ 8) count in
+                  let ones = kept 4 omega ∙ v1' ∙ ap (◌% 8) count in
+                  runs_either at 5 moves_down up omega it6 l6 (near_ways Direction.upward).0
+                    (λ is_below t7 it7 same7 l7_folded.
+                      let l7 = subst (Lies at.code _) down_is l7_folded in
+                      let after_it =
+                        overlaps target origin total (λ none. is_below (test ∙ none))
+                          (λ some. omega (at.writes (target + total - 1) (writes _ omega omega)).0)
+                          λ some. omega (at.reads (origin + total - 1) (reads _ omega omega)).0 in
+                      let end_to =
+                        (at.writes (target + total - 1)
+                          (writes _ (omega after_it) (omega after_it))).0 in
+                      let end_from =
+                        (at.reads (origin + total - 1)
+                          (reads _ (omega after_it) (omega after_it))).0 in
+                      adds at it7 0 0 2 (target + total) omega omega omega (lies_head l7)
+                        (omega (same7 0 omega, same7 2 omega, has_to, has_count, end_to))
+                        λ t8 it8 v8 k8.
+                          adds at it8 1 1 2 (origin + total) omega omega omega
+                            (lies_head (lies_tail l7))
+                            (omega (k8 1 omega omega, k8 2 omega omega, same7 1 omega,
+                              same7 2 omega, has_from, has_count, end_from))
+                            λ t9 it9 v9 k9.
+                              let kept9 : (q : ℕ) → 1 < q → q < 5 → register t9 q ≡ register t6 q =
+                                λ q some less.
+                                  k9 q omega omega ∙ k8 q omega omega ∙ same7 q omega in
+                              runs_moves_down at target origin total new bytes reads writes it9
+                                (kept9 3 omega omega ∙ eights) (kept9 4 omega omega ∙ ones)
+                                (lies_tail (lies_tail l7)) (k9 0 omega omega ∙ v8) v9
+                                (nothing_written target total total new bytes omega)
+                                (λ w low now inside so_far k less.
+                                  original (origin + low + k) (origin + (low + k)) so_far omega
+                                    (omega (at.reads (origin + low + k) (reads _ omega omega)).0)
+                                    (omega after_it))
+                                λ t10 bytes10 it10 whole.
+                                  runs_over at 5 moves_down up
+                                    (stands_at at (omega (ap length down_is)) it10) l6
+                                    (near_ways Direction.upward).1
+                                    λ t11 it11 _.
+                                      rest t11
+                                        (stands_at at (omega sizes) (finished at whole it11)))
+                    λ not_below t7 it7 same7 l7.
+                      runs_moves_up at target origin total new bytes reads writes it7
+                        (same7 3 omega ∙ eights) (same7 4 omega ∙ ones) l7 (same7 0 omega ∙ has_to)
+                        (same7 1 omega ∙ has_from) (nothing_written target 0 0 new bytes omega)
+                        (λ w done now inside so_far k less.
+                          original (origin + done + k) (origin + (done + k)) so_far omega
+                            (omega (at.reads (origin + done + k) (reads _ omega omega)).0)
+                            (omega (
+                              apart target origin total (sym test ∙ not_below)
+                                (omega (at.writes target (writes _ omega omega)).0)
+                                (omega (at.reads origin (reads _ omega omega)).0))))
+                        λ t8 bytes8 it8 whole. rest t8 (
+                          stands_at at (omega (sizes, length_either 5 moves_down up))
+                            (finished at whole it8))
+
+  pub runs_spreads : (target size count : ℕ)
+      → register s 1 ≡ target
+      → 0 < size
+      → 0 < count
+      → Lies at.code i (spreads size (size * (count - 1)))
+      → AllIn at.rights.may_write target (size * count)
+      → AllIn at.rights.may_read target (size * count)
+      → ((t : Machine)
+          → Stands at
+              (i + length (spreads size (size * (count - 1))))
+              (written target (size * count) (λ k. bytes (target + k % size)) bytes)
+              t
+          → Goes P t)
+      → Goes P s
+  unfolding spreads
+  runs_spreads target size count from some_size some_count lies writes reads rest =
+      let more = size * (count - 1) in
+      let all : size * count ≡ size + more = whole_size size count some_count in
+      let new = λ (k : ℕ). bytes (target + (size + k) % size) in
+      let l1 = lies_second lies in
+      let l2 = lies_tail l1 in
+      let l3 = lies_second l2 in
+      let end_to = (at.writes (target + size * count - 1) (writes _ omega omega)).0 in
+      let reads' : AllIn at.rights.may_read target more = λ a above below. reads a above omega in
+      let writes' : AllIn at.rights.may_write (target + size) more =
+        λ a above below. writes a omega omega in
+      let right : (w : Width)
+          → byte_count w ≤ size
+          → (done : ℕ) (now : ℕ → ℕ) → done + byte_count w ≤ more
+          → Written (target + size) 0 done new bytes now
+          → (k : ℕ) → k < byte_count w
+          → now (target + done + k) % 256 ≡ new (done + k) =
+        λ w wide done now inside so_far k less.
+          let end = (at.reads (target + done + k) (reads _ omega omega)).0 in
+          elim (dec_lt (done + k) size) [
+            | yes first ↦
+                original (target + done + k) (target + (size + (done + k)) % size) so_far
+                  (omega (around size (done + k), mod-eq_of_lt first)) omega omega
+            | no later ↦
+                let j = done + k - size in
+                let e : target + done + k ≡ target + size + j = omega in
+                let e' : size + j ≡ done + k = omega in
+                ap (λ a. now a % 256) e
+                ∙ ap (◌% 256) (so_far.each j omega omega)
+                ∙ omega (
+                    is_byte at it (target + (size + j) % size)
+                      (omega (end, mod-lt (size + j) some_size, end_to, all)))
+                ∙ ap (λ m. bytes (target + m)) (ap (◌% size) e' ∙ sym (around size (done + k)))
+          ] in
+      runs_number at 2 size omega it (lies_first lies) λ t1 it1 v1 k1.
+        adds at it1 0 1 2 (target + size) omega omega omega (lies_head l1)
+          (omega (k1 1 omega, from, v1, end_to, all))
+          λ t2 it2 v2 k2. runs_number at 2 more omega it2 (lies_first l2) λ t3 it3 v3 k3.
+            let to3 = k3 0 omega ∙ v2 in
+            let from3 = k3 1 omega ∙ k2 1 omega omega ∙ k1 1 omega ∙ from in
+            let count3 : register t3 2 ≡ more = omega (v3, end_to, all) in
+            let loops = refill_code (ltb size 8) in
+            runs_refill at target size more bytes some_size reads' writes' right (ltb size 8) refl
+              it3 to3 from3 count3 l3
+              λ t4 bytes4 it4 done. rest t4 (
+                stands_at at
+                  (omega
+                    (length-append (put_number 2 size)
+                        (add_code 0 1 2 ∷ (put_number 2 more ++ loops)),
+                      length-append (put_number 2 more) loops))
+                  (finished at (repeats some_count done) it4))
