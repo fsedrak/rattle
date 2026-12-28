@@ -20,6 +20,7 @@ This repository contains several major artifacts:
 | [`rattle/`](rattle/README.md) | The Rattle language: its compiler, program logic, standard library and examples |
 | [`antt/`](antt/README.md) | AnTT, the dependent type theory and proof assistant in which contracts and proofs are written |
 | [`x86-model/`](x86-model/README.md) | A formal model of x86 processors and Linux processes, in both Lean and AnTT |
+| [`arm64-model/`](arm64-model/README.md) | A first formal model of arm64 user code, in Lean, tested on an Apple M5 Pro |
 
 ## Overview
 
