@@ -1,0 +1,233 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- MIR's operations on floating-point numbers, but for `neg` and `abs`, which `RattleMini.Simple` has. A
+-- number is passed around as its bits.
+
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌-◌, ◌^◌
+from Rattle.assembler.specs.Instructions use Bits64
+from RattleArm64.Floats use Arithmetic, Comparison, Operation
+from RattleArm64Front.Draft use
+    Draft, call_routine, compute, float_remainder, from_long, run, to_long, ◌⨾◌
+from RattleArm64Front.Shorten use in_order
+from RattleArm64Front.Slots use Slots, keep, result_place
+from RattleDenotation.Context use Context, concrete
+from RattleIeee.Bits use hid, ones, quiet, top
+from RattleIeee.Float use Format, binary32, binary64
+from RattleLanguage.Options use bind, ◌>>=◌
+use RattleLanguage.Syntax as M
+from RattleLanguage.Syntax use BinaryOp, IntTy, Operand, Rvalue, Ty, UnaryOp
+from RattleLanguage.Types use Concrete, scalar
+from RattleLanguage.Value use is_signed, width
+from RattleMini.Frames use Home, Plan
+from RattleMini.Item use Places
+from RattleMini.Numbers use Number
+use RattleMini.Operands
+use RattleMini.Words as Words
+from RattleMini.Words use Word, below, binary, choose, number
+from native.Bool use eqb, leb
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], map, ◌∷◌
+from std.Option use Option, none, some
+
+format_of : Concrete → Option Format
+format_of (scalar (Ty.float format)) = some format
+format_of (scalar (Ty.maybe_nan format)) = some format
+format_of _ = none
+
+integer_of : Concrete → Option IntTy
+integer_of (scalar (Ty.int ty)) = some ty
+integer_of _ = none
+
+is_same : Format → Format → Bool
+is_same binary32 binary32 = true
+is_same binary64 binary64 = true
+is_same _ _ = false
+
+-- ---- Words that say something of a number's bits
+
+infinity : Format → ℕ
+infinity f = ones f * hid f
+
+without_sign : Format → Word → Word
+without_sign f a = binary Words.and a (number (top f - 1))
+
+no_number : Format → Word → Word
+no_number f a = binary Words.is_below (number (infinity f)) (without_sign f a)
+
+is_not : Word → Word
+is_not test = binary Words.is_equal test (number 0)
+
+either : Word → Word → Word
+either a b = binary Words.or a b
+
+-- ---- Integers of fewer than 64 bits, from the nearest one of 64
+
+clamped : IntTy → Word → Word
+clamped ty it = elim (is_signed ty) [
+  | true ↦
+      let lowest : Word = number (2 ^ 64 - 2 ^ (width ty - 1)) in
+      let highest : Word = number (2 ^ (width ty - 1) - 1) in
+      choose (binary Words.is_less it lowest) lowest
+        (choose (binary Words.is_less highest it) highest it)
+  | false ↦
+      let highest : Word = number (2 ^ width ty - 1) in
+      choose (binary Words.is_below highest it) highest it
+]
+
+mod _ (context : Context) (plan : Plan) (places : Places) (slots : Slots) where
+  bits_in : Operand → Option Word
+  bits_in a = bind (Operands.read context plan places a) λ it. some it.low
+
+  computed : Operation → List Word → (to : Word) → Draft
+  computed op arguments to = compute op (map in_order arguments) to
+
+  -- The words for steps in between
+  first_step : Word
+  first_step = slots.old
+
+  second_step : Word
+  second_step = slots.results
+
+  has : Word → Word
+  has place = Words.load Bits64 place
+
+  -- ---- Two operands
+
+  mod _ (f : Format) (x y : Word) (home : Home) where
+    simply : Operation → Draft
+    simply op = computed op [ x, y ] (result_place slots home)
+
+    arithmetic : Arithmetic → Draft
+    arithmetic op = simply (Operation.arithmetic op f)
+
+    compare : Comparison → Draft
+    compare op = simply (Operation.compare op f)
+
+    swapped : Comparison → Draft
+    swapped op = computed (Operation.compare op f) [ y, x ] (result_place slots home)
+
+    -- `y` if the test holds or `x` is a NaN, and else `x`
+    other_if : (a b : Word) → Draft
+    other_if a b =
+        computed (Operation.compare Comparison.is_less f) [ a, b ] first_step
+        ⨾ keep slots home (choose (either (has first_step) (no_number f x)) y x)
+
+    -- Between numbers of 32 bits it is the same with 64 bits, where nothing is lost.
+    remainder : Draft
+    remainder = elim f [
+      | binary64 ↦ call_routine float_remainder [ x, y ] (result_place slots home)
+      | binary32 ↦
+          computed Operation.widen [ x ] first_step
+          ⨾ computed Operation.widen [ y ] second_step
+          ⨾ call_routine float_remainder [ has first_step, has second_step ] first_step
+          ⨾ computed Operation.narrow [ has first_step ] (result_place slots home)
+    ]
+
+    of_two : BinaryOp → Option Draft
+    of_two (M.add _) = some (arithmetic Arithmetic.add)
+    of_two (M.sub _) = some (arithmetic Arithmetic.subtract)
+    of_two (M.mul _) = some (arithmetic Arithmetic.multiply)
+    of_two (M.div _) = some (arithmetic Arithmetic.divide)
+    of_two (M.rem _) = some remainder
+    of_two (M.min _) = some (other_if y x)
+    of_two (M.max _) = some (other_if x y)
+    of_two (M.minimum _) = some (arithmetic Arithmetic.least)
+    of_two (M.maximum _) = some (arithmetic Arithmetic.greatest)
+    of_two M.copy_sign =
+        some (keep slots home (either (without_sign f x) (binary Words.and y (number (top f)))))
+    of_two M.eq = some (compare Comparison.is_equal)
+    of_two M.ne = some (
+        computed (Operation.compare Comparison.is_equal f) [ x, y ] first_step
+        ⨾ keep slots home (is_not (has first_step)))
+    of_two M.lt = some (compare Comparison.is_less)
+    of_two M.le = some (compare Comparison.is_at_most)
+    of_two M.gt = some (swapped Comparison.is_less)
+    of_two M.ge = some (swapped Comparison.is_at_most)
+    of_two _ = none
+
+  -- ---- One operand
+
+  of_one : Format → UnaryOp → Word → Home → Option Draft
+  of_one f (M.sqrt _) x home = some (computed (Operation.root f) [ x ] (result_place slots home))
+  of_one f (M.to_whole _ way) x home =
+      some (computed (Operation.whole way f) [ x ] (result_place slots home))
+  of_one f M.is_nan x home = some (keep slots home (no_number f x))
+  of_one f M.canonical x home =
+      some (keep slots home (choose (no_number f x) (number (infinity f + quiet f)) x))
+  of_one _ _ _ _ = none
+
+  -- ---- Conversions
+
+  between_formats : (from to : Format) → Word → Home → Draft
+  between_formats binary32 binary64 x home =
+      computed Operation.widen [ x ] (result_place slots home)
+  between_formats binary64 binary32 x home =
+      computed Operation.narrow [ x ] (result_place slots home)
+  between_formats _ _ x home = keep slots home x
+
+  signed_number : IntTy → Word
+  signed_number ty = number (cond (is_signed ty) 1 0)
+
+  to_integer : Format → IntTy → Word → Home → Draft
+  to_integer f ty x home = elim (leb (width ty) 64) [
+    | true ↦ elim (eqb (width ty) 64) [
+      | true ↦ computed (Operation.to_integer (is_signed ty) f) [ x ] (result_place slots home)
+      | false ↦
+          computed (Operation.to_integer (is_signed ty) f) [ x ] first_step
+          ⨾ keep slots home (clamped ty (has first_step))
+    ]
+    | false ↦
+        widened ⨾ call_routine to_long [ has first_step, signed_number ty, place ] slots.unused
+  ]
+    where
+      -- The routine takes 64 bits, which hold every number of 32.
+      widened : Draft
+      widened = elim f [
+        | binary32 ↦ computed Operation.widen [ x ] first_step
+        | binary64 ↦ run (Words.store Bits64 first_step x)
+      ]
+
+      place : Word
+      place = elim (leb 16 home.size) [ true ↦ below home.depth | false ↦ slots.results ]
+
+  from_integer : Format → IntTy → Number → Home → Draft
+  from_integer f ty x home = elim (leb (width ty) 64) [
+    | true ↦ computed (Operation.from_integer (is_signed ty) f) [ x.low ] (result_place slots home)
+    | false ↦
+        call_routine (from_long f) [ x.low, x.high, signed_number ty ] (result_place slots home)
+  ]
+
+  converted : (from to : Ty) → Operand → Home → Option Draft
+  converted from to a home = do
+    old ← concrete context from
+    new ← concrete context to
+    x ← Operands.read context plan places a
+    elim (format_of old) [
+      | some f ↦ elim (format_of new) [
+        | some g ↦ some (between_formats f g x.low home)
+        | none ↦ bind (integer_of new) λ ty. some (to_integer f ty x.low home)
+      ]
+      | none ↦ do ty ← integer_of old; g ← format_of new; some (from_integer g ty x home)
+    ]
+
+  pub float : Rvalue → (result : Home) → Option Draft
+  float (M.binary op ty a b) home = do
+    f ← concrete context ty >>= format_of
+    x ← bits_in a
+    y ← bits_in b
+    of_two f x y home op
+  float (M.unary op ty a) home = do
+    f ← concrete context ty >>= format_of
+    x ← bits_in a
+    of_one f op x home
+  float (M.mul_add _ ty a b c) home = do
+    f ← concrete context ty >>= format_of
+    x ← bits_in a
+    y ← bits_in b
+    z ← bits_in c
+    some (computed (Operation.multiply_add f) [ x, y, z ] (result_place slots home))
+  float (M.rounding_cast _ from to a) home = converted from to a home
+  float (M.saturating_cast from to a) home = converted from to a home
+  float (M.truncating_cast from to a) home = converted from to a home
+  float (M.cast from to a) home = converted from to a home
+  float _ _ = none

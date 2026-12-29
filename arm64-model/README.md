@@ -18,11 +18,13 @@ A formal model of arm64 (AArch64) user code in Lean and in AnTT, for proofs abou
 
 `Process.step` adds macOS: the system calls `write` and `exit`. `parse` reads an executable, and `Started` is the state in which `main` begins, wherever the file is loaded. `Correct file post` says that however macOS loads the file and answers its calls, the program never faults or leaves the model, ends after a bounded number of steps, and `post` holds of its status and output. BRK #1 ends a program with SIGTRAP (`trapped`), as compilers expect of it. A write may take any number of the bytes, fail, or end the process with SIGPIPE, in each case after some bytes are out.
 
-**Covered:** the integer instructions of Armv8.0, and pairs, literals, prefetches and all addressing modes of loads and stores, for general and vector registers. Also LDAR, STLR, LDAPR, LDAPUR and STLUR, the atomic instructions of LSE but CASP, the minimum, maximum and bit counts of CSSC, barriers, and the moves, copies, logic, bit counts and sums across lanes of vectors.
+**Covered:** the integer instructions of Armv8.0, and pairs, literals, prefetches and all addressing modes of loads and stores, for general and vector registers. Also LDAR, STLR, LDAPR, LDAPUR and STLUR, the atomic instructions of LSE but CASP, the minimum, maximum and bit counts of CSSC, barriers, and the moves, copies, logic, bit counts and sums across lanes of vectors. Of floating point, the scalar instructions on numbers of 32 and 64 bits: arithmetic, fused multiply-add, square root, comparisons, FCSEL, rounding to whole numbers, and conversions between the two formats and to and from integers.
+
+Floating point is as FPCR = 0 makes it, which is how macOS starts a program: results are rounded to nearest, ties to even, subnormal numbers are kept, and the NaN of an operand is passed on. The results are exact to the bit, NaNs included.
 
 **Left out:**
 
-- Floating-point and vector arithmetic, CRC32, cryptography, pointer authentication, exclusive loads and stores (LDXR, STXR), SVE and SME. `decode` gives `none` for these.
+- Arithmetic on vectors, floating-point numbers of 16 bits, conversions with fixed-point numbers, FPCR and FPSR (so the flags for inexact results and the like are not kept), CRC32, cryptography, pointer authentication, exclusive loads and stores (LDXR, STXR), SVE and SME. `decode` gives `none` for these.
 - Other processors and threads. The machine runs one by itself. Loads and stores carry their ordering, but nothing gives it a meaning yet.
 - All system calls but `write` and `exit`, so also reading, allocating and mapping memory.
 - Files for which dyld has more to do than map them: `parse` refuses pointers to fix up, calls into libraries, initializers, thread-local variables, universal files and arm64e. `clang -fno-stack-protector` avoids the most common call into libSystem.
@@ -51,11 +53,12 @@ It is not proved that `decode` finds every instruction that `encode` can write.
 - Apple promises no stable system calls. The numbers and registers are those of macOS 27.2.
 - dyld and libSystem run before `main`, and leave the image as the file has it. Nothing else changes the memory or registers of the process, as a debugger or an inserted library would.
 - Nothing but its own calls ends the process. SIGKILL can end it at any time, and it has then written what it had written.
+- FPCR is zero when `main` starts.
 - `main` starts with SP a multiple of 16 and 64 KiB of stack below it.
 
 ## What is tested
 
-That processors do what the model says is tested, not proved. `test/run.sh` makes random instructions with random registers and memory, runs each on the Mac, and compares every register but X18 (which macOS keeps), the flags, PC and 256 bytes of memory with the model. Faults are compared too. SVC and BRK are not run.
+That processors do what the model says is tested, not proved. `test/run.sh` makes random instructions with random registers and memory, runs each on the Mac, and compares every register but X18 (which macOS keeps), the flags, PC and 256 bytes of memory with the model. Faults are compared too. SVC and BRK are not run. Half of the floating-point operands are special numbers, close to each other, or such that the result is a tie or cancels. 2,000,000 cases of floating point alone had no difference.
 
 The tests ran on one chip, an Apple M5 Pro under macOS, in user mode, one instruction at a time. Other processors may differ where the manual lets them. The first runs found one mistake in the model, now fixed: a prefetch from a misaligned SP does not fault.
 
@@ -63,7 +66,7 @@ The tests ran on one chip, an Apple M5 Pro under macOS, in user mode, one instru
 
 `test/programs.sh` runs `example/hello.c`, `example/numbers.c`, which uses the stack, data and recursion, and `example/trap.c`, which ends at a BRK #1, on the Mac and on the model, at five levels of optimization. Output and status were the same.
 
-`arm64-check cover` counts how many words of a file of code the model decodes. In the 245,221 words of the Rattle test program for arm64 (`../rattle/bootstrap/apple`), 319 were not modelled, nearly all of them floating-point or vector arithmetic.
+`arm64-check cover` counts how many words of a file of code the model decodes. In the 250,896 words of the Rattle test program for arm64 (`../rattle/bootstrap/apple`), 156 were not modelled, nearly all of them vector instructions: arithmetic, comparisons, and changes of the size or order of lanes.
 
 `test/antt.sh` compares the two versions of the model, on random instructions and on whole files. [`antt/README.md`](antt/README.md#agreement-with-the-lean-version) says how. The other tests here run the Lean version.
 
@@ -85,6 +88,6 @@ To prove a function, copy its words from `xcrun llvm-objdump -d` and follow `lea
 
 ## What uses it in Rattle
 
-[The start of a proved arm64 backend](../rattle/bootstrap/arm64/README.md) is based on the AnTT version. It compiles the small language under Rattle's bootstrap backend, except for 128-bit division, functions made of it that call each other, and whole macOS programs of these that write and exit, each with `Correct` proved of its executable. A translation that isn't proved lets it compile Rattle programs that use no floating point, threads or files.
+[The start of a proved arm64 backend](../rattle/bootstrap/arm64/README.md) is based on the AnTT version. It compiles the small language under Rattle's bootstrap backend, except for 128-bit division, functions made of it that call each other, and whole macOS programs of these that compute with floating-point numbers, write and exit, each with `Correct` proved of its executable. A translation that isn't proved lets it compile Rattle programs that use no threads or files.
 
 Rattle's compiler still makes x86-64 programs, and proves them in AnTT against `../x86-model`. [The path to arm64 for Rattle programs](../rattle/bootstrap/apple/README.md) goes through C and clang and proves nothing.

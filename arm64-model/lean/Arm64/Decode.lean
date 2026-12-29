@@ -68,6 +68,16 @@ def Instr.valid : Instr → Bool
       sf == 0#1 && ft == 0#2 && top == 0#1 || sf == 1#1 && ft == 1#2 && top == 0#1 ||
         sf == 1#1 && ft == 2#2 && top == 1#1
   | .fmovReg ft _ _ => ft == 0#2 || ft == 1#2
+  | .floatUnary ft o _ _ =>
+      (ft == 0#2 || ft == 1#2) &&
+        (1#6 ≤ o && o ≤ 3#6 || o == 4#6 && ft == 1#2 || o == 5#6 && ft == 0#2 ||
+          8#6 ≤ o && o ≤ 12#6 || o == 14#6 || o == 15#6)
+  | .floatBinary ft _ o _ _ => (ft == 0#2 || ft == 1#2) && o ≤ 8#4
+  | .floatMulAdd ft .. | .floatCondCompare ft .. | .floatSelect ft .. | .floatImm ft .. =>
+      ft == 0#2 || ft == 1#2
+  | .floatCompare ft rm _ _ z => (ft == 0#2 || ft == 1#2) && (z == 0#1 || rm == 0#5)
+  | .floatInt _ ft m o _ _ =>
+      (ft == 0#2 || ft == 1#2) && (o ≤ 1#3 || o ≤ 5#3 && m == 0#2)
 
 /-- The instruction of the first class whose fixed bits `w` has. -/
 def classify (w : BitVec 32) : Option Instr :=
@@ -140,6 +150,17 @@ def classify (w : BitVec 32) : Option Instr :=
   else if is 0x7F36FC00 0x1E260000 then
     some (.fmovGeneral sf (f 22 2) (f 19 1) (f 16 1) rn rd)
   else if is 0xFF3FFC00 0x1E204000 then some (.fmovReg (f 22 2) rn rd)
+  else if is 0xFF207C00 0x1E204000 then some (.floatUnary (f 22 2) (f 15 6) rn rd)
+  else if is 0xFF200C00 0x1E200800 then some (.floatBinary (f 22 2) rm (f 12 4) rn rd)
+  else if is 0xFF000000 0x1F000000 then
+    some (.floatMulAdd (f 22 2) (f 21 1) rm (f 15 1) (f 10 5) rn rd)
+  else if is 0xFF20FC07 0x1E202000 then some (.floatCompare (f 22 2) rm rn (f 4 1) (f 3 1))
+  else if is 0xFF200C00 0x1E200400 then
+    some (.floatCondCompare (f 22 2) rm (f 12 4) rn (f 4 1) (f 0 4))
+  else if is 0xFF200C00 0x1E200C00 then some (.floatSelect (f 22 2) rm (f 12 4) rn rd)
+  else if is 0xFF201FE0 0x1E201000 then some (.floatImm (f 22 2) (f 13 8) rd)
+  else if is 0x7F20FC00 0x1E200000 then
+    some (.floatInt sf (f 22 2) (f 19 2) (f 16 3) rn rd)
   else none
 
 def decode (w : BitVec 32) : Option Instr := (classify w).filter Instr.valid

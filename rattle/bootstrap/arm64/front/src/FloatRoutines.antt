@@ -1,0 +1,166 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Functions for what the processor has no instruction for: remainders of floating-point numbers, and
+-- conversions to and from integers of 128 bits. They work on the numbers' bits.
+
+use Arm64.Float
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌-◌, ◌^◌
+from Rattle.assembler.specs.Instructions use Bits64
+from RattleArm64.Floats use Operation
+from RattleArm64.Functions use Function, Statement
+from RattleArm64Front.Short use at, function, give, set, when, ◌minus◌, ◌plus◌, ◌⨟◌
+from RattleIeee.Float use Format, prec
+use RattleMini.Words as Words
+from RattleMini.Words use
+    Word, below, binary, choose, is_below, is_equal, leading_zeros, number, store, unary
+from std.Bool use false
+from std.List use [], ◌∷◌
+
+both : Word → Word → Word
+both a b = binary Words.and a b
+
+either : Word → Word → Word
+either a b = binary Words.or a b
+
+is_not : Word → Word
+is_not test = binary is_equal test (number 0)
+
+left : Word → Word → Word
+left a n = binary Words.shift_left a n
+
+right : Word → Word → Word
+right a n = binary Words.shift_right a n
+
+least : Word → Word → Word
+least a b = choose (binary is_below a b) a b
+
+-- ---- Remainders of numbers of 64 bits
+
+infinity : ℕ
+infinity = 0x7FF * 2 ^ 52
+
+hidden : ℕ
+hidden = 2 ^ 52
+
+sign : ℕ
+sign = 2 ^ 63
+
+-- A number other than 0 is `digits * 2 ^ (exponent - 1075)`, with an exponent of at least 1.
+exponent_of : (size : Word) → Word
+exponent_of size = choose (binary is_below size (number hidden)) (number 1) (right size (number 52))
+
+digits_of : (size : Word) → Word
+digits_of size =
+    choose (binary is_below size (number hidden)) size
+      (either (both size (number (hidden - 1))) (number hidden))
+
+pub remainder_function : Function
+remainder_function =
+    let a_size : ℕ = 24 in
+    let b_size : ℕ = 32 in
+    let a_sign : ℕ = 40 in
+    let exponent : ℕ = 48 in
+    let last : ℕ = 56 in  -- the exponent of the divisor
+    let digits : ℕ = 64 in
+    let divisor : ℕ = 72 in
+    let step : ℕ = 80 in
+    function 2 80 (
+      set a_size (both (at 8) (number (sign - 1)))
+      ⨟ set b_size (both (at 16) (number (sign - 1)))
+      ⨟ set a_sign (both (at 8) (number sign))
+      ⨟ when
+          (either (binary is_below (number (infinity - 1)) (at a_size))
+            (either (is_not (at b_size)) (binary is_below (number infinity) (at b_size))))
+          (give (infinity + 2 ^ 51))
+      ⨟ when (binary is_below (at a_size) (at b_size)) (Statement.return (at 8))
+      ⨟ set exponent (exponent_of (at a_size))
+      ⨟ set last (exponent_of (at b_size))
+      ⨟ set divisor (digits_of (at b_size))
+      ⨟ set digits (binary Words.remainder (digits_of (at a_size)) (at divisor))
+      -- The digits have at most 53 bits, so there is room for 11 more.
+      ⨟ Statement.loop (
+          set step (least (at exponent minus at last) (number 11))
+          ⨟ when (is_not (at step)) (Statement.exit 0)
+          ⨟ set digits (binary Words.remainder (left (at digits) (at step)) (at divisor))
+          ⨟ set exponent (at exponent minus at step))
+      ⨟ when (is_not (at digits)) (Statement.return (at a_sign))
+      -- As many digits as there can be
+      ⨟ set step
+          (least (unary leading_zeros (at digits) minus number 11) (at exponent minus number 1))
+      ⨟ Statement.return (
+          either (at a_sign) (
+            left (at digits) (at step)
+            plus left ((at exponent minus at step) minus number 1) (number 52))))
+
+-- ---- Integers of 128 bits. The operands are the low word and the high one, and then whether it is signed.
+
+negate : (low high : ℕ) → Statement
+negate low high =
+    set low (number 0 minus at low)
+    ⨟ set high ((number 0 minus at high) minus is_not (is_not (at low)))
+
+pub from_long_function : Format → Function
+from_long_function format =
+    let places : ℕ = prec format - 1 in
+    let is_negative : ℕ = 32 in
+    let zeros : ℕ = 40 in
+    let first : ℕ = 48 in
+    let result : ℕ = 56 in
+    let near = Statement.compute (Operation.from_integer false format) in
+    let signed : Word → Word =
+      λ it. either it (left (at is_negative) (number (Float.bits format - 1))) in
+    function 3 64 (
+      set is_negative (both (at 24) (right (at 16) (number 63)))
+      ⨟ when (at is_negative) (negate 8 16)
+      ⨟ when (is_not (at 16)) (near [ at 8 ] (below result) ⨟ Statement.return (signed (at result)))
+      ⨟ set zeros (unary leading_zeros (at 16))
+      -- The first 64 bits, of which the last also says whether there are more
+      ⨟ set first (
+          either (left (at 16) (at zeros))
+            (right (right (at 8) (number 1)) (number 63 minus at zeros)))
+      ⨟ set first (either (at first) (is_not (is_not (left (at 8) (at zeros)))))
+      ⨟ near [ at first ] (below result)
+      ⨟ Statement.return (signed (at result plus left (number 64 minus at zeros) (number places))))
+
+-- Drops a fraction, and stops at the ends of the range. A NaN gives 0.
+pub to_long_function : Function
+to_long_function =
+    let size : ℕ = 32 in
+    let is_negative : ℕ = 40 in
+    let exponent : ℕ = 48 in
+    let digits : ℕ = 56 in
+    let low : ℕ = 64 in
+    let high : ℕ = 72 in
+    let shift : ℕ = 80 in
+    let finish =
+      Statement.run (store Bits64 (at 24) (at low))
+      ⨟ Statement.run (store Bits64 (at 24 plus number 8) (at high))
+      ⨟ give 0 in
+    let all : ℕ = 2 ^ 64 - 1 in
+    function 3 80 (
+      set size (both (at 8) (number (sign - 1)))
+      ⨟ set is_negative (right (at 8) (number 63))
+      ⨟ set low (number 0)
+      ⨟ set high (number 0)
+      ⨟ when
+          (either (binary is_below (number infinity) (at size)) (
+            either (binary is_below (at size) (number (1023 * 2 ^ 52)))
+              (both (at is_negative) (is_not (at 16)))))
+          finish
+      ⨟ set exponent (right (at size) (number 52) minus number 1023)
+      ⨟ when (binary is_below (number 127 minus at 16) (at exponent)) (
+          set low (choose (at is_negative) (number 0) (number all))
+          ⨟ set high (
+              choose (at 16) (choose (at is_negative) (number sign) (number (sign - 1)))
+                (number all))
+          ⨟ finish)
+      ⨟ set digits (digits_of (at size))
+      ⨟ Statement.branch (binary is_below (at exponent) (number 53))
+          (set low (right (at digits) (number 52 minus at exponent)))
+          (set shift (at exponent minus number 52)
+            ⨟ Statement.branch (binary is_below (at shift) (number 64))
+                (set low (left (at digits) (at shift))
+                  ⨟ set high (right (right (at digits) (number 1)) (number 63 minus at shift)))
+                (set high (left (at digits) (at shift minus number 64))))
+      ⨟ when (at is_negative) (negate low high)
+      ⨟ finish)

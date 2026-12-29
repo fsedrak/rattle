@@ -1,0 +1,574 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What operations on floating-point numbers give is what Rattle's language says, which leaves open only
+-- which NaN it is.
+
+use Arm64.Float
+from Arm64.Float use negative, orAnyNaN, orEitherNaN, orNaN, quieten
+from Prim.Native.Nat use min, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from RattleArm64.Floats use
+    Arithmetic, Comparison, Operation, computed, holds, low, of_integer, result
+use RattleIeee.Arithmetic as Ieee
+from RattleIeee.Arithmetic use Rounding, mul_add
+from RattleIeee.Bits use hid, nan_bits, of_bits, of_fields, ones, quiet, to_bits, top
+from RattleIeee.Compare use eq, le, lt
+from RattleIeee.Convert use of_int, rounded, to_signed
+from RattleIeee.Float use
+    Float, Format, binary32, binary64, canonical_nan, down, fin, inf, is_nan, is_sign_negative, nan,
+    prec, up
+from RattleIeee.Round use odd, round
+from RattleIntegers.Integer use neg_ℤ, negsuc, pos, ℤ
+from RattleLanguage.Operators use extreme
+from RattleLemmas.Tests use Passes
+from RattleSep.Proofs.Ieee.Bits use
+    nan_bits_is, of_bits-fits, of_bits-to_bits, to_bits-lt, to_bits-of_bits
+from RattleSep.Proofs.Ieee.Class use fits, is_infinite, is_zero
+from RattleSep.Proofs.Ieee.Fits use
+    add-fits, cond-fits, div-fits, mul-fits, mul_add-fits, nan-fits, round-fits, rounded-fits,
+    sqrt-fits, sub-fits, to_whole-fits
+from RattleSep.Proofs.Ieee.Nan use
+    is_nan-add, is_nan-div, is_nan-mul, is_nan-mul_add, is_nan-sqrt, is_nan-sub, is_nan-to_whole
+from X86.Init use eqNat, ◌==◌
+from native.Bool use eqb, leb
+from std.Bool use Bool, beq, cond, false, false≢true, true, ◌&&◌, ◌||◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- These bits are the number's, or some NaN's if it is one.
+pub record Shows (f : Format) (x : Float) (word : ℕ) : Type 0 where
+  pub number : is_nan x ≡ false → word ≡ to_bits f x
+  pub no_number : is_nan x ≡ true → nan_bits f word ≡ true
+
+-- The number that a word has
+abbrev pub float : Format → ℕ → Float
+float f word = of_bits f (low f word)
+
+low_small : (f : Format) (a : ℕ) → low f a < 2 * top f
+low_small binary32 a = omega
+low_small binary64 a = omega
+
+low_same : (f : Format) (a : ℕ) → a < 2 * top f → low f a ≡ a
+low_same binary32 a small = omega small
+low_same binary64 a small = omega small
+
+-- ---- What an operation passes on
+
+quiet_nan : (f : Format) (a : ℕ)
+    → a < 2 * top f
+    → nan_bits f a ≡ true
+    → (quieten f a < 2 * top f) × (nan_bits f (quieten f a) ≡ true)
+unfolding quieten Float.isSignaling
+quiet_nan binary32 a small is = grind
+quiet_nan binary64 a small is = grind
+
+mod _ (f : Format) (x : Float) (is_held : Passes (fits f x)) where
+  itself : Shows f x (low f (to_bits f x))
+  itself = record {
+    number = λ _. low_same f _ (to_bits-lt f x is_held);
+    no_number = λ is.
+        ap (nan_bits f) (low_same f _ (to_bits-lt f x is_held))
+        ∙ nan_bits_is f (to_bits f x)
+        ∙ ap is_nan (of_bits-to_bits f x is_held)
+        ∙ is;
+  }
+
+  passed : (a : ℕ) → a < 2 * top f → nan_bits f a ≡ true → is_nan x ≡ true → Shows f x (low f a)
+  passed a small is is_none = record {
+    number = λ not_so. absurd (false≢true (sym not_so ∙ is_none));
+    no_number = λ _. ap (nan_bits f) (low_same f a small) ∙ is;
+  }
+
+  passed_quietly : (a : ℕ)
+      → a < 2 * top f
+      → nan_bits f a ≡ true
+      → is_nan x ≡ true
+      → Shows f x (low f (quieten f a))
+  passed_quietly a small is =
+      let made = quiet_nan f a small is in passed (quieten f a) made.0 made.1
+
+  one : (a : ℕ)
+      → a < 2 * top f
+      → (nan_bits f a ≡ true → is_nan x ≡ true)
+      → Shows f x (low f (orNaN f a (to_bits f x)))
+  unfolding orNaN
+  one a small spreads = go (nan_bits f a) refl
+    where
+      go : (b : Bool) → nan_bits f a ≡ b → Shows f x (low f (cond b (quieten f a) (to_bits f x)))
+      go true is = passed_quietly a small is (spreads is)
+      go false _ = itself
+
+  signals : (a : ℕ) → Float.isSignaling f a ≡ true → nan_bits f a ≡ true
+  unfolding Float.isSignaling
+  signals a is = grind
+
+  -- `itself` in general: any `r` that shows `x`
+  either : (a b r : ℕ)
+      → a < 2 * top f
+      → b < 2 * top f
+      → (nan_bits f a ≡ true → is_nan x ≡ true)
+      → (nan_bits f b ≡ true → is_nan x ≡ true)
+      → (nan_bits f a ≡ false → nan_bits f b ≡ false → Shows f x (low f r))
+      → Shows f x (low f (orEitherNaN f a b r))
+  unfolding orEitherNaN
+  either a b r small small' spreads spreads' rest =
+      go (Float.isSignaling f a) (Float.isSignaling f b) (nan_bits f a) (nan_bits f b) refl refl
+        refl refl
+    where
+      go : (p q n m : Bool)
+          → Float.isSignaling f a ≡ p
+          → Float.isSignaling f b ≡ q
+          → nan_bits f a ≡ n
+          → nan_bits f b ≡ m
+          → Shows f x (low f (cond p (quieten f a) (cond q (quieten f b) (cond n a (cond m b r)))))
+      go true q n m is _ _ _ = passed_quietly a small (signals a is) (spreads (signals a is))
+      go false true n m _ is _ _ = passed_quietly b small' (signals b is) (spreads' (signals b is))
+      go false false true m _ _ is _ = passed a small is (spreads is)
+      go false false false true _ _ _ is = passed b small' is (spreads' is)
+      go false false false false _ _ fine fine' = rest fine fine'
+
+  any : (a b c r : ℕ)
+      → a < 2 * top f
+      → b < 2 * top f
+      → c < 2 * top f
+      → (nan_bits f a ≡ true → is_nan x ≡ true)
+      → (nan_bits f b ≡ true → is_nan x ≡ true)
+      → (nan_bits f c ≡ true → is_nan x ≡ true)
+      → Shows f x (low f r)
+      → Shows f x (low f (orAnyNaN f a b c r))
+  unfolding orAnyNaN
+  any a b c r small small' small'' spreads spreads' spreads'' rest =
+      go (Float.isSignaling f a) (Float.isSignaling f b) (Float.isSignaling f c) (nan_bits f a)
+        (nan_bits f b) (nan_bits f c) refl refl refl refl refl refl
+    where
+      go : (p q s n m k : Bool)
+          → Float.isSignaling f a ≡ p
+          → Float.isSignaling f b ≡ q
+          → Float.isSignaling f c ≡ s
+          → nan_bits f a ≡ n
+          → nan_bits f b ≡ m
+          → nan_bits f c ≡ k
+          → Shows f x (
+              low f (
+                cond p
+                  (quieten f a)
+                  (cond q (quieten f b) (cond s (quieten f c) (cond n a (cond m b (cond k c r)))))))
+      go true _ _ _ _ _ is _ _ _ _ _ =
+          passed_quietly a small (signals a is) (spreads (signals a is))
+      go false true _ _ _ _ _ is _ _ _ _ =
+          passed_quietly b small' (signals b is) (spreads' (signals b is))
+      go false false true _ _ _ _ _ is _ _ _ =
+          passed_quietly c small'' (signals c is) (spreads'' (signals c is))
+      go false false false true _ _ _ _ _ is _ _ = passed a small is (spreads is)
+      go false false false false true _ _ _ _ _ is _ = passed b small' is (spreads' is)
+      go false false false false false true _ _ _ _ _ is = passed c small'' is (spreads'' is)
+      go false false false false false false _ _ _ _ _ _ = rest
+
+-- ---- The operations
+
+-- With `x` for the number that `a` has, a NaN's bits make a NaN.
+is_one : (f : Format) (a : ℕ) → nan_bits f a ≡ true → is_nan (of_bits f a) ≡ true
+is_one f a is = sym (nan_bits_is f a) ∙ is
+
+is_none : (f : Format) (a : ℕ) → nan_bits f a ≡ false → is_nan (of_bits f a) ≡ false
+is_none f a is = sym (nan_bits_is f a) ∙ is
+
+first_of : (p rest : Bool) → p ≡ true → (p || rest) ≡ true
+first_of p rest is = grind
+
+later_of : (p rest : Bool) → rest ≡ true → (p || rest) ≡ true
+later_of p rest is = grind
+
+-- What Rattle's language says
+abbrev pub meant : Arithmetic → Format → Float → Float → Float
+meant Arithmetic.add = Ieee.add
+meant Arithmetic.subtract = Ieee.sub
+meant Arithmetic.multiply = Ieee.mul
+meant Arithmetic.divide = Ieee.div
+meant Arithmetic.least = λ _. extreme true
+meant Arithmetic.greatest = λ _. extreme false
+
+-- A number as it is
+as_it_is : (f : Format) (a : ℕ) → a < 2 * top f → Shows f (of_bits f a) (low f a)
+as_it_is f a small = record {
+  number = λ _. low_same f a small ∙ sym (to_bits-of_bits f a small);
+  no_number = λ is. ap (nan_bits f) (low_same f a small) ∙ nan_bits_is f a ∙ is;
+}
+
+sign_of_odd : (d : ℕ) (s : Bool) (q k l : ℕ) → is_sign_negative (odd d s q k l) ≡ s
+sign_of_odd d s zero k l = refl
+sign_of_odd d s (suc q) k l = refl
+
+sign_of_fields : (f : Format) (s : Bool) (x t : ℕ) → is_sign_negative (of_fields f s x t) ≡ s
+sign_of_fields f s zero t = sign_of_odd (prec f) s t 0 _
+sign_of_fields f s (suc x) t = go (eqb (suc x) (ones f)) (eqb t 0)
+  where
+    go : (p q : Bool)
+        → is_sign_negative (
+            cond p
+              (cond q (inf s) (nan s (leb (quiet f) t) (t % quiet f)))
+              (odd (prec f) s (hid f + t) x (package.RattleIeee.Float.low f)))
+          ≡ s
+    go true true = refl
+    go true false = refl
+    go false _ = sign_of_odd (prec f) s (hid f + t) x _
+
+sign_of : (f : Format) (a : ℕ) → negative f a ≡ is_sign_negative (of_bits f a)
+unfolding negative
+sign_of f a = sym (sign_of_fields f (leb (top f) a) (a % top f / hid f) (a % hid f))
+
+mod _ (f : Format) (a b : ℕ) (small : a < 2 * top f) (small' : b < 2 * top f) where
+  plainly : (operation : Float → Float → Float)
+      → Passes (fits f (operation (of_bits f a) (of_bits f b)))
+      → (is_nan (of_bits f a) ≡ true → is_nan (operation (of_bits f a) (of_bits f b)) ≡ true)
+      → (is_nan (of_bits f b) ≡ true → is_nan (operation (of_bits f a) (of_bits f b)) ≡ true)
+      → Shows f (operation (of_bits f a) (of_bits f b)) (low f (Float.onBits f operation a b))
+  unfolding Float.onBits
+  plainly operation is_held spreads spreads' =
+      let z = operation (of_bits f a) (of_bits f b) in
+      either f z is_held a b (to_bits f z) small small' (λ is. spreads (is_one f a is))
+        (λ is. spreads' (is_one f b is)) λ _ _. itself f z is_held
+
+  -- One of the operands, unless one is a NaN
+  chosen : (wants_least : Bool)
+      → Shows f
+          (extreme wants_least (of_bits f a) (of_bits f b))
+          (low f (orEitherNaN f a b (cond (beq (Float.ordered f a b) wants_least) a b)))
+  unfolding Float.ordered Float.less Float.equal
+  chosen wants_least =
+      let x = of_bits f a in
+      let y = of_bits f b in
+      let less = beq (lt x y || (eq x y && is_sign_negative x)) wants_least in
+      let other = cond less x y in
+      either f (cond (is_nan x || is_nan y) canonical_nan other)
+        (cond-fits f (is_nan x || is_nan y) canonical_nan other (nan-fits f)
+          (cond-fits f less x y (of_bits-fits f a) (of_bits-fits f b)))
+        a b (cond (beq (Float.ordered f a b) wants_least) a b) small small'
+        (λ is. none_there _ other (first_of (is_nan x) (is_nan y) (is_one f a is)))
+        (λ is. none_there _ other (later_of (is_nan x) (is_nan y) (is_one f b is)))
+        λ fine fine'.
+          picked _ (neither (is_nan x) (is_nan y) (is_none f a fine) (is_none f b fine')) less _
+            (ap (λ n. beq (lt x y || (eq x y && n)) wants_least) (sym (sign_of f a)))
+    where
+      none_there : (p : Bool) (z : Float) → p ≡ true → is_nan (cond p canonical_nan z) ≡ true
+      none_there p z is = ap (λ c. is_nan (cond c canonical_nan z)) is
+
+      neither : (p q : Bool) → p ≡ false → q ≡ false → (p || q) ≡ false
+      neither p q one two = grind
+
+      picked : (p : Bool)
+          → p ≡ false
+          → (o o' : Bool) → o ≡ o'
+          → Shows f
+              (cond p canonical_nan (cond o (of_bits f a) (of_bits f b)))
+              (low f (cond o' a b))
+      picked true never _ _ _ = absurd (false≢true (sym never))
+      picked false _ true true _ = as_it_is f a small
+      picked false _ false false _ = as_it_is f b small'
+      picked false _ true false never = absurd (false≢true (sym never))
+      picked false _ false true never = absurd (false≢true never)
+
+  computed_shows : (op : Arithmetic)
+      → Shows f (meant op f (of_bits f a) (of_bits f b)) (low f (computed op f a b))
+  unfolding computed Float.add Float.sub Float.mul Float.div Float.least Float.greatest
+  computed_shows Arithmetic.add =
+      let x = of_bits f a in
+      let y = of_bits f b in
+      plainly (Ieee.add f) (add-fits f x y) (λ is. grind only (is_nan-add f x y, is))
+        λ is. grind only (is_nan-add f x y, is)
+  computed_shows Arithmetic.subtract =
+      let x = of_bits f a in
+      let y = of_bits f b in
+      plainly (Ieee.sub f) (sub-fits f x y) (λ is. grind only (is_nan-sub f x y, is))
+        λ is. grind only (is_nan-sub f x y, is)
+  computed_shows Arithmetic.multiply =
+      let x = of_bits f a in
+      let y = of_bits f b in
+      plainly (Ieee.mul f) (mul-fits f x y) (λ is. grind only (is_nan-mul f x y, is))
+        λ is. grind only (is_nan-mul f x y, is)
+  computed_shows Arithmetic.divide =
+      let x = of_bits f a in
+      let y = of_bits f b in
+      plainly (Ieee.div f) (div-fits f x y) (λ is. grind only (is_nan-div f x y, is))
+        λ is. grind only (is_nan-div f x y, is)
+  computed_shows Arithmetic.least =
+      subst (λ r. Shows f (extreme true (of_bits f a) (of_bits f b)) (low f (orEitherNaN f a b r)))
+        (wants (Float.ordered f a b)) (chosen true)
+    where
+      wants : (o : Bool) → cond (beq o true) a b ≡ cond o a b
+      wants true = refl
+      wants false = refl
+  computed_shows Arithmetic.greatest =
+      subst (λ r. Shows f (extreme false (of_bits f a) (of_bits f b)) (low f (orEitherNaN f a b r)))
+        (wants (Float.ordered f a b)) (chosen false)
+    where
+      wants : (o : Bool) → cond (beq o false) a b ≡ cond o b a
+      wants true = refl
+      wants false = refl
+
+is_true : (a b : ℕ) → (a == b) ≡ true → a ≡ b
+is_true a b is = grind
+
+infinite_field : (f : Format) (n : ℕ)
+    → n % top f ≡ ones f * hid f
+    → (n % top f / hid f ≡ ones f) × (n % hid f ≡ 0)
+infinite_field binary32 n is = (omega is, omega is)
+infinite_field binary64 n is = (omega is, omega is)
+
+zero_field : (f : Format) (n : ℕ) → n % top f ≡ 0 → (n % top f / hid f ≡ 0) × (n % hid f ≡ 0)
+zero_field binary32 n is = (omega is, omega is)
+zero_field binary64 n is = (omega is, omega is)
+
+is_infinity : (f : Format) (a : ℕ) → Float.isInfinite f a ≡ true → is_infinite (of_bits f a) ≡ true
+unfolding Float.isInfinite Float.size is_infinite
+is_infinity f a is =
+    let fields = infinite_field f a (is_true _ _ is) in
+    (λ j. is_infinite (of_fields f (leb (top f) a) (fields.0 j) (fields.1 j)))
+    ∙ it f (leb (top f) a)
+  where
+    it : (f : Format) (s : Bool) → is_infinite (of_fields f s (ones f) 0) ≡ true
+    it binary32 s = refl
+    it binary64 s = refl
+
+is_nothing : (f : Format) (a : ℕ) → Float.isZero f a ≡ true → is_zero (of_bits f a) ≡ true
+unfolding Float.isZero Float.size is_zero
+is_nothing f a is =
+    let fields = zero_field f a (is_true _ _ is) in
+    λ j. is_zero (of_fields f (leb (top f) a) (fields.0 j) (fields.1 j))
+
+no_number_shows : (f : Format) (x : Float) → is_nan x ≡ true → Shows f x (low f (Float.noNumber f))
+unfolding Float.noNumber
+no_number_shows f x is = record {
+  number = λ not_so. absurd (false≢true (sym not_so ∙ is));
+  no_number = λ _. it f;
+}
+  where
+    it : (f : Format) → nan_bits f (low f (ones f * hid f + quiet f)) ≡ true
+    it binary32 = refl
+    it binary64 = refl
+
+-- ---- What `Floats` says
+
+pub arithmetic_is : (op : Arithmetic) (f : Format) (given : ℕ → ℕ)
+    → Shows f
+        (meant op f (float f (given 0)) (float f (given 1)))
+        (result (Operation.arithmetic op f) given)
+unfolding result
+arithmetic_is op f given =
+    computed_shows f (low f (given 0)) (low f (given 1)) (low_small f (given 0))
+      (low_small f (given 1)) op
+
+pub root_is : (f : Format) (given : ℕ → ℕ)
+    → Shows f (Ieee.sqrt f (float f (given 0))) (result (Operation.root f) given)
+unfolding result Float.sqrt
+root_is f given =
+    let a = low f (given 0) in
+    let x = of_bits f a in
+    one f (Ieee.sqrt f x) (sqrt-fits f x) a (low_small f (given 0))
+      λ is. is_nan-sqrt f x ∙ first_of (is_nan x) _ (is_one f a is)
+
+pub whole_is : (way : Rounding) (f : Format) (given : ℕ → ℕ)
+    → Shows f (Ieee.to_whole way f (float f (given 0))) (result (Operation.whole way f) given)
+unfolding result Float.toWhole
+whole_is way f given =
+    let a = low f (given 0) in
+    let x = of_bits f a in
+    one f (Ieee.to_whole way f x) (to_whole-fits way f x) a (low_small f (given 0))
+      λ is. is_nan-to_whole way f x ∙ is_one f a is
+
+pub compared : Comparison → Float → Float → Bool
+compared Comparison.is_equal = eq
+compared Comparison.is_less = lt
+compared Comparison.is_at_most = le
+
+pub compare_is : (op : Comparison) (f : Format) (given : ℕ → ℕ)
+    → result (Operation.compare op f) given
+      ≡ cond (compared op (float f (given 0)) (float f (given 1))) 1 0
+unfolding result holds Float.less Float.equal compared
+compare_is Comparison.is_equal f given = refl
+compare_is Comparison.is_less f given = refl
+compare_is Comparison.is_at_most f given = refl
+
+-- `x * y + z`
+pub multiply_add_is : (f : Format) (given : ℕ → ℕ)
+    → Shows f
+        (mul_add f (float f (given 0)) (float f (given 1)) (float f (given 2)))
+        (result (Operation.multiply_add f) given)
+unfolding result Float.mulAdd
+multiply_add_is f given =
+    let a = low f (given 0) in
+    let b = low f (given 1) in
+    let c = low f (given 2) in
+    let x = of_bits f a in
+    let y = of_bits f b in
+    let z = of_bits f c in
+    let is_held = mul_add-fits f x y z in
+    let where_nan = is_nan-mul_add f x y z in
+    let w = mul_add f x y z in
+    go _
+      (λ is. no_number_shows f w (
+        grind only
+          (where_nan, is_infinity f a, is_nothing f b, is_infinity f b, is_nothing f a, is)))
+      (any f w is_held c a b (to_bits f w) (low_small f (given 2)) (low_small f (given 0))
+        (low_small f (given 1)) (λ is. grind only (where_nan, is_one f c is))
+        (λ is. grind only (where_nan, is_one f a is)) (λ is. grind only (where_nan, is_one f b is))
+        (itself f w is_held))
+  where
+    go : {f : Format} {w : Float} {r r' : ℕ} (b : Bool)
+        → (b ≡ true → Shows f w (low f r))
+        → Shows f w (low f r')
+        → Shows f w (low f (cond b r r'))
+    go true one _ = one refl
+    go false _ other = other
+
+-- A NaN keeps its sign and its first digits, of which the first makes it quiet.
+is_quiet : (f : Format) (a : ℕ)
+    → a < 2 * top f
+    → nan_bits f a ≡ true
+    → (quiet f ≤ quieten f a % hid f) × (quieten f a % hid f < hid f)
+unfolding quieten Float.isSignaling
+is_quiet binary32 a small is = (grind, omega)
+is_quiet binary64 a small is = (grind, omega)
+
+still_quiet : (f to : Format) (n : ℕ)
+    → quiet f ≤ n
+    → n < hid f
+    → (quiet to ≤ n * hid to / hid f) × (n * hid to / hid f < hid to)
+still_quiet binary32 binary32 n big small = (omega big, omega small)
+still_quiet binary32 binary64 n big small = (omega big, omega small)
+still_quiet binary64 binary32 n big small = (omega big, omega small)
+still_quiet binary64 binary64 n big small = (omega big, omega small)
+
+quiet_is_nan : (f : Format) (s : Bool) (n : ℕ)
+    → quiet f ≤ n
+    → n < hid f
+    → nan_bits f (low f (Float.withSign f s (ones f * hid f + n))) ≡ true
+unfolding Float.withSign
+quiet_is_nan binary32 true n big small = grind
+quiet_is_nan binary32 false n big small = grind
+quiet_is_nan binary64 true n big small = grind
+quiet_is_nan binary64 false n big small = grind
+
+kept_nan : (f to : Format) (a : ℕ)
+    → a < 2 * top f
+    → nan_bits f a ≡ true
+    → (s : Bool)
+    → nan_bits to
+        (low to (Float.withSign to s (ones to * hid to + quieten f a % hid f * hid to / hid f)))
+      ≡ true
+kept_nan f to a small is s =
+    let first = is_quiet f a small is in
+    let then = still_quiet f to (quieten f a % hid f) first.0 first.1 in
+    quiet_is_nan to s _ then.0 then.1
+
+nan_of_nan : (f : Format) (x : Float) → is_nan x ≡ true → is_nan (rounded f x) ≡ true
+nan_of_nan f (nan _ _ _) _ = refl
+nan_of_nan f (inf _) is = absurd (false≢true is)
+nan_of_nan f (fin _ _ _) is = absurd (false≢true is)
+
+converted : (f to : Format) (a : ℕ)
+    → a < 2 * top f
+    → Shows to (rounded to (of_bits f a)) (low to (Float.convert f to a))
+unfolding Float.convert
+converted f to a small = go (nan_bits f a) refl
+  where
+    go : (b : Bool)
+        → nan_bits f a ≡ b
+        → Shows to (rounded to (of_bits f a)) (
+            low to (
+              cond b
+                (Float.withSign to
+                  (negative f a)
+                  (ones to * hid to + quieten f a % hid f * hid to / hid f))
+                (to_bits to (rounded to (of_bits f a)))))
+    go true is = record {
+      number =
+          λ not_so. absurd (false≢true (sym not_so ∙ nan_of_nan to (of_bits f a) (is_one f a is)));
+      no_number = λ _. kept_nan f to a small is (negative f a);
+    }
+    go false _ = itself to (rounded to (of_bits f a)) (rounded-fits to (of_bits f a))
+
+-- The nearest number of the other format
+pub widen_is : (given : ℕ → ℕ)
+    → Shows binary64 (rounded binary64 (float binary32 (given 0))) (result Operation.widen given)
+unfolding result
+widen_is given = converted binary32 binary64 _ (low_small binary32 (given 0))
+
+pub narrow_is : (given : ℕ → ℕ)
+    → Shows binary32 (rounded binary32 (float binary64 (given 0))) (result Operation.narrow given)
+unfolding result
+narrow_is given = converted binary64 binary32 _ (low_small binary64 (given 0))
+
+-- The integer that a word has
+abbrev pub integer : (is_signed : Bool) → ℕ → ℤ
+integer is_signed word =
+    cond (is_signed && leb (2 ^ 63) word) (negsuc (2 ^ 64 - suc word)) (pos word)
+
+up_again : (n : ℕ) → n < 2 ^ 64 → suc (2 ^ 64 - suc n) ≡ 2 ^ 64 - n
+up_again n small = omega small
+
+pub from_integer_is : (is_signed : Bool) (f : Format) (given : ℕ → ℕ)
+    → given 0 < 2 ^ 64
+    → Shows f
+        (of_int f (integer is_signed (given 0)))
+        (result (Operation.from_integer is_signed f) given)
+unfolding result of_integer Float.ofInt
+from_integer_is is_signed f given small = go (is_signed && leb (2 ^ 63) (given 0))
+  where
+    go : (b : Bool)
+        → Shows f (of_int f (cond b (negsuc (2 ^ 64 - suc (given 0))) (pos (given 0)))) (
+            low f (
+              cond b
+                (to_bits f (round f true (2 ^ 64 - given 0) 1))
+                (to_bits f (round f false (given 0) 1))))
+    go true =
+        subst
+          (λ n.
+            Shows f (round f true (suc (2 ^ 64 - suc (given 0))) 1)
+              (low f (to_bits f (round f true n 1))))
+          (up_again (given 0) small)
+          (itself f (round f true (suc (2 ^ 64 - suc (given 0))) 1) (round-fits f true _ 1))
+    go false = itself f (round f false (given 0) 1) (round-fits f false _ 1)
+
+small_min : (n k : ℕ) → k < 2 ^ 64 → min n k % 2 ^ 64 ≡ min n k
+small_min n k small = omega small
+
+-- The word that an integer has
+abbrev pub word_of : ℤ → ℕ
+word_of (pos n) = n
+word_of (negsuc n) = 2 ^ 64 - suc n
+
+pub to_signed_is : (f : Format) (given : ℕ → ℕ)
+    → result (Operation.to_integer true f) given ≡ word_of (to_signed 63 (float f (given 0)))
+unfolding result Float.toInt Float.wholeOf Float.ofSigned
+to_signed_is f given = go (float f (given 0))
+  where
+    up_to : (n k : ℕ)
+        → n ≤ 2 ^ 63
+        → Float.ofSigned 64 (neg_ℤ (pos n)) % 2 ^ 64 ≡ word_of (neg_ℤ (pos n))
+    up_to zero _ _ = refl
+    up_to (suc n) _ small = omega small
+
+    go : (x : Float) → Float.ofSigned 64 (to_signed 63 x) % 2 ^ 64 ≡ word_of (to_signed 63 x)
+    go (nan _ _ _) = refl
+    go (inf true) = refl
+    go (inf false) = refl
+    go (fin true m e) = up_to (min (m * up e / down e) (2 ^ 63)) 0 grind
+    go (fin false m e) = small_min (m * up e / down e) (2 ^ 63 - 1) omega
+
+-- The same, but for a negative number, which gives 0
+pub to_unsigned_is : (f : Format) (given : ℕ → ℕ)
+    → result (Operation.to_integer false f) given
+      ≡ elim (to_signed 64 (float f (given 0))) [ pos n ↦ n | negsuc _ ↦ 0 ]
+unfolding result Float.toInt Float.wholeOf Float.to_unsigned
+to_unsigned_is f given = go (float f (given 0))
+  where
+    below : (n : ℕ) → 0 ≡ elim (neg_ℤ (pos n)) [ pos n ↦ n | negsuc _ ↦ 0 ]
+    below zero = refl
+    below (suc n) = refl
+
+    go : (x : Float)
+        → Float.to_unsigned 64 x % 2 ^ 64 ≡ elim (to_signed 64 x) [ pos n ↦ n | negsuc _ ↦ 0 ]
+    go (nan _ _ _) = refl
+    go (inf true) = refl
+    go (inf false) = refl
+    go (fin true m e) = below (min (m * up e / down e) (2 ^ 64))
+    go (fin false m e) = small_min (m * up e / down e) (2 ^ 64 - 1) omega

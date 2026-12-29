@@ -483,8 +483,88 @@ encode_classify w i =
                                                             refl)
                                                             ⊕ (field 5 5 refl)
                                                             ⊕ (field 0 5 refl)))
+                                                            (next
+                                                            (λ h. whole (
+                                                            (fixed 24 8 0b00011110 h refl refl)
+                                                            ⊕ (field 22 2 refl)
+                                                            ⊕ (fixed 21 1 1 h refl refl)
+                                                            ⊕ (field 15 6 refl)
+                                                            ⊕ (fixed 10 5 0b10000 h refl refl)
+                                                            ⊕ (field 5 5 refl)
+                                                            ⊕ (field 0 5 refl)))
+                                                            (next
+                                                            (λ h. whole (
+                                                            (fixed 24 8 0b00011110 h refl refl)
+                                                            ⊕ (field 22 2 refl)
+                                                            ⊕ (fixed 21 1 1 h refl refl)
+                                                            ⊕ (field 16 5 refl)
+                                                            ⊕ (field 12 4 refl)
+                                                            ⊕ (fixed 10 2 0b10 h refl refl)
+                                                            ⊕ (field 5 5 refl)
+                                                            ⊕ (field 0 5 refl)))
+                                                            (next
+                                                            (λ h. whole (
+                                                            (fixed 24 8 0b00011111 h refl refl)
+                                                            ⊕ (field 22 2 refl)
+                                                            ⊕ (field 21 1 refl)
+                                                            ⊕ (field 16 5 refl)
+                                                            ⊕ (field 15 1 refl)
+                                                            ⊕ (field 10 5 refl)
+                                                            ⊕ (field 5 5 refl)
+                                                            ⊕ (field 0 5 refl)))
+                                                            (next
+                                                            (λ h. whole (
+                                                            (fixed 24 8 0b00011110 h refl refl)
+                                                            ⊕ (field 22 2 refl)
+                                                            ⊕ (fixed 21 1 1 h refl refl)
+                                                            ⊕ (field 16 5 refl)
+                                                            ⊕ (fixed 10 6 0b001000 h refl refl)
+                                                            ⊕ (field 5 5 refl)
+                                                            ⊕ (field 4 1 refl)
+                                                            ⊕ (field 3 1 refl)
+                                                            ⊕ (fixed 0 3 0 h refl refl)))
+                                                            (next
+                                                            (λ h. whole (
+                                                            (fixed 24 8 0b00011110 h refl refl)
+                                                            ⊕ (field 22 2 refl)
+                                                            ⊕ (fixed 21 1 1 h refl refl)
+                                                            ⊕ (field 16 5 refl)
+                                                            ⊕ (field 12 4 refl)
+                                                            ⊕ (fixed 10 2 0b01 h refl refl)
+                                                            ⊕ (field 5 5 refl)
+                                                            ⊕ (field 4 1 refl)
+                                                            ⊕ (field 0 4 refl)))
+                                                            (next
+                                                            (λ h. whole (
+                                                            (fixed 24 8 0b00011110 h refl refl)
+                                                            ⊕ (field 22 2 refl)
+                                                            ⊕ (fixed 21 1 1 h refl refl)
+                                                            ⊕ (field 16 5 refl)
+                                                            ⊕ (field 12 4 refl)
+                                                            ⊕ (fixed 10 2 0b11 h refl refl)
+                                                            ⊕ (field 5 5 refl)
+                                                            ⊕ (field 0 5 refl)))
+                                                            (next
+                                                            (λ h. whole (
+                                                            (fixed 24 8 0b00011110 h refl refl)
+                                                            ⊕ (field 22 2 refl)
+                                                            ⊕ (fixed 21 1 1 h refl refl)
+                                                            ⊕ (field 13 8 refl)
+                                                            ⊕ (fixed 5 8 0b10000000 h refl refl)
+                                                            ⊕ (field 0 5 refl)))
+                                                            (next
+                                                            (λ h. whole (
+                                                            (field 31 1 refl)
+                                                            ⊕ (fixed 24 7 0b0011110 h refl refl)
+                                                            ⊕ (field 22 2 refl)
+                                                            ⊕ (fixed 21 1 1 h refl refl)
+                                                            ⊕ (field 19 2 refl)
+                                                            ⊕ (field 16 3 refl)
+                                                            ⊕ (fixed 10 6 0 h refl refl)
+                                                            ⊕ (field 5 5 refl)
+                                                            ⊕ (field 0 5 refl)))
                                                             λ e. absurd (none-ne-some i e)))))))))))
-                                                            ))))))))))))))))))))))))))))))))
+                                                            ))))))))))))))))))))))))))))))))))))))))
 
 -- `decode` gives what `classify` does, if it is valid.
 filtered : (r : Option Instr) {i : Instr}

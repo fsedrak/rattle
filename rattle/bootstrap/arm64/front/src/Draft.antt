@@ -3,6 +3,8 @@
 -- Functions before they are linked: `RattleArm64.Functions`, but calls and words name items.
 
 from Prim.Native.Nat use ℕ
+from RattleArm64.Floats use Operation
+from RattleIeee.Float use Format
 from RattleLanguage.Value use Callee
 from RattleMini.Words use Command, Word, skip
 from std.Bool use Bool
@@ -13,6 +15,11 @@ pub data Routine : Type 0 where
   map_pages unmap_pages remap_pages : Routine
   write_file : Routine  -- the file, the address and the size
   divide : Routine  -- a, b and where the quotient and the remainder go, two words each
+  float_remainder : Routine  -- of two numbers of 64 bits, as C's `fmod`
+  -- From an integer of two words, after which comes whether it is signed
+  from_long : Format → Routine
+  -- From a number of 64 bits to such an integer, which goes to the address that comes last
+  to_long : Routine
 
 pub data Draft : Type 0 where
   run : Command → Draft
@@ -25,6 +32,7 @@ pub data Draft : Type 0 where
   call : Callee → (arguments : List Word) (to : Word) → Draft
   -- The word is the function's number, which stands where x86-64 has its address.
   call_pointer : (function : Word) (arguments : List Word) (to : Word) → Draft
+  compute : Operation → (arguments : List Word) (to : Word) → Draft
   call_routine : Routine → (arguments : List Word) (to : Word) → Draft
   -- Ends the program with SIGTRAP. `is_left_out` is whether the source goes on here.
   trap : (is_left_out : Bool) → Draft

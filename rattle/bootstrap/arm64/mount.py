@@ -20,6 +20,8 @@ for file in sorted(source.rglob("*.antt")):
 (out / "antt-project.json").write_text(json.dumps({
     "name": "Arm64",
     "mounts": {
+        "RattleIeee": "../../logic/semantics/ieee",
+        "RattleIntegers": "../../logic/semantics/integers",
         "X86": "../../compiler/backend/refinement/model/source/x86",
         "native": "../../antt/lib/native",
         "std": "../../antt/lib",

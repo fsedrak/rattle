@@ -1,0 +1,33 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The words of a frame for the steps in between, and where results go
+
+from Prim.Native.Nat use ℕ, ◌+◌
+from Rattle.assembler.specs.Instructions use Bits64
+from RattleArm64Front.Draft use Draft, run
+from RattleMini.Frames use Home
+from RattleMini.Words use Word, below, store
+from native.Bool use eqb
+from std.Bool use false, true
+
+pub record Slots : Type 0 where
+  pub unused : Word  -- where a result goes that nothing reads
+  pub old : Word  -- what an atomic operation finds
+  pub results : Word  -- four words, for a division
+
+pub slots_after : (depth : ℕ) → Slots
+slots_after depth = record {
+  unused = below (depth + 8);
+  old = below (depth + 16);
+  results = below (depth + 48);
+}
+
+pub slots_size : ℕ
+slots_size = 64
+
+-- A home has room for a whole word, unless it is empty.
+pub result_place : Slots → Home → Word
+result_place slots home = elim (eqb home.size 0) [ true ↦ slots.unused | false ↦ below home.depth ]
+
+pub keep : Slots → Home → Word → Draft
+keep slots home it = run (store Bits64 (result_place slots home) it)

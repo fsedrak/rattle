@@ -21,6 +21,45 @@ FUEL = 3000
 SLOTS = 4  # words of its own that a function has, of which the last two count loops
 
 
+FORMATS = ("binary32", "binary64")
+
+
+def floating(r):
+    """An operation on floating-point numbers, how many operands it takes, and of which kind each is"""
+    f = r.choice(FORMATS)
+    kind = r.randrange(8)
+    if kind < 2:
+        op = r.choice(("add", "subtract", "multiply", "divide", "least", "greatest"))
+        return f"(Operation.arithmetic Arithmetic.{op} {f})", [f, f]
+    if kind == 2:
+        return f"(Operation.compare Comparison.{r.choice(('is_equal', 'is_less', 'is_at_most'))} {f})", [f, f]
+    if kind == 3:
+        return f"(Operation.multiply_add {f})", [f, f, f]
+    if kind == 4:
+        return r.choice(((f"(Operation.root {f})", [f]), ("Operation.widen", ["binary32"]), ("Operation.narrow", ["binary64"])))
+    if kind == 5:
+        way = r.choice(("ties_even", "ties_away", "toward_zero", "toward_positive", "toward_negative"))
+        return f"(Operation.whole {way} {f})", [f]
+    signed = r.choice(("true", "false"))
+    if kind == 6:
+        return f"(Operation.from_integer {signed} {f})", ["integer"]
+    return f"(Operation.to_integer {signed} {f})", [f]
+
+
+def bits(r, f):
+    """The bits of a number, which is often a special one or one that is close to a whole number"""
+    exponent, fraction = (8, 23) if f == "binary32" else (11, 52)
+    sign, most = r.randrange(2) << (exponent + fraction), (1 << exponent) - 1
+    kind = r.randrange(6)
+    if kind == 0:
+        special = (0, 1, 1 << fraction, most << fraction, (most << fraction) + 1, (most << fraction) + (1 << fraction - 1))
+        return sign + r.choice(special)
+    if kind < 4:  # not far from 1
+        few = r.randrange(fraction + 1)
+        return sign + ((most // 2 + r.randrange(-3, 66)) << fraction) + (r.getrandbits(fraction) >> few << few)
+    return r.getrandbits(1 + exponent + fraction)
+
+
 class Maker:
     """Makes the body of one function. Every read is of something written before: a function's parameters, its own words,
     which it sets first, or data. So nothing depends on where calls return to, which the stack also holds."""
@@ -74,6 +113,16 @@ class Maker:
     def store(self, to, value):
         return f"(Statement.run (Command.store Bits64 {to} {value}))"
 
+    def number(self, kind):
+        r = self.r
+        if kind == "integer" or r.random() < 0.3:
+            return self.word(r.choice((0, 1, 2)))
+        return f"(Word.number {bits(r, kind)})"
+
+    def compute(self):
+        op, kinds = floating(self.r)
+        return f"(Statement.compute {op} [ {', '.join(self.number(k) for k in kinds)} ] {self.target()})"
+
     def target(self):
         return self.slot(self.r.randrange(2)) if self.r.random() < 0.6 else self.data()
 
@@ -96,7 +145,7 @@ class Maker:
             leave = f"(Statement.exit {r.randrange(around)})" if r.random() < 0.8 else f"(Statement.return {self.word(2)})"
             return f"(Statement.branch {self.word(1)} {leave} {self.statement(0, around, loops)})"
         if kind < 2:
-            return self.store(self.target(), self.word(3))
+            return self.compute() if r.random() < 0.4 else self.store(self.target(), self.word(3))
         if kind == 2:
             n = r.randrange(40)
             return f"(Statement.run (Command.fill_bytes {self.at(r.randrange(SIZE - n))} {self.word(1)} (Word.number {n})))"
@@ -159,7 +208,11 @@ HEADER = f"""from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, �
 from Rattle.assembler.specs.Instructions use Bits16, Bits32, Bits64, Bits8
 from RattleArm64.Assembly use compile_program
 from RattleArm64.Evaluate use Outcome, evaluate, simple_host
+from RattleArm64.Floats use Arithmetic, Comparison, Operation
 from RattleArm64.Functions use Function, Statement, spilled_count
+from RattleIeee.Arithmetic use
+    ties_away, ties_even, toward_negative, toward_positive, toward_zero
+from RattleIeee.Float use binary32, binary64
 from RattleArm64.Meaning use Bytes, World, entered
 use RattleMini.Item
 from RattleMini.Item use Item

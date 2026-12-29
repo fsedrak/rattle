@@ -1,0 +1,183 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- Arithmetic on the bits of floating-point numbers, as IEEE 754 and the Arm manual define it. This is
+-- what a processor does while FPCR is zero, as macOS starts a program: it rounds to nearest, keeps
+-- subnormal numbers, and passes on the NaN of an operand.
+--
+-- The numbers are those of `RattleIeee`, which Rattle's language uses too, and leaves open which NaN an
+-- operation gives. The Lean version has definitions of its own.
+use RattleIeee.Arithmetic
+from RattleIeee.Arithmetic use Rounding, to_whole, toward_zero
+from RattleIeee.Bits use hid, nan_bits, of_bits, ones, quiet, to_bits, top
+use RattleIeee.Compare
+from RattleIeee.Convert use rounded, to_signed
+from RattleIeee.Float use Float, Format, binary32, binary64, down, fin, inf, nan, prec, up
+use RattleIeee.Round
+from RattleIntegers.Integer use negsuc, pos, ℤ
+use X86.Base.Bits
+from X86.Init use
+    BitVec, Bool, Nat, addNat, divNat, eqNat, false, modNat, mulNat, subNat, suc, true, !◌,
+    if◌then◌else◌, ◌%◌, ◌&&◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌==◌, ◌^◌, ◌||◌
+use X86.Std.Nat
+from native.Bool use leb
+
+abbrev pub bits : Format → Nat
+bits binary32 = 32
+bits binary64 = 64
+
+unfoldable pub negative : Format → Nat → Bool
+negative f a = leb (top f) a
+
+-- Without the sign
+unfoldable pub size : Format → Nat → Nat
+size f a = a % top f
+
+unfoldable pub withSign : Format → Bool → Nat → Nat
+withSign f s a = if s then top f + a else a
+
+unfoldable pub negate : Format → Nat → Nat
+negate f a = withSign f (! (negative f a)) (size f a)
+
+unfoldable pub isInfinite : Format → Nat → Bool
+isInfinite f a = size f a == ones f * hid f
+
+unfoldable pub isZero : Format → Nat → Bool
+isZero f a = size f a == 0
+
+-- The NaN of an operation that has no result
+unfoldable pub noNumber : Format → Nat
+noNumber f = ones f * hid f + quiet f
+
+-- ## NaNs
+
+unfoldable pub isSignaling : Format → Nat → Bool
+isSignaling f a = nan_bits f a && a / quiet f % 2 == 0
+
+unfoldable pub quieten : Format → Nat → Nat
+quieten f a = if isSignaling f a then a + quiet f else a
+
+-- What an operation gives, which is `r` unless an operand is a NaN. Then it is the first signaling one,
+-- made quiet, or else the first one.
+unfoldable pub orNaN : Format → (a r : Nat) → Nat
+orNaN f a r = if nan_bits f a then quieten f a else r
+
+unfoldable pub orEitherNaN : Format → (a b r : Nat) → Nat
+orEitherNaN f a b r =
+    if isSignaling f a then quieten f a
+    else if isSignaling f b then quieten f b
+    else if nan_bits f a then a
+    else if nan_bits f b then b
+    else r
+
+unfoldable pub orAnyNaN : Format → (a b c r : Nat) → Nat
+orAnyNaN f a b c r =
+    if isSignaling f a then quieten f a
+    else if isSignaling f b then quieten f b
+    else if isSignaling f c then quieten f c
+    else if nan_bits f a then a
+    else if nan_bits f b then b
+    else if nan_bits f c then c
+    else r
+
+-- ## Arithmetic
+
+-- An operation on the bits of numbers
+unfoldable pub onBits : Format → (Float → Float → Float) → (a b : Nat) → Nat
+onBits f operation a b = orEitherNaN f a b (to_bits f (operation (of_bits f a) (of_bits f b)))
+
+unfoldable pub add : Format → (a b : Nat) → Nat
+add f = onBits f (Arithmetic.add f)
+
+unfoldable pub sub : Format → (a b : Nat) → Nat
+sub f = onBits f (Arithmetic.sub f)
+
+unfoldable pub mul : Format → (a b : Nat) → Nat
+mul f = onBits f (Arithmetic.mul f)
+
+unfoldable pub div : Format → (a b : Nat) → Nat
+div f = onBits f (Arithmetic.div f)
+
+-- FMADD: `a + b * c`, rounded once. An infinity times zero counts before a quiet NaN that is added.
+unfoldable pub mulAdd : Format → (a b c : Nat) → Nat
+mulAdd f a b c =
+    let none : Bool = isInfinite f b && isZero f c || (isZero f b && isInfinite f c) in
+    if none && ! (isSignaling f a)
+    then noNumber f
+    else orAnyNaN f a b c
+        (to_bits f (Arithmetic.mul_add f (of_bits f b) (of_bits f c) (of_bits f a)))
+
+unfoldable pub sqrt : Format → Nat → Nat
+sqrt f a = orNaN f a (to_bits f (Arithmetic.sqrt f (of_bits f a)))
+
+-- ## Comparisons
+
+unfoldable pub less : Format → (a b : Nat) → Bool
+less f a b = Compare.lt (of_bits f a) (of_bits f b)
+
+unfoldable pub equal : Format → (a b : Nat) → Bool
+equal f a b = Compare.eq (of_bits f a) (of_bits f b)
+
+-- -0 is below 0 here.
+unfoldable pub ordered : Format → (a b : Nat) → Bool
+ordered f a b = less f a b || equal f a b && negative f a
+
+-- FMIN and FMAX
+unfoldable pub least : Format → (a b : Nat) → Nat
+least f a b = orEitherNaN f a b (if ordered f a b then a else b)
+
+unfoldable pub greatest : Format → (a b : Nat) → Nat
+greatest f a b = orEitherNaN f a b (if ordered f a b then b else a)
+
+-- FMINNM and FMAXNM, where a number is preferred to a quiet NaN
+unfoldable pub preferNumber : Format → (Nat → Nat → Nat) → (a b : Nat) → Nat
+preferNumber f choose a b =
+    let quietNaN : Nat → Bool = λ x. nan_bits f x && ! (isSignaling f x) in
+    if quietNaN a && ! (quietNaN b) then choose b b
+    else if quietNaN b && ! (quietNaN a) then choose a a
+    else choose a b
+
+-- ## Whole numbers and conversions
+
+-- FRINT
+unfoldable pub toWhole : Format → Rounding → Nat → Nat
+toWhole f way a = orNaN f a (to_bits f (to_whole way f (of_bits f a)))
+
+-- FCVT
+unfoldable pub convert : (f to : Format) → Nat → Nat
+convert f to a =
+    if nan_bits f a
+    then withSign to (negative f a) (ones to * hid to + quieten f a % hid f * hid to / hid f)
+    else to_bits to (rounded to (of_bits f a))
+
+-- SCVTF and UCVTF of `±n`
+unfoldable pub ofInt : Format → (negative : Bool) → Nat → Nat
+ofInt f s n = to_bits f (Round.round f s n 1)
+
+-- `to_signed` drops a fraction itself.
+unfoldable pub wholeOf : Rounding → Format → Float → Float
+wholeOf toward_zero f x = x
+wholeOf way f x = to_whole way f x
+
+-- Drops a fraction, and stops at 0 and 2 ^ n - 1. A NaN gives 0.
+unfoldable pub to_unsigned : (n : Nat) → Float → Nat
+to_unsigned n (nan _ _ _) = 0
+to_unsigned n (inf s) = if s then 0 else 2 ^ n - 1
+to_unsigned n (fin s m e) = if s then 0 else Nat.min (m * up e / down e) (2 ^ n - 1)
+
+-- As `n` bits
+unfoldable pub ofSigned : (n : Nat) → ℤ → Nat
+ofSigned n (pos k) = k
+ofSigned n (negsuc k) = 2 ^ n - suc k
+
+-- FCVTxS and FCVTxU, to `n` bits. A number out of range gives the nearest one, and a NaN gives 0.
+unfoldable pub toInt : Format → Rounding → (signed : Bool) (n : Nat) → Nat → Nat
+toInt f way signed n a =
+    let x : Float = wholeOf way f (of_bits f a) in
+    if signed then ofSigned n (to_signed (n - 1) x) else to_unsigned n x
+
+-- The number that FMOV has as an immediate
+unfoldable pub immediate : Format → BitVec 8 → Nat
+immediate f imm =
+    let half : Nat = 2 ^ (bits f - prec f - 1) in
+    let exponent : Nat =
+      (if Bits.bit imm 6 then half - 4 else half) + Bits.toNat (Bits.slice imm 4 2) in
+    withSign f (Bits.bit imm 7) (exponent * hid f + Bits.toNat (Bits.slice imm 0 4) * (hid f / 16))

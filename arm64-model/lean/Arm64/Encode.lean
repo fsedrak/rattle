@@ -70,5 +70,15 @@ def encode : Instr → BitVec 32
   | .fmovGeneral sf ft top toV rn rd =>
       sf ++ 0b0011110#7 ++ ft ++ 0b10#2 ++ top ++ 0b11#2 ++ toV ++ 0#6 ++ rn ++ rd
   | .fmovReg ft rn rd => 0b00011110#8 ++ ft ++ 0b100000010000#12 ++ rn ++ rd
+  | .floatUnary ft o rn rd => 0b00011110#8 ++ ft ++ 1#1 ++ o ++ 0b10000#5 ++ rn ++ rd
+  | .floatBinary ft rm o rn rd => 0b00011110#8 ++ ft ++ 1#1 ++ rm ++ o ++ 0b10#2 ++ rn ++ rd
+  | .floatMulAdd ft o1 rm o0 ra rn rd => 0b00011111#8 ++ ft ++ o1 ++ rm ++ o0 ++ ra ++ rn ++ rd
+  | .floatCompare ft rm rn e z =>
+      0b00011110#8 ++ ft ++ 1#1 ++ rm ++ 0b001000#6 ++ rn ++ e ++ z ++ 0#3
+  | .floatCondCompare ft rm c rn e f =>
+      0b00011110#8 ++ ft ++ 1#1 ++ rm ++ c ++ 0b01#2 ++ rn ++ e ++ f
+  | .floatSelect ft rm c rn rd => 0b00011110#8 ++ ft ++ 1#1 ++ rm ++ c ++ 0b11#2 ++ rn ++ rd
+  | .floatImm ft i rd => 0b00011110#8 ++ ft ++ 1#1 ++ i ++ 0b10000000#8 ++ rd
+  | .floatInt sf ft m o rn rd => sf ++ 0b0011110#7 ++ ft ++ 1#1 ++ m ++ o ++ 0#6 ++ rn ++ rd
 
 end Arm64

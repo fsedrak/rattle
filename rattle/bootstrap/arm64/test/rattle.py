@@ -22,15 +22,7 @@ import stage0  # noqa: E402
 import tests  # noqa: E402
 
 # These use something that `../front/` doesn't translate, and should end with SIGTRAP when they reach it.
-LEFT_OUT = {
-    "files": "files",
-    "threads": "threads",
-    **dict.fromkeys(
-        ["fraction_arithmetic", "grades", "lunar_lander", "machine", "matrix_product", "meter_ring_buffer", "shape_report"]
-        + ["shapes", "weekly_timesheet", "word_frequency"],
-        "floating-point numbers",
-    ),
-}
+LEFT_OUT = {"files": "files", "threads": "threads"}
 
 
 def main():

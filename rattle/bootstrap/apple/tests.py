@@ -9,6 +9,7 @@ is kept in WORK, which is build/apple-tests if it isn't set. It takes an hour an
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 from pathlib import Path
@@ -40,7 +41,9 @@ def cases():
         name = file.parent.parent.name
         if name in REFUSED:
             continue
-        yield f"first_programs/{name}", file, (file.parent.parent / "expected.txt").read_text(), 0
+        # Here a panic ends the program with SIGTRAP.
+        panics = "status = PANICKED" in (file.parent.parent / "BUILD.bazel").read_text()
+        yield f"first_programs/{name}", file, (file.parent.parent / "expected.txt").read_text(), -signal.SIGTRAP if panics else 0
 
 
 def write_sources(found):

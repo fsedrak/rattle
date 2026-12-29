@@ -7,7 +7,8 @@ from Arm64.Encode use encode
 from Arm64.Instr use Instr
 from Arm64.Instr.Instr use
     addSubImm, addSubReg, adr, binary, bitfield, branch, branchReg, brk, compareBranch, condSelect,
-    logicReg, memImm12, moveWide, multiply, svc, unary
+    floatBinary, floatCompare, floatInt, floatMulAdd, floatUnary, fmovGeneral, logicReg, memImm12,
+    moveWide, multiply, svc, unary
 from RattleArm64.Code use Code, command_code, command_compiles
 from RattleArm64.Functions use Function, are_laid, far, lay, start_of
 from RattleMini.Item use Places
@@ -50,6 +51,17 @@ same (multiply a b c d e f g) (multiply a' b' c' d' e' f' g') =
 same (unary a b c d) (unary a' b' c' d') = a == a' && (b == b' && (c == c' && d == d'))
 same (binary a b c d e) (binary a' b' c' d' e') =
     a == a' && (b == b' && (c == c' && (d == d' && e == e')))
+same (fmovGeneral a b c d e f) (fmovGeneral a' b' c' d' e' f') =
+    a == a' && (b == b' && (c == c' && (d == d' && (e == e' && f == f'))))
+same (floatUnary a b c d) (floatUnary a' b' c' d') = a == a' && (b == b' && (c == c' && d == d'))
+same (floatBinary a b c d e) (floatBinary a' b' c' d' e') =
+    a == a' && (b == b' && (c == c' && (d == d' && e == e')))
+same (floatMulAdd a b c d e f g) (floatMulAdd a' b' c' d' e' f' g') =
+    a == a' && (b == b' && (c == c' && (d == d' && (e == e' && (f == f' && g == g')))))
+same (floatCompare a b c d e) (floatCompare a' b' c' d' e') =
+    a == a' && (b == b' && (c == c' && (d == d' && e == e')))
+same (floatInt a b c d e f) (floatInt a' b' c' d' e' f') =
+    a == a' && (b == b' && (c == c' && (d == d' && (e == e' && f == f'))))
 same _ _ = false
 
 unfoldable pub survives : Instr → Bool
@@ -217,6 +229,64 @@ same_is_equal (binary a b c d e) (binary a' b' c' d' e') h0 =
       binary (eq_of_beq a a' h1.0 j) (eq_of_beq b b' h2.0 j) (eq_of_beq c c' h3.0 j)
         (eq_of_beq d d' h4.0 j) (eq_of_beq e e' h4.1 j)
 same_is_equal (binary _ _ _ _ _) _ h = absurd (false≢true h)
+same_is_equal (fmovGeneral a b c d e f) (fmovGeneral a' b' c' d' e' f') h0 =
+    let h1 = both h0 in
+    let h2 = both h1.1 in
+    let h3 = both h2.1 in
+    let h4 = both h3.1 in
+    let h5 = both h4.1 in
+    λ j.
+      fmovGeneral (eq_of_beq a a' h1.0 j) (eq_of_beq b b' h2.0 j) (eq_of_beq c c' h3.0 j)
+        (eq_of_beq d d' h4.0 j) (eq_of_beq e e' h5.0 j) (eq_of_beq f f' h5.1 j)
+same_is_equal (fmovGeneral _ _ _ _ _ _) _ h = absurd (false≢true h)
+same_is_equal (floatUnary a b c d) (floatUnary a' b' c' d') h0 =
+    let h1 = both h0 in
+    let h2 = both h1.1 in
+    let h3 = both h2.1 in
+    λ j.
+      floatUnary (eq_of_beq a a' h1.0 j) (eq_of_beq b b' h2.0 j) (eq_of_beq c c' h3.0 j)
+        (eq_of_beq d d' h3.1 j)
+same_is_equal (floatUnary _ _ _ _) _ h = absurd (false≢true h)
+same_is_equal (floatBinary a b c d e) (floatBinary a' b' c' d' e') h0 =
+    let h1 = both h0 in
+    let h2 = both h1.1 in
+    let h3 = both h2.1 in
+    let h4 = both h3.1 in
+    λ j.
+      floatBinary (eq_of_beq a a' h1.0 j) (eq_of_beq b b' h2.0 j) (eq_of_beq c c' h3.0 j)
+        (eq_of_beq d d' h4.0 j) (eq_of_beq e e' h4.1 j)
+same_is_equal (floatBinary _ _ _ _ _) _ h = absurd (false≢true h)
+same_is_equal (floatMulAdd a b c d e f g) (floatMulAdd a' b' c' d' e' f' g') h0 =
+    let h1 = both h0 in
+    let h2 = both h1.1 in
+    let h3 = both h2.1 in
+    let h4 = both h3.1 in
+    let h5 = both h4.1 in
+    let h6 = both h5.1 in
+    λ j.
+      floatMulAdd (eq_of_beq a a' h1.0 j) (eq_of_beq b b' h2.0 j) (eq_of_beq c c' h3.0 j)
+        (eq_of_beq d d' h4.0 j) (eq_of_beq e e' h5.0 j) (eq_of_beq f f' h6.0 j)
+        (eq_of_beq g g' h6.1 j)
+same_is_equal (floatMulAdd _ _ _ _ _ _ _) _ h = absurd (false≢true h)
+same_is_equal (floatCompare a b c d e) (floatCompare a' b' c' d' e') h0 =
+    let h1 = both h0 in
+    let h2 = both h1.1 in
+    let h3 = both h2.1 in
+    let h4 = both h3.1 in
+    λ j.
+      floatCompare (eq_of_beq a a' h1.0 j) (eq_of_beq b b' h2.0 j) (eq_of_beq c c' h3.0 j)
+        (eq_of_beq d d' h4.0 j) (eq_of_beq e e' h4.1 j)
+same_is_equal (floatCompare _ _ _ _ _) _ h = absurd (false≢true h)
+same_is_equal (floatInt a b c d e f) (floatInt a' b' c' d' e' f') h0 =
+    let h1 = both h0 in
+    let h2 = both h1.1 in
+    let h3 = both h2.1 in
+    let h4 = both h3.1 in
+    let h5 = both h4.1 in
+    λ j.
+      floatInt (eq_of_beq a a' h1.0 j) (eq_of_beq b b' h2.0 j) (eq_of_beq c c' h3.0 j)
+        (eq_of_beq d d' h4.0 j) (eq_of_beq e e' h5.0 j) (eq_of_beq f f' h5.1 j)
+same_is_equal (floatInt _ _ _ _ _ _) _ h = absurd (false≢true h)
 same_is_equal _ _ h = absurd (false≢true h)
 
 pub survives_decodes : (x : Instr) → survives x ≡ true → decode (encode x) ≡ some x

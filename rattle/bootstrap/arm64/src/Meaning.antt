@@ -6,6 +6,7 @@
 from Arm64.MacOS.Process use Event, Status
 from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
 from Rattle.assembler.specs.Machine use load, stored
+from RattleArm64.Floats use Operation, result
 from RattleArm64.Functions use
     Function, Statement, after_registers, leave_on_stack, register_arguments, registered,
     spilled_count
@@ -208,6 +209,18 @@ mod _ (world : World) where
                       × wanted.onward out'
                           (stored 8 (value (frame_at here.pointer) bytes to) answer bytes)))
           → Runs here (Statement.write file address size to) out bytes wanted
+      compute :
+          {here : Activation} {op : Operation} {arguments : List Word} {to : Word}
+          {out : List Event} {bytes : Bytes} {wanted : Wanted}
+          → CanPass here.pointer bytes arguments
+          → CanCompute (frame_at here.pointer) world.rights bytes to
+          → AllIn world.rights.may_write (value (frame_at here.pointer) bytes to) 8
+          → wanted.onward out (
+              stored 8
+                (value (frame_at here.pointer) bytes to)
+                (result op (given_by here.pointer bytes arguments))
+                bytes)
+          → Runs here (Statement.compute op arguments to) out bytes wanted
 
     -- The same for a function that is called from outside, where the caller's SP and X29 are these.
     abbrev pub Called :

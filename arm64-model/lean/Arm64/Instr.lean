@@ -106,6 +106,25 @@ inductive Instr
   | fmovGeneral (sf : BitVec 1) (ftype : BitVec 2) (top toVec : BitVec 1) (rn rd : Reg)
   /-- FMOV between vector registers -/
   | fmovReg (ftype : BitVec 2) (rn rd : Reg)
+  -- Floating-point numbers
+  /-- FABS, FNEG, FSQRT, FCVT, FRINTN, FRINTP, FRINTM, FRINTZ, FRINTA, FRINTX, FRINTI -/
+  | floatUnary (ftype : BitVec 2) (opcode : BitVec 6) (rn rd : Reg)
+  /-- FMUL, FDIV, FADD, FSUB, FMAX, FMIN, FMAXNM, FMINNM, FNMUL -/
+  | floatBinary (ftype : BitVec 2) (rm : Reg) (opcode : BitVec 4) (rn rd : Reg)
+  /-- FMADD, FMSUB, FNMADD, FNMSUB -/
+  | floatMulAdd (ftype : BitVec 2) (o1 : BitVec 1) (rm : Reg) (o0 : BitVec 1) (ra rn rd : Reg)
+  /-- FCMP, or FCMPE if `signals`, with a register or zero -/
+  | floatCompare (ftype : BitVec 2) (rm rn : Reg) (signals zero : BitVec 1)
+  /-- FCCMP, FCCMPE -/
+  | floatCondCompare (ftype : BitVec 2) (rm : Reg) (cond : BitVec 4) (rn : Reg)
+      (signals : BitVec 1) (nzcv : BitVec 4)
+  /-- FCSEL -/
+  | floatSelect (ftype : BitVec 2) (rm : Reg) (cond : BitVec 4) (rn rd : Reg)
+  /-- FMOV of an immediate -/
+  | floatImm (ftype : BitVec 2) (imm8 : BitVec 8) (rd : Reg)
+  /-- FCVTNS, FCVTNU, FCVTPS, FCVTPU, FCVTMS, FCVTMU, FCVTZS, FCVTZU, FCVTAS, FCVTAU, SCVTF, UCVTF
+  between a general and a vector register -/
+  | floatInt (sf : BitVec 1) (ftype rmode : BitVec 2) (opcode : BitVec 3) (rn rd : Reg)
   deriving DecidableEq, Repr
 
 end Arm64

@@ -22,6 +22,7 @@ from RattleArm64.Code use
     Code, add_number, binary_code, command_code, command_compiles, compiles, either, frame_register,
     in_reach, jump, jump_back, jump_if_zero, limit_register, link_register, load_code, put_number,
     stack_register, store_code, subtract_code, subtract_number, word_code
+from RattleArm64.Floats use Operation, arity, float_code
 from RattleMini.Item use Places
 from RattleMini.Words use Binary, Command, Word
 from X86.Init use addNat, ◌#◌, ◌+◌
@@ -44,6 +45,8 @@ pub data Statement : Type 0 where
   -- Asks macOS to write bytes to an open file, and stores its answer at `to`, which is computed after.
   -- The answer is how many bytes were written, or 2^64 less the number of an error.
   write : (file address size to : Word) → Statement
+  -- Computes with floating-point numbers, and stores the result at `to`, which is computed after.
+  compute : Operation → (arguments : List Word) (to : Word) → Statement
 
 pub record Function : Type 0 where
   pub parameters : ℕ
@@ -172,6 +175,8 @@ mod _ (places : Places) (starts : ℕ → ℕ) (count size stop : ℕ) where
   statement_code (Statement.return a) exits later = word_code places a 0 ++ leave_code
   statement_code (Statement.write file address size to) exits later =
       pass [ file, address, size ] 0 ++ (ask_code ++ keep_code to)
+  statement_code (Statement.compute op arguments to) exits later =
+      pass arguments 0 ++ (float_code op ++ keep_code to)
 
   unfoldable pub can_pass : List Word → (d : ℕ) → Bool
   can_pass [] d = true
@@ -205,6 +210,8 @@ mod _ (places : Places) (starts : ℕ → ℕ) (count size stop : ℕ) where
   statement_compiles (Statement.return a) exits later = compiles places a 0
   statement_compiles (Statement.write file address size to) exits later =
       can_pass [ file, address, size ] 0 && compiles places to 1
+  statement_compiles (Statement.compute op arguments to) exits later =
+      eqb (length arguments) (arity op) && (can_pass arguments 0 && compiles places to 1)
 
 -- ---- Programs
 

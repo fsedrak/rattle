@@ -18,6 +18,7 @@ from RattleArm64.Assembly use both
 from RattleArm64.Code use
     Code, command_code, either, frame_register, image_register, jump, jump_back, limit_register,
     stack_register, store_code, thread_register, word_code
+from RattleArm64.Floats use arity, float_code
 from RattleArm64.Functions use
     Function, Statement, after_registers, ask_code, call_code, can_pass, enter_code, far,
     function_code, function_compiles, keep_code, leave_code, leave_on_stack, pass,
@@ -27,6 +28,7 @@ from RattleArm64.Meaning use
     leaving_block
 from RattleArm64.Proofs.Asking use Asked, runs_ask
 from RattleArm64.Proofs.Commands use runs_command
+from RattleArm64.Proofs.Floats use runs_float
 from RattleArm64.Proofs.Frames use Left, Trapped, count_few, runs_enter, runs_leave
 from RattleArm64.Proofs.Instructions use run_b
 from RattleArm64.Proofs.Operators use Kept
@@ -45,7 +47,7 @@ from X86.Init use BitVec, addBits, addNat, eqBits, ◌#◌, ◌+◌, ◌⊎◌
 use X86.Std.BitVec
 from X86.Std.BitVec use toNat, toNat_lt
 from X86.Std.List use get?, length
-from native.Bool use leb, ltb
+from native.Bool use eqb, leb, ltb
 from std.Bool use Bool, cond, false, false≢true, true, ◌&&◌
 from std.List use List, [], ◌++◌, ◌∷◌
 from std.Logic use ◌≢◌
@@ -93,6 +95,9 @@ pub record Placed (world : World) : Type 0 where
       → function_compiles world.places starts count f (starts (suc k)) ≡ true
 
 -- ---- Small facts
+
+eqb_true : (a b : ℕ) → eqb a b ≡ true → a ≡ b
+eqb_true a b h = grind
 
 leb_true : (a b : ℕ) → leb a b ≡ true → a ≤ b
 leb_true a b h = grind
@@ -680,3 +685,35 @@ mod _ {world : World} (this : Placed world) where
                           stands_at at (omega (split, split2)) (
                             stands_with at (ap (λ r. stored 8 there r bytes) (k3 0 omega ∙ v2))
                               it4)))
+    runs_statement {here = here}
+          (Runs.compute {op = op} {arguments = arguments} {to = to} {bytes = bytes} can can_store
+            writable done)
+          sits exits later stop {i} {s} ok inside_it place it lies ways =
+        let at = body_setting here sits in
+        let frame = frame_at world here.pointer in
+        let given = given_by world here.pointer bytes arguments in
+        let passes = pass world.places this.starts this.count here.size stop arguments 0 in
+        let keeps = keep_code world.places this.starts this.count here.size stop to in
+        let there = value frame bytes to in
+        let split = length-append passes (float_code op ++ keeps) in
+        let split2 = length-append (float_code op) keeps in
+        let split3 = length-append (word_code world.places to 1) [ store_code Bits64 0 1 0 ] in
+        let l2 = lies_second lies in
+        let ok2 = both (both ok).1 in
+        let enough = eqb_true (length arguments) (arity op) (both ok).0 in
+        runs_pass here sits this.starts this.count here.size stop arguments 0 ok2.0 it
+          (lies_first lies) can
+          λ t1 it1 v1 _.
+            runs_float at op given
+              (λ k less. ap (register t1) {x = k} omega ∙ v1 k (omega (less, enough))) it1
+              (lies_first l2)
+              λ t2 it2 v2.
+                runs_word at to 1 ok2.1 it2
+                  (lies_first (lies_second {a = float_code op} {b = keeps} l2)) can_store
+                  λ t3 it3 v3 k3.
+                    runs_store at Bits64 0 1 0 there omega omega omega it3
+                      (lies_head (lies_second (lies_second {a = float_code op} {b = keeps} l2)))
+                      (omega v3) writable
+                      λ t4 it4 _. ways.onward _ _ t4 done (
+                        stands_at at (omega (split, split2, split3))
+                          (stands_with at (ap (λ r. stored 8 there r bytes) (k3 0 omega ∙ v2)) it4))

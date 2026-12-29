@@ -7,8 +7,10 @@ pub mod Compare
 pub mod Counts
 pub mod Arguments
 pub mod Asking
+pub mod Floats
 pub mod Frames
 pub mod Functions
+pub mod Ieee
 pub mod Instructions
 pub mod Loaded
 pub mod Memory

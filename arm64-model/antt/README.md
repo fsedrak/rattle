@@ -11,7 +11,7 @@ The second command needs the link `x86-model/antt.lib` to `antt/lib`, which `ant
 
 | Module | Contents |
 |---|---|
-| `State`, `Bitmask`, `Prog`, `Instr`, `Encode`, `Decode`, `Exec`, `Machine`, `MacOS/MachO`, `MacOS/Process` | The model, each as the Lean file of its name |
+| `State`, `Bitmask`, `Prog`, `Instr`, `Encode`, `Decode`, `Float`, `Exec`, `Machine`, `MacOS/MachO`, `MacOS/Process` | The model, each as the Lean file of its name |
 | `Proofs/Decode`, `Proofs/Memory` | `encode_decode`, `decode_injective`, `read_write_same`, `read_write_apart` |
 | `Proofs/Run`, `MacOS/Safe` | One lemma for each kind of instruction in the examples, and the rules for a process |
 | `MacOS/Launch`, `Example/Check` | The assumptions can be met |
@@ -21,6 +21,7 @@ The second command needs the link `x86-model/antt.lib` to `antt/lib`, which `ant
 
 ## Differences from the Lean version
 
+- Floating-point numbers are those of [Rattle's own definition](../../rattle/logic/semantics/ieee) of IEEE 754, `RattleIeee`. `Float` adds what a processor does with their bits and with NaNs. The Lean version has a definition of its own, so the comparison below also tests Rattle's.
 - X and V registers are functions of the register number, not vectors of 32, and `Result` stands for `Except Stop`.
 - Lean evaluates an instruction of a proof with the tactic `run_instr`. Here `Proofs/Run` has a lemma for each kind (`run_movz`, `run_add`, ...), and `unfolding Arm64.Unfold.all` lets `refl` do the rest. A proof about code with other instructions needs more such lemmas.
 - `Safe-at`, `Safe-write` and `Safe-exit` take all their arguments in the open.

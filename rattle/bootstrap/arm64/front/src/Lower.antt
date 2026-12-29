@@ -19,7 +19,9 @@ from RattleArm64.Functions use parameter, spilled_count
 from RattleArm64Front.Draft use
     Draft, Drafted, Routine, block, branch, call, call_pointer, call_routine, divide, exit, loop,
     map_pages, remap_pages, return, run, then, trap, unmap_pages, write_file, ◌⨾◌
+from RattleArm64Front.Floats use float
 from RattleArm64Front.Shorten use all_in_order, division_of, in_order, short, with_results
+from RattleArm64Front.Slots use Slots, keep, result_place, slots_after, slots_size
 from RattleDenotation.Context use Context, concrete
 from RattleDenotation.Denotation use context_of
 from RattleDenotation.Tables use late_method
@@ -69,23 +71,6 @@ or_left_out : Option Draft → Draft
 or_left_out (some it) = it
 or_left_out none = left_out
 
--- ---- The steps in between
-
-record Slots : Type 0 where
-  unused : Word  -- where a result goes that nothing reads
-  old : Word  -- what an atomic operation finds
-  results : Word  -- four words, for a division
-
-slots_after : (depth : ℕ) → Slots
-slots_after depth = record {
-  unused = below (depth + 8);
-  old = below (depth + 16);
-  results = below (depth + 48);
-}
-
-slots_size : ℕ
-slots_size = 64
-
 -- ---- Exits
 
 -- The exits past this many blocks and loops go past one more.
@@ -126,13 +111,6 @@ passed_word : Passed → Word
 passed_word (word_at depth) = load Bits64 (below depth)
 passed_word (address_at depth) = below depth
 passed_word (a_number n) = number (n % 2 ^ 64)
-
--- A home has room for a whole word, unless it is empty.
-result_place : Slots → Home → Word
-result_place slots home = elim (eqb home.size 0) [ true ↦ slots.unused | false ↦ below home.depth ]
-
-keep : Slots → Home → Word → Draft
-keep slots home it = run (store Bits64 (result_place slots home) it)
 
 -- ---- Calls
 
@@ -242,7 +220,7 @@ mod _ (places : Places) (context : Context) (plan : Plan) (slots : Slots) where
 
   special : Rvalue → Home → Option Draft
   special (M.intrinsic name operands) home = intrinsic name operands home
-  special _ _ = none
+  special rvalue home = float context plan places slots rvalue home
 
   simply : Statement → (otherwise_try : Unit {0} → Option Draft) → Draft
   simply statement other = elim (Simple.simple context plan places statement) [

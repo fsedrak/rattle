@@ -198,7 +198,7 @@ mod _ (x y : BitVec 64) where
       ∙ ap (◌== 0 # 64) (addSub_sub x y)
       ∙ no_difference (toNat x) (toNat y) (toNat_lt x) (toNat_lt y)
 
-  top_of : (z : BitVec 64) → Bits.msb z ≡ leb (2 ^ 63) (toNat z)
+  pub top_of : (z : BitVec 64) → Bits.msb z ≡ leb (2 ^ 63) (toNat z)
   unfolding Bits.msb Bits.bit BitVec.getLsbD BitVec.◌>>>◌ BitVec.ofNat toNat
   top_of z = sign_bit (toNat z) (toNat_lt z)
 

@@ -35,6 +35,35 @@ def value : StateM Rng UInt64 := do
   | 8 => return r % 0x100000000
   | _ => return r
 
+/-- The bits of a number for floating-point instructions: a special one, a small whole number or half of
+one, one near 1, one near the ends of the range or of the integers, or any. -/
+def floatValue (f : Format) : StateM Rng UInt64 := do
+  let r := (← next64).toNat
+  let fraction := (← next64).toNat % f.hidden
+  let bias := 2 ^ (f.bits - f.digits - 1) - 1
+  let near (exponent spread : Nat) : Nat := (exponent + r / 2 % spread - spread / 2) * f.hidden
+  let sparse := if r / 1024 % 2 = 0 then fraction else f.hidden - f.hidden / 2 ^ (r / 2048 % 8)
+  let size ← match ← below 12 with
+    | 0 => pure (#[0, 1, f.hidden - 1, f.hidden, f.infinity, f.infinity - 1, f.infinity + 1,
+        f.noNumber, f.noNumber + fraction / 2, f.infinity + 1 + fraction / 2][r / 2 % 10]!)
+    | 1 | 2 => pure (Fp.ofInt f false (r / 2 % 20))
+    | 3 => pure (Fp.div f (Fp.ofInt f false (r / 2 % 40)) (Fp.ofInt f false 2))
+    | 4 => pure (near bias 4 + sparse)
+    | 5 => pure (near bias 60 + sparse)
+    | 6 => pure (near (bias + f.digits) 6 + sparse)
+    | 7 => pure (near (bias + #[31, 32, 63, 64][(← below 4)]!) 4 + sparse)
+    | 8 => pure (r / 2 % 4 * f.hidden + fraction)
+    | 9 => pure (f.infinity - (r / 2 % 4 + 1) * f.hidden + sparse)
+    | 10 => pure (r / 2 % 2 ^ 6)
+    | _ => pure (r / 2 % f.sign)
+  return .ofNat (Fp.withSign f (r % 2 = 1) size)
+
+/-- The format of the numbers that an instruction takes. -/
+def formatIn : Instr → Option Format
+  | .floatUnary ft .. | .floatBinary ft .. | .floatMulAdd ft .. | .floatCompare ft ..
+  | .floatCondCompare ft .. | .floatSelect ft .. | .floatInt _ ft .. => some (formatOf ft)
+  | _ => none
+
 /-- The fixed bits of each class, as in `classify`. SVC and BRK are left out. -/
 def classes : Array (String × UInt64 × UInt64) := #[
   ("adr", 0x1F000000, 0x10000000), ("addSubImm", 0x1F800000, 0x11000000),
@@ -56,7 +85,11 @@ def classes : Array (String × UInt64 × UInt64) := #[
   ("compareSwap", 0x3FA07C00, 0x08A07C00), ("vecImm", 0x9FF80C00, 0x0F000400),
   ("vecLogic", 0x9F20FC00, 0x0E201C00), ("vecCopy", 0x9FE08400, 0x0E000400),
   ("vecToScalar", 0xFFE0FC00, 0x5E000400), ("vecCount", 0xBFFFFC00, 0x0E205800), ("vecAcross", 0x9F3E0C00, 0x0E300800),
-  ("fmovGeneral", 0x7F36FC00, 0x1E260000), ("fmovReg", 0xFF3FFC00, 0x1E204000)]
+  ("fmovGeneral", 0x7F36FC00, 0x1E260000), ("fmovReg", 0xFF3FFC00, 0x1E204000),
+  ("floatUnary", 0xFF207C00, 0x1E204000), ("floatBinary", 0xFF200C00, 0x1E200800),
+  ("floatMulAdd", 0xFF000000, 0x1F000000), ("floatCompare", 0xFF20FC07, 0x1E202000),
+  ("floatCondCompare", 0xFF200C00, 0x1E200400), ("floatSelect", 0xFF200C00, 0x1E200C00),
+  ("floatImm", 0xFF201FE0, 0x1E201000), ("floatInt", 0x7F20FC00, 0x1E200000)]
 
 def codeBase : Nat := 0x10000000000
 def dataBase : Nat := 0x20000000000
@@ -167,7 +200,22 @@ def Case.random (kind : Nat) : StateM Rng Case := do
           old := old ||| (mem.get! (a - window + b)).toUInt64 <<< (8 * .ofNat b)
         x := x.set! rs.toNat old
   let mut v : Array UInt64 := #[]
-  for _ in [0:64] do v := v.push (← value)
+  for _ in [0:64] do
+    v := v.push (← match formatIn i with
+      | some f => floatValue f
+      | none => value)
+  -- Operands that are equal, opposite or next to each other
+  if let some f := formatIn i then
+    let a := v[2 * (word.extractLsb' 5 5).toNat]!.toNat
+    match ← below 12 with
+    | 0 => v := v.set! (2 * (word.extractLsb' 16 5).toNat) (.ofNat a)
+    | 1 => v := v.set! (2 * (word.extractLsb' 16 5).toNat) (.ofNat (Fp.negate f a))
+    | 2 => v := v.set! (2 * (word.extractLsb' 16 5).toNat) (.ofNat (a + 1))
+    | 3 =>
+      -- An addend that takes away nearly all of the product
+      let b := v[2 * (word.extractLsb' 16 5).toNat]!.toNat
+      v := v.set! (2 * (word.extractLsb' 10 5).toNat) (.ofNat (Fp.negate f (Fp.mul f a b)))
+    | _ => pure ()
   return ⟨word, x, (← next64) % 16, v, mem⟩
 
 /-! ## Files -/

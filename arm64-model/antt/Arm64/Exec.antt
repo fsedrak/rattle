@@ -1,17 +1,23 @@
 -- SPDX-License-Identifier: Apache-2.0
 -- What each instruction means. PC still points at the instruction while it runs.
 from Arm64.Bitmask use bitmask, vecImmediate
+use Arm64.Float
 from Arm64.Instr use Instr
 from Arm64.Instr.Instr use
     addSubCarry, addSubExt, addSubImm, addSubReg, adr, atomic, barrier, binary, bitfield, branch,
     branchCond, branchReg, brk, compareBranch, compareSwap, condCompare, condSelect, extract,
-    fmovGeneral, fmovReg, hint, loadAcquirePc, loadLiteral, logicImm, logicReg, memImm12, memImm9,
-    memReg, minMaxImm, moveWide, multiply, ordered, orderedImm9, pair, svc, testBranch, unary,
-    vecAcross, vecCopy, vecCount, vecImm, vecLogic, vecToScalar
+    floatBinary, floatCompare, floatCondCompare, floatImm, floatInt, floatMulAdd, floatSelect,
+    floatUnary, fmovGeneral, fmovReg, hint, loadAcquirePc, loadLiteral, logicImm, logicReg,
+    memImm12, memImm9, memReg, minMaxImm, moveWide, multiply, ordered, orderedImm9, pair, svc,
+    testBranch, unary, vecAcross, vecCopy, vecCount, vecImm, vecLogic, vecToScalar
 from Arm64.Prog use
     Exit, Order, Req, Sem, leave, modifyRegs, plain, pure, regs, request, ◌>>=◌, ◌>>◌
 use Arm64.State
 from Arm64.State use Addr, Flags, Flags-ofBits, Reg
+from RattleIeee.Arithmetic use
+    Rounding, ties_away, ties_even, toward_negative, toward_positive, toward_zero
+from RattleIeee.Bits use nan_bits
+from RattleIeee.Float use Format, binary32, binary64
 use X86.Base.Bits
 from X86.Init use
     BitVec, Bool, Nat, addBits, addNat, divBits, divNat, eqBits, eqBool, eqNat, false, modNat,
@@ -347,6 +353,69 @@ execVecCopy q op imm5 imm4 rn rd =
           else if imm4 == 5 # 4 then (sized q λ width. setReg rd (Bits.sext width (lane n w i)))
           else setReg rd (lane n w i)
 
+-- ## Floating-point numbers
+
+unfoldable pub formatOf : BitVec 2 → Format
+formatOf ftype = if ftype == 1 # 2 then binary64 else binary32
+
+-- The bits of a number in a vector register
+unfoldable pub float : Format → Reg → Sem Nat
+float f r = do x ← vec (Float.bits f) r; pure (Bits.toNat x)
+
+unfoldable pub setFloat : Format → Reg → Nat → Act
+setFloat f r a = setVec r (a # Float.bits f)
+
+unfoldable pub floatUnaryFormat : Format → BitVec 6 → Format
+floatUnaryFormat f opcode =
+    if opcode == 4 # 6 then binary32 else if opcode == 5 # 6 then binary64 else f
+
+unfoldable pub floatUnaryResult : Format → BitVec 6 → Nat → Nat
+floatUnaryResult f opcode a =
+    if opcode == 1 # 6 then Float.size f a
+    else if opcode == 2 # 6 then Float.negate f a
+    else if opcode == 3 # 6 then Float.sqrt f a
+    else if opcode == 4 # 6 then Float.convert f binary32 a
+    else if opcode == 5 # 6 then Float.convert f binary64 a
+    else if opcode == 9 # 6 then Float.toWhole f toward_positive a
+    else if opcode == 10 # 6 then Float.toWhole f toward_negative a
+    else if opcode == 11 # 6 then Float.toWhole f toward_zero a
+    else if opcode == 12 # 6 then Float.toWhole f ties_away a
+    else Float.toWhole f ties_even a
+
+unfoldable pub floatBinaryResult : Format → BitVec 4 → (a b : Nat) → Nat
+floatBinaryResult f opcode a b =
+    if opcode == 0 # 4 then Float.mul f a b
+    else if opcode == 1 # 4 then Float.div f a b
+    else if opcode == 2 # 4 then Float.add f a b
+    else if opcode == 3 # 4 then Float.sub f a b
+    else if opcode == 4 # 4 then Float.greatest f a b
+    else if opcode == 5 # 4 then Float.least f a b
+    else if opcode == 6 # 4 then Float.preferNumber f (Float.greatest f) a b
+    else if opcode == 7 # 4 then Float.preferNumber f (Float.least f) a b
+    else Float.negate f (Float.mul f a b)
+
+-- C and V are set if one is a NaN.
+unfoldable pub floatFlags : Format → (a b : Nat) → Flags
+floatFlags f a b =
+    let none : Bool = nan_bits f a || nan_bits f b in
+    let same : Bool = Float.equal f a b in
+    let under : Bool = Float.less f a b in record { n = under; z = same; c = ! under; v = none }
+
+-- How a conversion to an integer rounds
+unfoldable pub roundingOf : BitVec 2 → BitVec 3 → Rounding
+roundingOf rmode opcode =
+    if Bits.bit opcode 2 then ties_away
+    else if rmode == 0 # 2 then ties_even
+    else if rmode == 1 # 2 then toward_positive
+    else if rmode == 2 # 2 then toward_negative
+    else toward_zero
+
+unfoldable pub floatOfInt : {n : Nat} → Format → (signed : Bool) → BitVec n → Nat
+floatOfInt {n} f signed x =
+    if signed && Bits.msb x
+    then Float.ofInt f true (Bits.toNat (0 # n - x))
+    else Float.ofInt f false (Bits.toNat x)
+
 -- ## Instructions
 
 -- An offset in words, as branches hold it
@@ -556,6 +625,47 @@ execPlain (fmovGeneral sf _ top toVec rn rd) =
         λ n. if toVec == 1 # 1 then (do setVec rd (← reg n rn)) else do setReg rd (← vec n rn)
 execPlain (fmovReg ftype rn rd) =
     if ftype == 1 # 2 then (do setVec rd (← vec 64 rn)) else do setVec rd (← vec 32 rn)
+execPlain (floatUnary ftype opcode rn rd) =
+    let f : Format = formatOf ftype in
+    do setFloat (floatUnaryFormat f opcode) rd (floatUnaryResult f opcode (← float f rn))
+execPlain (floatBinary ftype rm opcode rn rd) =
+    let f : Format = formatOf ftype in
+    do setFloat f rd (floatBinaryResult f opcode (← float f rn) (← float f rm))
+execPlain (floatMulAdd ftype o1 rm o0 ra rn rd) =
+    let f : Format = formatOf ftype in
+    do
+      a ← float f ra
+      n ← float f rn
+      m ← float f rm
+      setFloat f rd (
+          Float.mulAdd f (if o1 == 1 # 1 then Float.negate f a else a)
+            (if o0 != o1 then Float.negate f n else n) m)
+execPlain (floatCompare ftype rm rn _ zero) =
+    let f : Format = formatOf ftype in
+    do x ← float f rn; y ← float f rm; setFlags (floatFlags f x (if zero == 1 # 1 then 0 else y))
+execPlain (floatCondCompare ftype rm cond rn _ nzcv) =
+    let f : Format = formatOf ftype in
+    do
+      x ← float f rn
+      y ← float f rm
+      now ← regs
+      setFlags (if holds cond now.flags then floatFlags f x y else Flags-ofBits nzcv)
+execPlain (floatSelect ftype rm cond rn rd) =
+    let f : Format = formatOf ftype in
+    do
+      x ← float f rn
+      y ← float f rm
+      now ← regs
+      setFloat f rd (if holds cond now.flags then x else y)
+execPlain (floatImm ftype imm rd) =
+    setFloat (formatOf ftype) rd (Float.immediate (formatOf ftype) imm)
+execPlain (floatInt sf ftype rmode opcode rn rd) =
+    let f : Format = formatOf ftype in
+    let signed : Bool = ! (Bits.bit opcode 0) in
+    if Bits.slice opcode 1 2 == 1 # 2
+    then (sized sf λ n. do x ← reg n rn; setFloat f rd (floatOfInt f signed x))
+    else sized sf
+        λ n. do a ← float f rn; setReg rd (Float.toInt f (roundingOf rmode opcode) signed n a # n)
 execPlain _ = leave Exit.stuck
 
 -- Puts the address of the next instruction into X30 if `link`.

@@ -11,8 +11,8 @@ from Rattle.object.types use contents-Contents as Kinds
 from RattleArm64.Functions use Function, Statement
 from RattleArm64.Program use Program, page
 from RattleArm64Front.Draft use
-    Draft, Drafted, block, branch, call, call_pointer, call_routine, exit, loop, return, run, then,
-    trap
+    Draft, Drafted, block, branch, call, call_pointer, call_routine, compute, exit, loop, return,
+    run, then, trap
 from RattleArm64Front.Lower use anywhere, drafted
 from RattleArm64Front.Runtime use
     caller, caller_number, first_index, pages_size, routine_number, runtime, trapped
@@ -146,9 +146,10 @@ mod _ (numbers : Entries) where
         (placed to)
   statement (call_routine routine arguments to) =
       Statement.call (routine_number routine) (map placed arguments) (placed to)
+  statement (compute op arguments to) = Statement.compute op (map placed arguments) (placed to)
   statement (trap _) = trapped
 
-  function : Drafted → Function
+  pub function : Drafted → Function
   function it = record { parameters = it.parameters; size = it.size; body = statement it.body }
 
   -- ---- Data

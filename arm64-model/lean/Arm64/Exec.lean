@@ -2,6 +2,7 @@
 module
 
 public import Arm64.Bitmask
+public import Arm64.Float
 public import Arm64.Instr
 public import Arm64.Prog
 
@@ -286,6 +287,59 @@ def execVecCopy (q op : BitVec 1) (imm5 : BitVec 5) (imm4 : BitVec 4) (rn rd : R
     | 5#4 => sized q fun width => setReg rd ((lane n w i).signExtend width)
     | _ => setReg rd (lane n w i)
 
+/-! ## Floating-point numbers -/
+
+def formatOf (ftype : BitVec 2) : Format := if ftype = 1#2 then .double else .single
+
+/-- The bits of a number in a vector register. -/
+def float (f : Format) (r : Reg) : Sem Nat := do return (← vec f.bits r).toNat
+
+def setFloat (f : Format) (r : Reg) (a : Nat) : Sem Unit := setVec r (.ofNat f.bits a)
+
+def floatUnaryFormat (f : Format) (opcode : BitVec 6) : Format :=
+  if opcode = 4#6 then .single else if opcode = 5#6 then .double else f
+
+def floatUnaryResult (f : Format) (opcode : BitVec 6) (a : Nat) : Nat :=
+  match opcode with
+  | 1#6 => Fp.size f a
+  | 2#6 => Fp.negate f a
+  | 3#6 => Fp.sqrt f a
+  | 4#6 => Fp.convert f .single a
+  | 5#6 => Fp.convert f .double a
+  | 9#6 => Fp.toWhole f .up a
+  | 10#6 => Fp.toWhole f .down a
+  | 11#6 => Fp.toWhole f .towardZero a
+  | 12#6 => Fp.toWhole f .tiesAway a
+  | _ => Fp.toWhole f .tiesEven a
+
+def floatBinaryResult (f : Format) (opcode : BitVec 4) (a b : Nat) : Nat :=
+  match opcode with
+  | 0#4 => Fp.mul f a b
+  | 1#4 => Fp.div f a b
+  | 2#4 => Fp.add f a b
+  | 3#4 => Fp.sub f a b
+  | 4#4 => Fp.greatest f a b
+  | 5#4 => Fp.least f a b
+  | 6#4 => Fp.preferNumber f (Fp.greatest f) a b
+  | 7#4 => Fp.preferNumber f (Fp.least f) a b
+  | _ => Fp.negate f (Fp.mul f a b)
+
+/-- C and V are set if one is a NaN. -/
+def floatFlags (f : Format) (a b : Nat) : Flags :=
+  if Fp.isNaN f a || Fp.isNaN f b then ⟨false, false, true, true⟩
+  else if Fp.equal f a b then ⟨false, true, true, false⟩
+  else if Fp.less f a b then ⟨true, false, false, false⟩
+  else ⟨false, false, true, false⟩
+
+/-- How a conversion to an integer rounds. -/
+def roundingOf (rmode : BitVec 2) (opcode : BitVec 3) : Fp.Rounding :=
+  if opcode.getLsbD 2 then .tiesAway
+  else match rmode with
+    | 0#2 => .tiesEven
+    | 1#2 => .up
+    | 2#2 => .down
+    | _ => .towardZero
+
 /-! ## Instructions -/
 
 /-- `exec` for an instruction that goes on to the next one. -/
@@ -457,6 +511,38 @@ def execPlain : Instr → Sem Unit
       if toVec = 1#1 then setVec rd (← reg n rn) else setReg rd (← vec n rn)
   | .fmovReg ftype rn rd => do
     if ftype = 1#2 then setVec rd (← vec 64 rn) else setVec rd (← vec 32 rn)
+  | .floatUnary ftype opcode rn rd => do
+    let f := formatOf ftype
+    setFloat (floatUnaryFormat f opcode) rd (floatUnaryResult f opcode (← float f rn))
+  | .floatBinary ftype rm opcode rn rd => do
+    let f := formatOf ftype
+    setFloat f rd (floatBinaryResult f opcode (← float f rn) (← float f rm))
+  | .floatMulAdd ftype o1 rm o0 ra rn rd => do
+    let f := formatOf ftype
+    let a ← float f ra
+    let n ← float f rn
+    setFloat f rd (Fp.mulAdd f (if o1 = 1#1 then Fp.negate f a else a)
+      (if o0 ≠ o1 then Fp.negate f n else n) (← float f rm))
+  | .floatCompare ftype rm rn _ zero => do
+    let f := formatOf ftype
+    let y ← if zero = 1#1 then pure 0 else float f rm
+    setFlags (floatFlags f (← float f rn) y)
+  | .floatCondCompare ftype rm cond rn _ nzcv => do
+    let f := formatOf ftype
+    if holds cond (← get).flags then setFlags (floatFlags f (← float f rn) (← float f rm))
+    else setFlags (.ofBits nzcv)
+  | .floatSelect ftype rm cond rn rd => do
+    let f := formatOf ftype
+    setFloat f rd (← float f (if holds cond (← get).flags then rn else rm))
+  | .floatImm ftype imm rd => setFloat (formatOf ftype) rd (Fp.immediate (formatOf ftype) imm)
+  | .floatInt sf ftype rmode opcode rn rd => sized sf fun n => do
+    let f := formatOf ftype
+    let signed := opcode.getLsbD 0 == false
+    if opcode.extractLsb' 1 2 = 1#2 then
+      let x ← reg n rn
+      let negative := signed && x.msb
+      setFloat f rd (Fp.ofInt f negative (if negative then -x else x).toNat)
+    else setReg rd (Fp.toInt f (roundingOf rmode opcode) signed n (← float f rn))
   | .branch .. | .branchCond .. | .compareBranch .. | .testBranch .. | .branchReg .. | .svc _
   | .brk _ => exit .stuck
 

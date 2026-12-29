@@ -1,0 +1,152 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Operations on floating-point numbers, their code, and what they give. A number is passed around as its
+-- bits, in the low half of a word if it has 32.
+
+use Arm64.Float
+from Arm64.Instr use Instr
+from Arm64.Instr.Instr use floatBinary, floatCompare, floatInt, floatMulAdd, floatUnary, fmovGeneral
+from Prim.Native.Nat use ℕ, ◌%◌, ◌-◌, ◌^◌
+from RattleArm64.Code use Code, unless_code
+from RattleIeee.Arithmetic use
+    Rounding, ties_away, ties_even, toward_negative, toward_positive, toward_zero
+from RattleIeee.Float use Format, binary32, binary64
+from X86.Init use BitVec, ◌#◌
+from native.Bool use leb
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from std.List use [], ◌∷◌
+
+pub data Arithmetic : Type 0 where
+  add subtract multiply divide : Arithmetic
+  -- A NaN wins, and -0 is below 0.
+  least greatest : Arithmetic
+
+pub data Comparison : Type 0 where
+  is_equal is_less is_at_most : Comparison
+
+pub data Operation : Type 0 where
+  arithmetic : Arithmetic → Format → Operation
+  compare : Comparison → Format → Operation  -- gives 0 or 1
+  multiply_add : Format → Operation  -- the product of the first two plus the third, rounded once
+  root : Format → Operation
+  whole : Rounding → Format → Operation  -- the nearest whole number in a direction
+  widen narrow : Operation  -- from 32 bits to 64, and back
+  -- Integers have 64 bits. A fraction is dropped, a number out of range gives the nearest integer, and a
+  -- NaN gives 0.
+  from_integer to_integer : (is_signed : Bool) → Format → Operation
+
+-- How many operands it takes
+unfoldable pub arity : Operation → ℕ
+arity (Operation.arithmetic _ _) = 2
+arity (Operation.compare _ _) = 2
+arity (Operation.multiply_add _) = 3
+arity _ = 1
+
+-- ---- Meaning
+
+-- The bits of a number, from a word
+abbrev pub low : Format → ℕ → ℕ
+low f word = word % 2 ^ Float.bits f
+
+unfoldable pub computed : Arithmetic → Format → (a b : ℕ) → ℕ
+computed Arithmetic.add = Float.add
+computed Arithmetic.subtract = Float.sub
+computed Arithmetic.multiply = Float.mul
+computed Arithmetic.divide = Float.div
+computed Arithmetic.least = Float.least
+computed Arithmetic.greatest = Float.greatest
+
+unfoldable pub holds : Comparison → Format → (a b : ℕ) → Bool
+holds Comparison.is_equal f a b = Float.equal f a b
+holds Comparison.is_less f a b = Float.less f a b
+holds Comparison.is_at_most f a b = Float.less f a b || Float.equal f a b
+
+unfoldable pub of_integer : (is_signed : Bool) → Format → ℕ → ℕ
+of_integer is_signed f word =
+    cond (is_signed && leb (2 ^ 63) word) (Float.ofInt f true (2 ^ 64 - word))
+      (Float.ofInt f false word)
+
+-- From the operands, by their number
+unfoldable pub result : Operation → (ℕ → ℕ) → ℕ
+result (Operation.arithmetic op f) given = low f (computed op f (low f (given 0)) (low f (given 1)))
+result (Operation.compare op f) given = cond (holds op f (low f (given 0)) (low f (given 1))) 1 0
+result (Operation.multiply_add f) given =
+    low f (Float.mulAdd f (low f (given 2)) (low f (given 0)) (low f (given 1)))
+result (Operation.root f) given = low f (Float.sqrt f (low f (given 0)))
+result (Operation.whole way f) given = low f (Float.toWhole f way (low f (given 0)))
+result Operation.widen given =
+    low binary64 (Float.convert binary32 binary64 (low binary32 (given 0)))
+result Operation.narrow given =
+    low binary32 (Float.convert binary64 binary32 (low binary64 (given 0)))
+result (Operation.from_integer is_signed f) given = low f (of_integer is_signed f (given 0))
+result (Operation.to_integer is_signed f) given =
+    Float.toInt f toward_zero is_signed 64 (low f (given 0)) % 2 ^ 64
+
+-- ---- Code
+--
+-- The operands are in X0, X1 and X2, and the result goes to X0.
+
+abbrev pub type_of : Format → BitVec 2
+type_of binary32 = 0 # 2
+type_of binary64 = 1 # 2
+
+abbrev pub is_long : Format → BitVec 1
+is_long binary32 = 0 # 1
+is_long binary64 = 1 # 1
+
+-- FMOV from X`k` to V`k`, and from V0 to X0
+abbrev pub enter_float : Format → (k : ℕ) → Instr
+enter_float f k = fmovGeneral (is_long f) (type_of f) (0 # 1) (1 # 1) (k # 5) (k # 5)
+
+abbrev pub leave_float : Format → Instr
+leave_float f = fmovGeneral (is_long f) (type_of f) (0 # 1) (0 # 1) (0 # 5) (0 # 5)
+
+abbrev pub arithmetic_opcode : Arithmetic → BitVec 4
+arithmetic_opcode Arithmetic.multiply = 0 # 4
+arithmetic_opcode Arithmetic.divide = 1 # 4
+arithmetic_opcode Arithmetic.add = 2 # 4
+arithmetic_opcode Arithmetic.subtract = 3 # 4
+arithmetic_opcode Arithmetic.greatest = 4 # 4
+arithmetic_opcode Arithmetic.least = 5 # 4
+
+abbrev pub whole_opcode : Rounding → BitVec 6
+whole_opcode ties_even = 8 # 6
+whole_opcode toward_positive = 9 # 6
+whole_opcode toward_negative = 10 # 6
+whole_opcode toward_zero = 11 # 6
+whole_opcode ties_away = 12 # 6
+
+-- NE, PL and HI, which hold if the comparison doesn't
+abbrev pub unless : Comparison → ℕ
+unless Comparison.is_equal = 1
+unless Comparison.is_less = 5
+unless Comparison.is_at_most = 8
+
+abbrev pub integer_opcode : (is_signed : Bool) → BitVec 3
+integer_opcode true = 0 # 3
+integer_opcode false = 1 # 3
+
+abbrev pub from_integer_opcode : (is_signed : Bool) → BitVec 3
+from_integer_opcode true = 2 # 3
+from_integer_opcode false = 3 # 3
+
+unfoldable pub float_code : Operation → Code
+float_code (Operation.arithmetic op f) = [ enter_float f 0, enter_float f 1,
+    floatBinary (type_of f) (1 # 5) (arithmetic_opcode op) (0 # 5) (0 # 5), leave_float f ]
+float_code (Operation.compare op f) = [ enter_float f 0, enter_float f 1,
+    floatCompare (type_of f) (1 # 5) (0 # 5) (0 # 1) (0 # 1), unless_code (unless op) 0 ]
+float_code (Operation.multiply_add f) = [ enter_float f 0, enter_float f 1, enter_float f 2,
+    floatMulAdd (type_of f) (0 # 1) (1 # 5) (0 # 1) (2 # 5) (0 # 5) (0 # 5), leave_float f ]
+float_code (Operation.root f) =
+    [ enter_float f 0, floatUnary (type_of f) (3 # 6) (0 # 5) (0 # 5), leave_float f ]
+float_code (Operation.whole way f) =
+    [ enter_float f 0, floatUnary (type_of f) (whole_opcode way) (0 # 5) (0 # 5), leave_float f ]
+float_code Operation.widen = [ enter_float binary32 0,
+    floatUnary (type_of binary32) (5 # 6) (0 # 5) (0 # 5), leave_float binary64 ]
+float_code Operation.narrow = [ enter_float binary64 0,
+    floatUnary (type_of binary64) (4 # 6) (0 # 5) (0 # 5), leave_float binary32 ]
+float_code (Operation.from_integer is_signed f) =
+    [ floatInt (1 # 1) (type_of f) (0 # 2) (from_integer_opcode is_signed) (0 # 5) (0 # 5),
+      leave_float f ]
+float_code (Operation.to_integer is_signed f) = [ enter_float f 0,
+    floatInt (1 # 1) (type_of f) (3 # 2) (integer_opcode is_signed) (0 # 5) (0 # 5) ]

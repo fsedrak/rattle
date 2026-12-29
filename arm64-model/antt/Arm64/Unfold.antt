@@ -16,18 +16,28 @@ unfolding X86.Std.BitVec.toNat X86.Std.BitVec.ofNat X86.Std.BitVec.ofInt X86.Std
     Arm64.Bitmask.bitmask Arm64.Bitmask.bitmaskFor Arm64.Bitmask.copies Arm64.Bitmask.vecImmediate
     Arm64.Prog.plain Arm64.Prog.Prog-bind Arm64.Prog.pure Arm64.Prog.◌>>=◌ Arm64.Prog.regs
     Arm64.Prog.modifyRegs Arm64.Prog.leave Arm64.Prog.request Arm64.Encode.encode
-    Arm64.Decode.baseClash Arm64.Decode.memOpValid Arm64.Decode.Instr-valid Arm64.Decode.has
-    Arm64.Decode.classify Arm64.Decode.decode Arm64.Exec.reg Arm64.Exec.regSp Arm64.Exec.setReg
-    Arm64.Exec.setRegSp Arm64.Exec.vec Arm64.Exec.setVec Arm64.Exec.setFlags Arm64.Exec.jumpBy
-    Arm64.Exec.next Arm64.Exec.sized Arm64.Exec.when Arm64.Exec.addWithCarry Arm64.Exec.addSub
-    Arm64.Exec.logicFlags Arm64.Exec.rotateRight Arm64.Exec.shiftBy Arm64.Exec.extend
-    Arm64.Exec.logic Arm64.Exec.minMax Arm64.Exec.holds Arm64.Exec.reversePieces
-    Arm64.Exec.reverseBytesIn Arm64.Exec.leadingZeros Arm64.Exec.trailingZeros
-    Arm64.Exec.unaryResult Arm64.Exec.sdiv Arm64.Exec.binaryResult Arm64.Exec.longMultiply
-    Arm64.Exec.moveBits Arm64.Exec.untagged Arm64.Exec.base Arm64.Exec.together Arm64.Exec.loadAt
-    Arm64.Exec.storeAt Arm64.Exec.Access-isPrefetch Arm64.Exec.transfer Arm64.Exec.accessOf
-    Arm64.Exec.writeback Arm64.Exec.atomicResult Arm64.Exec.half Arm64.Exec.vecLogicResult
-    Arm64.Exec.setLane Arm64.Exec.dup Arm64.Exec.sumLanes Arm64.Exec.laneOf Arm64.Exec.execVecCopy
+    Arm64.Decode.baseClash Arm64.Decode.memOpValid Arm64.Decode.hasFormat Arm64.Decode.Instr-valid
+    Arm64.Decode.has Arm64.Decode.classify Arm64.Decode.decode Arm64.Float.negative Arm64.Float.size
+    Arm64.Float.withSign Arm64.Float.negate Arm64.Float.isInfinite Arm64.Float.isZero
+    Arm64.Float.noNumber Arm64.Float.isSignaling Arm64.Float.quieten Arm64.Float.orNaN
+    Arm64.Float.orEitherNaN Arm64.Float.orAnyNaN Arm64.Float.onBits Arm64.Float.add Arm64.Float.sub
+    Arm64.Float.mul Arm64.Float.div Arm64.Float.mulAdd Arm64.Float.sqrt Arm64.Float.less
+    Arm64.Float.equal Arm64.Float.ordered Arm64.Float.least Arm64.Float.greatest
+    Arm64.Float.preferNumber Arm64.Float.toWhole Arm64.Float.convert Arm64.Float.ofInt
+    Arm64.Float.wholeOf Arm64.Float.to_unsigned Arm64.Float.ofSigned Arm64.Float.toInt
+    Arm64.Float.immediate Arm64.Exec.reg Arm64.Exec.regSp Arm64.Exec.setReg Arm64.Exec.setRegSp
+    Arm64.Exec.vec Arm64.Exec.setVec Arm64.Exec.setFlags Arm64.Exec.jumpBy Arm64.Exec.next
+    Arm64.Exec.sized Arm64.Exec.when Arm64.Exec.addWithCarry Arm64.Exec.addSub Arm64.Exec.logicFlags
+    Arm64.Exec.rotateRight Arm64.Exec.shiftBy Arm64.Exec.extend Arm64.Exec.logic Arm64.Exec.minMax
+    Arm64.Exec.holds Arm64.Exec.reversePieces Arm64.Exec.reverseBytesIn Arm64.Exec.leadingZeros
+    Arm64.Exec.trailingZeros Arm64.Exec.unaryResult Arm64.Exec.sdiv Arm64.Exec.binaryResult
+    Arm64.Exec.longMultiply Arm64.Exec.moveBits Arm64.Exec.untagged Arm64.Exec.base
+    Arm64.Exec.together Arm64.Exec.loadAt Arm64.Exec.storeAt Arm64.Exec.Access-isPrefetch
+    Arm64.Exec.transfer Arm64.Exec.accessOf Arm64.Exec.writeback Arm64.Exec.atomicResult
+    Arm64.Exec.half Arm64.Exec.vecLogicResult Arm64.Exec.setLane Arm64.Exec.dup Arm64.Exec.sumLanes
+    Arm64.Exec.laneOf Arm64.Exec.execVecCopy Arm64.Exec.formatOf Arm64.Exec.float
+    Arm64.Exec.setFloat Arm64.Exec.floatUnaryFormat Arm64.Exec.floatUnaryResult
+    Arm64.Exec.floatBinaryResult Arm64.Exec.floatFlags Arm64.Exec.roundingOf Arm64.Exec.floatOfInt
     Arm64.Exec.words Arm64.Exec.execPlain Arm64.Exec.setLink Arm64.Exec.exec Arm64.Machine.Prog-run
     Arm64.Machine.Result-map Arm64.Machine.run Arm64.Machine.runWord Arm64.Machine.step
     Arm64.Machine.runFor Arm64.MacOS.MachO.number Arm64.MacOS.MachO.u32 Arm64.MacOS.MachO.u64

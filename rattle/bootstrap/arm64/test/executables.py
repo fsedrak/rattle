@@ -84,7 +84,11 @@ from Arm64.MacOS.Process use Event
 from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
 from Rattle.assembler.specs.Instructions use Bits16, Bits32, Bits64, Bits8
 from RattleArm64.Evaluate use Outcome, evaluate, simple_host
+from RattleArm64.Floats use Arithmetic, Comparison, Operation
 from RattleArm64.Functions use Function, Statement, spilled_count
+from RattleIeee.Arithmetic use
+    ties_away, ties_even, toward_negative, toward_positive, toward_zero
+from RattleIeee.Float use binary32, binary64
 from RattleArm64.Meaning use Bytes, World, entered
 from RattleArm64.Program use Program, data_start, file, pieces
 from RattleArm64.Theorem.Programs use world_of

@@ -4,9 +4,10 @@ from Arm64.Instr use Instr
 from Arm64.Instr.Instr use
     addSubCarry, addSubExt, addSubImm, addSubReg, adr, atomic, barrier, binary, bitfield, branch,
     branchCond, branchReg, brk, compareBranch, compareSwap, condCompare, condSelect, extract,
-    fmovGeneral, fmovReg, hint, loadAcquirePc, loadLiteral, logicImm, logicReg, memImm12, memImm9,
-    memReg, minMaxImm, moveWide, multiply, ordered, orderedImm9, pair, svc, testBranch, unary,
-    vecAcross, vecCopy, vecCount, vecImm, vecLogic, vecToScalar
+    floatBinary, floatCompare, floatCondCompare, floatImm, floatInt, floatMulAdd, floatSelect,
+    floatUnary, fmovGeneral, fmovReg, hint, loadAcquirePc, loadLiteral, logicImm, logicReg,
+    memImm12, memImm9, memReg, minMaxImm, moveWide, multiply, ordered, orderedImm9, pair, svc,
+    testBranch, unary, vecAcross, vecCopy, vecCount, vecImm, vecLogic, vecToScalar
 from X86.Init use BitVec, addNat, ◌#◌, ◌+++◌
 
 unfoldable pub encode : Instr → BitVec 32
@@ -82,3 +83,17 @@ encode (vecAcross q u sz o rn rd) =
 encode (fmovGeneral sf ft top toV rn rd) =
     sf +++ 0b0011110 # 7 +++ ft +++ 0b10 # 2 +++ top +++ 0b11 # 2 +++ toV +++ 0 # 6 +++ rn +++ rd
 encode (fmovReg ft rn rd) = 0b00011110 # 8 +++ ft +++ 0b100000010000 # 12 +++ rn +++ rd
+encode (floatUnary ft o rn rd) = 0b00011110 # 8 +++ ft +++ 1 # 1 +++ o +++ 0b10000 # 5 +++ rn +++ rd
+encode (floatBinary ft rm o rn rd) =
+    0b00011110 # 8 +++ ft +++ 1 # 1 +++ rm +++ o +++ 0b10 # 2 +++ rn +++ rd
+encode (floatMulAdd ft o1 rm o0 ra rn rd) =
+    0b00011111 # 8 +++ ft +++ o1 +++ rm +++ o0 +++ ra +++ rn +++ rd
+encode (floatCompare ft rm rn e z) =
+    0b00011110 # 8 +++ ft +++ 1 # 1 +++ rm +++ 0b001000 # 6 +++ rn +++ e +++ z +++ 0 # 3
+encode (floatCondCompare ft rm c rn e f) =
+    0b00011110 # 8 +++ ft +++ 1 # 1 +++ rm +++ c +++ 0b01 # 2 +++ rn +++ e +++ f
+encode (floatSelect ft rm c rn rd) =
+    0b00011110 # 8 +++ ft +++ 1 # 1 +++ rm +++ c +++ 0b11 # 2 +++ rn +++ rd
+encode (floatImm ft i rd) = 0b00011110 # 8 +++ ft +++ 1 # 1 +++ i +++ 0b10000000 # 8 +++ rd
+encode (floatInt sf ft m o rn rd) =
+    sf +++ 0b0011110 # 7 +++ ft +++ 1 # 1 +++ m +++ o +++ 0 # 6 +++ rn +++ rd

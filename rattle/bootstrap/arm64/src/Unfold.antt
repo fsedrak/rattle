@@ -11,7 +11,8 @@ unfolding Arm64.Unfold.all RattleArm64.Code.put_part RattleArm64.Code.put_number
     RattleArm64.Code.fill_step RattleArm64.Code.fills RattleArm64.Code.spreads
     RattleArm64.Code.skip_step RattleArm64.Code.sign_code RattleArm64.Code.compare_step
     RattleArm64.Code.compares_bytes RattleArm64.Code.word_code RattleArm64.Code.compiles
-    RattleArm64.Code.command_code RattleArm64.Code.command_compiles RattleArm64.Functions.registered
+    RattleArm64.Code.command_code RattleArm64.Code.command_compiles RattleArm64.Floats.arity
+    RattleArm64.Floats.float_code RattleArm64.Functions.registered
     RattleArm64.Functions.after_registers RattleArm64.Functions.leave_on_stack
     RattleArm64.Functions.spilled_count RattleArm64.Functions.parameter RattleArm64.Functions.spills
     RattleArm64.Functions.room_code RattleArm64.Functions.link_code RattleArm64.Functions.enter_code

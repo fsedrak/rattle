@@ -5,6 +5,7 @@
 from Arm64.MacOS.Process use Event, Status
 from Prim.Native.Nat use suc, zero, ℕ, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
 from Rattle.assembler.specs.Machine use stored
+from RattleArm64.Floats use result
 from RattleArm64.Functions use
     Function, Statement, after_registers, leave_on_stack, register_arguments, registered,
     spilled_count
@@ -108,6 +109,9 @@ mod _ (world : World) (host : Host) (link : ℕ) where
       Outcome.onward
         (out ++ [ written_to (is file) (is address) (host.sent (is file) (is size)) bytes ])
         (stored 8 (is to) (host.answer (is file) (is size)) bytes)
+  evaluate (suc fuel) here (Statement.compute op arguments to) out bytes = Outcome.onward out (
+      stored 8 (value (frame_at world here.pointer) bytes to)
+        (result op (given_by world here.pointer bytes arguments)) bytes)
 
 -- ---- It agrees with `Meaning`
 
@@ -224,6 +228,7 @@ mod _ (stops : Status → List Event → Type 0) where
           λ out' now it. evaluates fuel (next out' now it)
     evaluates (suc fuel) (Runs.exit done) = done
     evaluates (suc fuel) (Runs.return can done) = done
+    evaluates (suc fuel) (Runs.compute can can_store writable done) = done
     evaluates (suc fuel) {here = here} {wanted = wanted}
           (Runs.write {file = file} {address = address} {size = size} {to = to} {out = out}
             {bytes = bytes} from count may from_is count_is can few low readable rest) =

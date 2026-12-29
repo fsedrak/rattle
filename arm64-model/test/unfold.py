@@ -10,7 +10,7 @@ bits = """BitVec.toNat BitVec.ofNat BitVec.ofInt BitVec.allOnes BitVec.add BitVe
 base = """ofBool allOnes bit msb toInt ofInt ult ule slt sle sshiftRight zext sext slice field lane
   ofList ofLanes""".split()
 names = ["X86.Std." + n for n in bits] + ["X86.Base.Bits." + n for n in base]
-for module in ["State", "Bitmask", "Prog", "Encode", "Decode", "Exec", "Machine", "MacOS/MachO",
+for module in ["State", "Bitmask", "Prog", "Encode", "Decode", "Float", "Exec", "Machine", "MacOS/MachO",
                "MacOS/Process", "Compare"]:
     path = os.path.join(root, module + ".antt")
     if os.path.exists(path):

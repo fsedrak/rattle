@@ -4,6 +4,7 @@ pub mod Bitmask
 pub mod Prog
 pub mod Instr
 pub mod Encode
+pub mod Float
 pub mod Decode
 pub mod Exec
 pub mod Machine

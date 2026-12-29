@@ -1,0 +1,38 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Short names for writing the functions of `Runtime.antt` and `FloatRoutines.antt`
+
+from Prim.Native.Nat use ℕ
+from Rattle.assembler.specs.Instructions use Bits64
+from RattleArm64.Functions use Function, Statement
+use RattleMini.Words as Words
+from RattleMini.Words use Word, below, binary, load, number, store
+
+pub at : (depth : ℕ) → Word
+at depth = load Bits64 (below depth)
+
+pub set : (depth : ℕ) → Word → Statement
+set depth it = Statement.run (store Bits64 (below depth) it)
+
+infixl 60 ◌plus◌ ◌minus◌
+pub ◌plus◌ : Word → Word → Word
+a plus b = binary Words.add a b
+
+pub ◌minus◌ : Word → Word → Word
+a minus b = binary Words.subtract a b
+
+infixr 10 ◌⨟◌
+pub ◌⨟◌ : Statement → Statement → Statement
+a ⨟ b = Statement.then a b
+
+pub nothing : Statement
+nothing = Statement.run Words.skip
+
+pub when : Word → Statement → Statement
+when test it = Statement.branch test it nothing
+
+pub give : ℕ → Statement
+give n = Statement.return (number n)
+
+pub function : (parameters size : ℕ) → Statement → Function
+function parameters size body = record { parameters = parameters; size = size; body = body }
