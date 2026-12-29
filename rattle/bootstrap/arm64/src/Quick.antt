@@ -1,0 +1,304 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The same code as in `Functions` and `Program`, computed once. There each jump asks for the length of code
+-- that is made again to be measured, which takes too long for functions with many nested statements.
+--
+-- `quick_pieces_same` proves that nothing else differs.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌/◌, ◌<◌, ◌^◌
+from RattleArm64.Assembly use survives, words
+from RattleArm64.Code use Code, compiles, jump, jump_back, jump_if_zero, reach, word_code
+from RattleArm64.Functions use
+    Function, Statement, are_laid, enter_code, far, function_code, function_compiles, lay, sizes,
+    spilled_count, start_of, statement_code, statement_compiles, sum_of
+from RattleArm64.Program use
+    Program, code_start, data_in_file, data_size, data_start, functions_code, header, header_of,
+    links, page, paged, pieces, places_of, program_code, signature_size, signature_start,
+    start_code, starts_well, text_size
+from RattleArm64.Proofs.Scene use length-append
+from RattleMini.Item use Places, static_item
+from X86.Init use BitVec, addNat, ◌+◌
+from X86.Std.BitVec use toNat
+use X86.Std.List
+from X86.Std.List use length
+from native.Bool use eqb, eqb-eq-false_iff, eqb-eq-true_iff, leb, ltb, ltb-eq-true_iff
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Option use Option, none
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+pub record Made : Type 0 where
+  pub code : Code
+  pub size : ℕ
+  pub compiles : Bool
+
+abbrev measured : Code → Bool → Made
+measured code ok = record { code = code; size = length code; compiles = ok }
+
+made_same : {code : Code} {n : ℕ} {ok : Bool}
+    → length code ≡ n
+    → record { code = code; size = n; compiles = ok } ≡ measured code ok
+made_same {code = code} {ok = ok} same =
+    ap (λ n. record { code = code; size = n; compiles = ok }) (sym same)
+
+mod _ (places : Places) (starts : ℕ → ℕ) (count size stop : ℕ) where
+  unfoldable pub quick : Statement → (exits : List ℕ) (later : ℕ) → Made
+  quick (Statement.then a b) exits later =
+      let second = quick b exits later in
+      let first = quick a exits (later + second.size) in
+      record {
+        code = first.code ++ second.code;
+        size = first.size + second.size;
+        compiles = first.compiles && second.compiles;
+      }
+  quick (Statement.branch test a b) exits later =
+      let second = quick b exits later in
+      let first = quick a exits (later + suc second.size) in
+      let asks = word_code places test 0 in
+      record {
+        code =
+            asks
+            ++ (jump_if_zero 0 (suc first.size) ∷ (first.code ++ (jump second.size ∷ second.code)));
+        size = length asks + suc (first.size + suc second.size);
+        compiles =
+            compiles places test 0
+            && (first.compiles
+                && (second.compiles && (ltb first.size reach && ltb second.size reach)));
+      }
+  quick (Statement.block a) exits later = quick a (later ∷ exits) later
+  quick (Statement.loop a) exits later =
+      let inner = quick a (later ∷ exits) (suc later) in
+      record {
+        code = inner.code ++ [ jump_back inner.size ];
+        size = inner.size + 1;
+        compiles = inner.compiles && (ltb 0 inner.size && ltb inner.size far);
+      }
+  quick other exits later =
+      measured (statement_code places starts count size stop other exits later)
+        (statement_compiles places starts count size stop other exits later)
+
+  slow : Statement → (exits : List ℕ) (later : ℕ) → Made
+  slow it exits later =
+      measured (statement_code places starts count size stop it exits later)
+        (statement_compiles places starts count size stop it exits later)
+
+  abbrev slow_code : Statement → (exits : List ℕ) (later : ℕ) → Code
+  slow_code = statement_code places starts count size stop
+
+  quick_same :
+      (it : Statement) (exits : List ℕ) (later : ℕ) → quick it exits later ≡ slow it exits later
+  unfolding quick slow statement_code statement_compiles RattleArm64.Code.either
+  quick_same (Statement.then a b) exits later = rw (quick_same b exits later) (
+      rw (quick_same a exits (later + length (slow_code b exits later))) (
+        made_same (
+          length-append (slow_code a exits (later + length (slow_code b exits later)))
+            (slow_code b exits later))))
+  quick_same (Statement.branch test a b) exits later = rw (quick_same b exits later) (
+      rw (quick_same a exits (later + suc (length (slow_code b exits later)))) (
+        made_same (
+          length-append (word_code places test 0) _
+          ∙ ap (λ n. length (word_code places test 0) + suc n)
+              (length-append (slow_code a exits (later + suc (length (slow_code b exits later))))
+                _))))
+  quick_same (Statement.block a) exits later = quick_same a (later ∷ exits) later
+  quick_same (Statement.loop a) exits later =
+      rw (quick_same a (later ∷ exits) (suc later))
+        (made_same (length-append (slow_code a (later ∷ exits) (suc later)) _))
+  quick_same (Statement.run _) _ _ = refl
+  quick_same (Statement.exit _) _ _ = refl
+  quick_same (Statement.call _ _ _) _ _ = refl
+  quick_same (Statement.return _) _ _ = refl
+  quick_same (Statement.write _ _ _ _) _ _ = refl
+
+-- ---- Functions
+
+mod _ (places : Places) (starts : ℕ → ℕ) (count : ℕ) where
+  unfoldable pub quick_function : Function → (stop : ℕ) → Made
+  quick_function f stop =
+      let body = quick places starts count f.size stop f.body [] 0 in
+      let enter = enter_code f.size f.parameters in
+      record {
+        code = enter ++ body.code;
+        size = length enter + body.size;
+        compiles =
+            eqb (f.size % 16) 0
+            && (ltb f.size (2 ^ 30)
+                && (leb (8 * spilled_count f.parameters) f.size && body.compiles));
+      }
+
+  quick_function_same : (f : Function) (stop : ℕ)
+      → quick_function f stop
+        ≡ measured
+            (function_code places starts count f stop)
+            (function_compiles places starts count f stop)
+  unfolding quick_function function_code function_compiles enter_code slow statement_code
+  quick_function_same f stop =
+      rw (quick_same places starts count f.size stop f.body [] 0)
+        (made_same (length-append (enter_code f.size f.parameters) _))
+
+  unfoldable pub quick_lay : List Function → (k : ℕ) → Made
+  quick_lay [] k = record { code = []; size = 0; compiles = true }
+  quick_lay (f ∷ rest) k =
+      let first = quick_function f (starts (suc k)) in
+      let others = quick_lay rest (suc k) in
+      record {
+        code = first.code ++ others.code;
+        size = first.size + others.size;
+        compiles =
+            eqb (starts k + first.size) (starts (suc k)) && (first.compiles && others.compiles);
+      }
+
+  quick_lay_same : (functions : List Function) (k : ℕ)
+      → quick_lay functions k
+        ≡ measured (lay places starts count functions k) (are_laid places starts count functions k)
+  unfolding quick_lay lay are_laid
+  quick_lay_same [] k = refl
+  quick_lay_same (f ∷ rest) k = rw (quick_function_same f (starts (suc k))) (
+      rw (quick_lay_same rest (suc k))
+        (made_same (length-append (function_code places starts count f (starts (suc k))) _)))
+
+unfoldable pub quick_sizes : Places → List Function → List ℕ
+quick_sizes places functions =
+    let count = length functions in
+    map (λ f. (quick_function places (λ _. 0) count f 0).size) functions
+
+quick_sizes_same : (places : Places) (functions : List Function)
+    → quick_sizes places functions ≡ sizes places functions
+unfolding quick_sizes sizes
+quick_sizes_same places functions = each functions
+  where
+    each : (some : List Function)
+        → map (λ f. (quick_function places (λ _. 0) (length functions) f 0).size) some
+          ≡ map (λ f. length (function_code places (λ _. 0) (length functions) f 0)) some
+    each [] = refl
+    each (f ∷ rest) =
+        rw (ap (λ m. m.size) (quick_function_same places (λ _. 0) (length functions) f 0))
+          (rw (each rest) refl)
+
+-- ---- Numbers that are looked up often
+
+mod _ {A : Type 0} where
+  data Tree : Type 0 where
+    tip : A → Tree
+    fork : Tree → Tree → Tree
+
+  grow : (depth : ℕ) → (ℕ → A) → Tree
+  grow zero f = tip (f 0)
+  grow (suc depth) f = fork (grow depth λ i. f (2 * i)) (grow depth λ i. f (2 * i + 1))
+
+  seek : Tree → ℕ → A
+  seek (tip n) _ = n
+  seek (fork evens odds) i = cond (eqb (i % 2) 0) (seek evens (i / 2)) (seek odds (i / 2))
+
+  -- The same function, which remembers what it gives for the numbers below `2 ^ depth`
+  kept : (depth : ℕ) → (ℕ → A) → ℕ → A
+  kept depth f = let tree = grow depth f in λ i. cond (ltb i (2 ^ depth)) (seek tree i) (f i)
+
+  seek_grow : (depth : ℕ) (f : ℕ → A) (i : ℕ) → i < 2 ^ depth → seek (grow depth f) i ≡ f i
+  unfolding seek grow
+  seek_grow zero f i small = ap f (omega small)
+  seek_grow (suc depth) f i small =
+      by_half (eqb (i % 2) 0) refl (seek_grow depth (λ k. f (2 * k)) (i / 2) (omega small))
+        (seek_grow depth (λ k. f (2 * k + 1)) (i / 2) (omega small))
+    where
+      by_half : (is_even : Bool)
+          → eqb (i % 2) 0 ≡ is_even
+          → seek (grow depth λ k. f (2 * k)) (i / 2) ≡ f (2 * (i / 2))
+          → seek (grow depth λ k. f (2 * k + 1)) (i / 2) ≡ f (2 * (i / 2) + 1)
+          → cond is_even
+              (seek (grow depth λ k. f (2 * k)) (i / 2))
+              (seek (grow depth λ k. f (2 * k + 1)) (i / 2))
+            ≡ f i
+      by_half true e even _ = even ∙ ap f (omega ((eqb-eq-true_iff (i % 2) 0).0 e))
+      by_half false e _ odd = odd ∙ ap f (omega ((eqb-eq-false_iff (i % 2) 0).0 e))
+
+  kept_same : (depth : ℕ) (f : ℕ → A) → kept depth f ≡ f
+  unfolding kept
+  kept_same depth f j i = here (ltb i (2 ^ depth)) refl j
+    where
+      here : (is_small : Bool)
+          → ltb i (2 ^ depth) ≡ is_small
+          → cond is_small (seek (grow depth f) i) (f i) ≡ f i
+      here true e = seek_grow depth f i ((ltb-eq-true_iff i (2 ^ depth)).0 e)
+      here false _ = refl
+
+abbrev by_index : (ℕ → Option ℕ) → Places
+by_index f (static_item i) = f i
+by_index _ _ = none
+
+table_depth : ℕ
+table_depth = 13
+
+-- ---- Programs
+
+-- `links` and `pieces`, from the code of the functions and whether they are laid as they should be
+abbrev pieces_of : Program → Made → List ℕ
+pieces_of program made =
+    let numbers_of : List (BitVec 8) → List ℕ = map toNat in
+    let all : Code = made.code ++ start_code made.size in
+    let code : List ℕ = map toNat (words all) in
+    let count = length all in
+    let text = paged (code_start + 4 * count) in
+    let in_file = paged (length program.initial) in
+    let link = text + in_file in
+    let signature = (20 + 88 + 8 + 32 * ((link + 4095) / 4096) + 15) / 16 * 16 in
+    let head =
+      header_of text in_file (paged program.size) link signature (code_start + 4 * made.size) in
+    let is_good =
+      starts_well program.functions
+      && (made.compiles
+          && (List.all all survives
+              && (leb (code_start + 4 * count + page) data_start
+                  && (leb (length program.initial) program.size
+                      && (leb program.size (2 ^ 30)
+                          && List.all program.statics λ offset. ltb offset (2 ^ 30)))))) in
+    cond is_good 1 0
+    ∷ (text
+        ∷ (link
+            ∷ (signature
+                ∷ (length head
+                    ∷ (length code ∷ (numbers_of head ++ (code ++ numbers_of program.initial)))))))
+
+pub quick_made : Program → Made
+quick_made program =
+    let count = length program.functions in
+    let places = by_index (kept table_depth λ i. places_of program (static_item i)) in
+    let starts = kept table_depth (sum_of (quick_sizes places program.functions)) in
+    quick_lay places starts count program.functions 0
+
+-- The program's own places, and its functions' own starts
+places_kept : (program : Program)
+    → by_index (kept table_depth λ i. places_of program (static_item i)) ≡ places_of program
+places_kept program j (static_item i) =
+    kept_same table_depth (λ k. places_of program (static_item k)) j i
+places_kept program j _ = none
+
+quick_made_same : (program : Program)
+    → quick_made program
+      ≡ measured (functions_code program) (
+          are_laid
+            (places_of program)
+            (start_of (places_of program) program.functions)
+            (length program.functions)
+            program.functions 0)
+unfolding quick_made functions_code start_of
+quick_made_same program =
+    let count = length program.functions in
+    let own : Places = places_of program in
+    ap
+      (λ places.
+        quick_lay places (kept table_depth (sum_of (quick_sizes places program.functions))) count
+          program.functions 0)
+      (places_kept program)
+    ∙ (ap (λ starts. quick_lay own starts count program.functions 0)
+          (kept_same table_depth (sum_of (quick_sizes own program.functions))
+            ∙ ap sum_of (quick_sizes_same own program.functions))
+        ∙ quick_lay_same own (start_of own program.functions) count program.functions 0)
+
+pub quick_pieces : Program → List ℕ
+quick_pieces program = pieces_of program (quick_made program)
+
+quick_pieces_same : (program : Program) → quick_pieces program ≡ pieces program
+unfolding quick_pieces pieces links program_code functions_code text_size signature_start
+    signature_size data_in_file data_size header start_of
+quick_pieces_same program = ap (pieces_of program) (quick_made_same program)

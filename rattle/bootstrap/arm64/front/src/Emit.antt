@@ -1,0 +1,115 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the driver needs to know of each item to make `Hints`, as lines of text.
+--
+--   function HASH PARAMETERS LEFT_OUT   and then `needs ITEM` for each item that it names
+--   filled HASH, empty HASH             the same for data
+--   calls ARGUMENTS                     a call through a pointer
+--   missing                             the program has no such item
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌
+from Prim.Native.String use String
+from RattleArm64Front.Draft use
+    Draft, block, branch, call, call_pointer, call_routine, loop, return, run, then, trap
+from RattleArm64Front.Link use datum_for, function_for
+from RattleLanguage.Options use all
+from RattleMini.Chunks use Datum, is_zero, needs_in
+from RattleMini.Item use Item, function_item
+from RattleMini.Linker.Directory use hash
+from RattleMini.Source use Source
+from RattleMini.Survey use decimal, item_text
+use RattleMini.Words
+from RattleMini.Words use Command, Word, address_of, binary, load
+from native.List use drop, length, take
+from std.Bool use false, true
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+
+abbrev Text : Type 0
+Text = List String → List String
+
+line : (kind : String) → List String → Text
+line kind [] rest = kind ∷ ("\n" ∷ rest)
+line kind (word ∷ words) rest = kind ∷ (" " ∷ line word words rest)
+
+needs : Item → Text
+needs item = line "needs" [ item_text item ]
+
+in_word : Word → Text
+in_word (address_of item) rest = needs item rest
+in_word (load _ a) rest = in_word a rest
+in_word (RattleMini.Words.unary _ a) rest = in_word a rest
+in_word (binary _ a b) rest = in_word a (in_word b rest)
+in_word (RattleMini.Words.choose test a b) rest = in_word test (in_word a (in_word b rest))
+in_word (RattleMini.Words.compare_bytes a b count) rest = in_word a (in_word b (in_word count rest))
+in_word _ rest = rest
+
+in_words : List Word → Text
+in_words [] rest = rest
+in_words (a ∷ others) rest = in_word a (in_words others rest)
+
+in_command : Command → Text
+in_command RattleMini.Words.skip rest = rest
+in_command (RattleMini.Words.then a b) rest = in_command a (in_command b rest)
+in_command (RattleMini.Words.branch test a b) rest = in_word test (in_command a (in_command b rest))
+in_command (RattleMini.Words.store _ to a) rest = in_words [ to, a ] rest
+in_command (RattleMini.Words.store_long to a b) rest = in_words [ to, a, b ] rest
+in_command (RattleMini.Words.copy _ to from) rest = in_words [ to, from ] rest
+in_command (RattleMini.Words.move_bytes to from count) rest = in_words [ to, from, count ] rest
+in_command (RattleMini.Words.fill_bytes to byte count) rest = in_words [ to, byte, count ] rest
+in_command (RattleMini.Words.spread to _ _) rest = in_word to rest
+
+in_draft : Draft → Text
+in_draft (run it) rest = in_command it rest
+in_draft (then a b) rest = in_draft a (in_draft b rest)
+in_draft (branch test a b) rest = in_word test (in_draft a (in_draft b rest))
+in_draft (block a) rest = in_draft a rest
+in_draft (loop a) rest = in_draft a rest
+in_draft (return a) rest = in_word a rest
+in_draft (call it arguments to) rest =
+    needs (function_item it) (in_words arguments (in_word to rest))
+in_draft (call_pointer function arguments to) rest =
+    line "calls" [ decimal (length arguments) ]
+      (in_word function (in_words arguments (in_word to rest)))
+in_draft (call_routine _ arguments to) rest = in_words arguments (in_word to rest)
+in_draft _ rest = rest
+
+left_out : Draft → ℕ
+left_out (then a b) = left_out a + left_out b
+left_out (branch _ a b) = left_out a + left_out b
+left_out (block a) = left_out a
+left_out (loop a) = left_out a
+left_out (trap true) = 1
+left_out _ = 0
+
+all_needs : List Item → Text
+all_needs [] rest = rest
+all_needs (it ∷ others) rest = needs it (all_needs others rest)
+
+of_datum : Item → Option Datum → Text
+of_datum _ none = line "missing" []
+of_datum item (some it) =
+    let kind : String = elim (all is_zero it.chunks) [ true ↦ "empty" | false ↦ "filled" ] in
+    λ rest. line kind [ decimal (hash item) ] (all_needs (needs_in it.chunks) rest)
+
+mod _ (source : Source) where
+  one : Item → Text
+  one (function_item it) = elim (function_for source it) [
+    | some f ↦ λ rest.
+        line "function"
+          [ decimal (hash (function_item it)), decimal f.parameters, decimal (left_out f.body) ]
+          (in_draft f.body rest)
+    | none ↦ line "missing" []
+  ]
+  one item = of_datum item (datum_for source item)
+
+  -- Each item's lines, and then an empty one
+  pub emit : List Item → List String
+  emit [] = []
+  emit (first ∷ rest) = one first ("\n" ∷ emit rest)
+
+-- AnTT can't print a list that is very long, but it can print one of many lists.
+pub rows : (fuel : ℕ) → List ℕ → List (List ℕ)
+rows zero _ = []
+rows (suc fuel) [] = []
+rows (suc fuel) all = take 1000 all ∷ rows fuel (drop 1000 all)

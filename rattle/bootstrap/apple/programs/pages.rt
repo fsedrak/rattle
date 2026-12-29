@@ -1,0 +1,45 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//= 60000300000 60000300000 0
+//= returns 0
+
+// Blocks that are too large for the heap have pages of their own. Two that grow by turns can't both stay
+// where they are, and new pages are zeros even where others were.
+
+#![dialect(Rust)]
+
+fn dirty(size: usize) -> Vec<u8> {
+    let mut block = Vec::zeroed(size);
+    for at in 0..size / 4096 {
+        block[at * 4096] = 7;
+    }
+    block
+}
+
+pub fn main() -> u8 {
+    let mut first: Vec<u64> = Vec::new();
+    let mut second: Vec<u64> = Vec::new();
+    for it in 1..=200_000u64 {
+        first.push(it);
+        second.push(it * 2);
+    }
+    let mut sums = (0u64, 0u64);
+    for at in 0..first.len() {
+        sums.0 += first[at] * 3;
+        sums.1 += second[at] + first[at];
+    }
+    let mut left = 0u32;
+    for round in 0..6usize {
+        let size = 5_000_000 + round * 1_000_000;
+        let blocks = (dirty(size), dirty(size), dirty(size));
+        drop(blocks.2);
+        drop(blocks.1);
+        drop(blocks.0);
+        let again: Vec<u8> = Vec::zeroed(size);
+        for at in 0..size / 4096 {
+            left += again[at * 4096] as u32;
+        }
+    }
+    println!("{} {} {left}", sums.0, sums.1);
+    0
+}

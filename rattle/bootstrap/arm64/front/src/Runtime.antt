@@ -1,0 +1,251 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The functions that every program has. Their numbers come before those of the program's own.
+--
+-- Pages come from the program's own memory, since the proof knows no other. They are taken one after
+-- another, and only the last can be given back.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
+from Rattle.assembler.specs.Instructions use Bits64, Bits8
+from RattleArm64.Functions use Function, Statement, parameter, spilled_count
+from RattleArm64Front.Draft use Routine, divide, map_pages, remap_pages, unmap_pages, write_file
+from RattleMini.Control use round_up
+from RattleMini.Item use static_item
+use RattleMini.Words as Words
+from RattleMini.Words use
+    Word, address_of, below, binary, choose, is_below, is_equal, load, number, store
+from native.List use drop, length, take
+from std.Bool use Bool, cond
+from std.List use List, [], ◌++◌, ◌∷◌
+
+-- ---- Numbers
+
+abbrev pub start_number : ℕ
+start_number = 0
+
+abbrev pub trap_number : ℕ
+trap_number = 1
+
+abbrev pub routine_number : Routine → ℕ
+routine_number map_pages = 2
+routine_number unmap_pages = 3
+routine_number remap_pages = 4
+routine_number write_file = 5
+routine_number divide = 6
+
+-- Of the function that calls another by its number, with this many arguments
+abbrev pub caller_number : (arguments : ℕ) → ℕ
+caller_number arguments = 7 + arguments
+
+-- The statics that the routines use
+abbrev pub used_index : ℕ  -- how much of the pages is taken
+used_index = 0
+
+abbrev pub pages_index : ℕ
+pages_index = 1
+
+abbrev pub first_index : ℕ  -- of the program's own
+first_index = 2
+
+abbrev pub pages_size : ℕ
+pages_size = 2 ^ 29
+
+-- ---- Short names
+
+at : (depth : ℕ) → Word
+at depth = load Bits64 (below depth)
+
+set : (depth : ℕ) → Word → Statement
+set depth it = Statement.run (store Bits64 (below depth) it)
+
+infixl 60 ◌plus◌ ◌minus◌
+◌plus◌ : Word → Word → Word
+a plus b = binary Words.add a b
+
+◌minus◌ : Word → Word → Word
+a minus b = binary Words.subtract a b
+
+infixr 10 ◌⨟◌
+pub ◌⨟◌ : Statement → Statement → Statement
+a ⨟ b = Statement.then a b
+
+nothing : Statement
+nothing = Statement.run Words.skip
+
+when : Word → Statement → Statement
+when test it = Statement.branch test it nothing
+
+give : ℕ → Statement
+give n = Statement.return (number n)
+
+pub trapped : Statement
+trapped = Statement.call trap_number [] (below 8)
+
+function : (parameters size : ℕ) → Statement → Function
+function parameters size body = record { parameters = parameters; size = size; body = body }
+
+-- ---- Ends
+
+-- No stack has room for this frame, so it ends the program as it starts.
+trap : Function
+trap = function 0 (2 ^ 29) (give 0)
+
+-- ---- Pages
+
+used : Word
+used = address_of (static_item used_index)
+
+pages : Word
+pages = address_of (static_item pages_index)
+
+in_pages : Word → Word
+in_pages size =
+    binary Words.and ((size plus binary is_equal size (number 0)) plus number 16383)
+      (number (2 ^ 64 - 16384))
+
+map_function : Function
+map_function = function 1 32 (
+    when (binary is_below (number pages_size) (at 8)) (give 0)
+    ⨟ set 16 (in_pages (at 8))
+    ⨟ set 24 (load Bits64 used)
+    ⨟ when (binary is_below (number pages_size) (at 24 plus at 16)) (give 0)
+    ⨟ Statement.run (store Bits64 used (at 24 plus at 16))
+    ⨟ Statement.return (pages plus at 24))
+
+-- Taken pages must be zero.
+unmap_function : Function
+unmap_function = function 2 32 (
+    set 24 (at 8 minus pages)
+    ⨟ set 32 (in_pages (at 16))
+    ⨟ when (binary is_equal (at 24 plus at 32) (load Bits64 used)) (
+        Statement.run (Words.fill_bytes (at 8) (number 0) (at 32))
+        ⨟ Statement.run (store Bits64 used (at 24)))
+    ⨟ give 0)
+
+remap_function : Function
+remap_function = function 3 48 (
+    when (binary is_equal (at 16) (number 0)) (give 0)
+    ⨟ when (binary is_below (at 24) (at 16)) (give 0)
+    ⨟ when (binary is_below (number pages_size) (at 24)) (give 0)
+    ⨟ set 32 (at 8 minus pages)
+    ⨟ when (binary is_equal (at 32 plus in_pages (at 16)) (load Bits64 used)) (
+        when (binary is_below (number pages_size) (at 32 plus in_pages (at 24))) (give 0)
+        ⨟ Statement.run (store Bits64 used (at 32 plus in_pages (at 24)))
+        ⨟ Statement.return (at 8))
+    ⨟ Statement.call (routine_number map_pages) [ at 24 ] (below 40)
+    ⨟ when (at 40) (Statement.run (Words.move_bytes (at 40) (at 8) (at 16)))
+    ⨟ Statement.return (at 40))
+
+-- ---- Writing
+
+minus_error : ℕ → Word
+minus_error n = number (2 ^ 64 - n)
+
+-- The library knows Linux's numbers for errors. macOS has the same up to 34, but for one that no write
+-- gives. 35 is Linux's 11, and any other becomes an error of the device.
+linux_answer : Word → Word
+linux_answer it =
+    choose (binary is_below (minus_error 4096) it)
+      (choose (binary is_equal it (minus_error 35)) (minus_error 11)
+        (choose (binary is_below it (minus_error 34)) (minus_error 5) it))
+      it
+
+-- macOS refuses to write 2 GiB at once, and Linux writes less.
+write_function : Function
+write_function = function 3 32 (
+    when (binary is_below (number 0x7FFFF000) (at 24)) (set 24 (number 0x7FFFF000))
+    ⨟ Statement.write (at 8) (at 16) (at 24) (below 32)
+    ⨟ Statement.return (linux_answer (at 32)))
+
+-- ---- Division
+
+-- The operands are at 8 and 16, and at 24 and 32, with the low words first.
+divide_function : Function
+divide_function =
+    let q_low : ℕ = 48 in
+    let q_high : ℕ = 56 in
+    let r_low : ℕ = 64 in
+    let r_high : ℕ = 72 in
+    let left : ℕ = 80 in
+    let top : ℕ = 88 in
+    let shifted : (high low : ℕ) → Word = λ high low.
+      binary Words.or (binary Words.shift_left (at high) (number 1))
+        (binary Words.shift_right (at low) (number 63)) in
+    let is_less : Word =
+      choose (binary is_equal (at r_high) (at 32)) (binary is_below (at r_low) (at 24))
+        (binary is_below (at r_high) (at 32)) in
+    let keep : (offset depth : ℕ) → Statement =
+      λ offset depth. Statement.run (store Bits64 (at 40 plus number offset) (at depth)) in
+    let keep_all = keep 0 q_low ⨟ keep 8 q_high ⨟ keep 16 r_low ⨟ keep 24 r_high ⨟ give 0 in
+    function 5 96 (
+      set r_low (number 0)
+      ⨟ set r_high (number 0)
+      ⨟ set q_low (number 0)
+      ⨟ set q_high (number 0)
+      ⨟ when (binary is_equal (binary Words.or (at 24) (at 32)) (number 0)) keep_all
+      ⨟ when (binary is_equal (binary Words.or (at 16) (at 32)) (number 0)) (
+          set q_low (binary Words.divide (at 8) (at 24))
+          ⨟ set r_low (binary Words.remainder (at 8) (at 24))
+          ⨟ keep_all)
+      ⨟ set q_low (at 8)
+      ⨟ set q_high (at 16)
+      ⨟ set left (number 128)
+      ⨟ Statement.loop (
+          when (binary is_equal (at left) (number 0)) (Statement.exit 0)
+          ⨟ set left (at left minus number 1)
+          ⨟ set top (binary Words.shift_right (at r_high) (number 63))
+          ⨟ set r_high (shifted r_high r_low)
+          ⨟ set r_low (shifted r_low q_high)
+          ⨟ set q_high (shifted q_high q_low)
+          ⨟ set q_low (binary Words.shift_left (at q_low) (number 1))
+          ⨟ when (choose (at top) (number 1) (binary is_equal is_less (number 0))) (
+              set r_high ((at r_high minus at 32) minus binary is_below (at r_low) (at 24))
+              ⨟ set r_low (at r_low minus at 24)
+              ⨟ set q_low (at q_low plus number 1)))
+      ⨟ keep_all)
+
+-- ---- Calls through a pointer
+
+parameters_up_to : (count : ℕ) → List Word
+parameters_up_to zero = []
+parameters_up_to (suc index) = parameters_up_to index ++ [ parameter index ]
+
+-- Finds a number among these, which rise.
+search : (fuel : ℕ) (wanted : Word) (call : ℕ → Statement) → List ℕ → Statement
+search zero _ _ _ = trapped
+search (suc fuel) wanted call [] = trapped
+search (suc fuel) wanted call [ one ] =
+    Statement.branch (binary is_equal wanted (number one)) (call one) trapped
+search (suc fuel) wanted call all =
+    let half = length all / 2 in
+    elim (drop half all) [
+      | [] ↦ trapped
+      | middle ∷ rest ↦
+          Statement.branch (binary is_below wanted (number middle))
+            (search fuel wanted call (take half all)) (search fuel wanted call (middle ∷ rest))
+    ]
+
+-- The function's number is the last argument.
+pub caller : (arguments : ℕ) (functions : List ℕ) → Function
+caller arguments functions =
+    let result = 8 * spilled_count (suc arguments) + 8 in
+    function (suc arguments) (round_up (result + 8 * (arguments - 8)) 16) (
+      search 64 (parameter arguments)
+        (λ k.
+          Statement.call k (parameters_up_to arguments) (below result)
+          ⨟ Statement.return (at result))
+        functions)
+
+-- ---- The start
+
+-- Runs `first`, and then `main`. A result that is no word is a byte at an address.
+start : (main : ℕ) (gives_word : Bool) (first : Statement) → Function
+start main gives_word first = function 0 64 (
+    first
+    ⨟ set 64 (number 0)
+    ⨟ cond gives_word (Statement.call main [] (below 8) ⨟ Statement.return (at 8))
+        (Statement.call main [ below 64 ] (below 8) ⨟ Statement.return (load Bits8 (below 64))))
+
+pub runtime : (main : ℕ) (gives_word : Bool) (first : Statement) → List Function
+runtime main gives_word first = [ start main gives_word first, trap, map_function, unmap_function,
+    remap_function, write_function, divide_function ]

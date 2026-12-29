@@ -1,0 +1,376 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A function of MIR as a draft. This follows `RattleMini.Control`, and leaves most to `RattleMini.Simple`.
+--
+-- What is where in a frame, by how many bytes below X29 it starts:
+--
+--   8 (i + 1)      argument `i`, of the first eight
+--   then 64 bytes  words for the steps in between, see `Slots`
+--   then           the locals, storage and copies of constant arguments, as in `RattleMini.Frames`
+--   then           the arguments after the eighth of a call
+--
+-- There is only one thread, so an atomic operation is a load and a store.
+
+from Prim.Native.Nat use max, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
+from Prim.Native.String use String
+from Rattle.assembler.specs.Instructions use Bits64, Width
+from RattleArm64.Code use command_compiles, compiles
+from RattleArm64.Functions use parameter, spilled_count
+from RattleArm64Front.Draft use
+    Draft, Drafted, Routine, block, branch, call, call_pointer, call_routine, divide, exit, loop,
+    map_pages, remap_pages, return, run, then, trap, unmap_pages, write_file, ◌⨾◌
+from RattleArm64Front.Shorten use all_in_order, division_of, in_order, short, with_results
+from RattleDenotation.Context use Context, concrete
+from RattleDenotation.Denotation use context_of
+from RattleDenotation.Tables use late_method
+from RattleLanguage.Options use all, bind, is_some, only_if, traverse, ◌>>=◌
+use RattleLanguage.Syntax as M
+from RattleLanguage.Syntax use
+    Arms, BinaryOp, Body, FunctionRef, Intrinsic, Operand, Rvalue, Statement, Ty
+from RattleLanguage.Types use Concrete, Declarations
+from RattleLanguage.Value use Callee, is_signed, width
+from RattleLemmas.Text use codes
+from RattleMini.Control use
+    bits_of, body_needs, homes_from, is_one_of, plan_with, round_up, storage_at
+from RattleMini.Frames use Home, Plan
+from RattleMini.Item use Places, function_item
+from RattleMini.Numbers use Number
+from RattleMini.Objects use alignment, as_integer, object, size, width_for
+use RattleMini.Operands
+use RattleMini.Simple
+from RattleMini.Statements.Calls use Passed, a_number, address_at, as_word, is_word, lay, word_at
+use RattleMini.Words as Words
+from RattleMini.Words use
+    Command, Word, above, address_of, below, binary, copy, load, number, skip, store
+from native.Bool use eqb, leb, ltb
+from native.List use length, take
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+
+same_codes : List ℕ → List ℕ → Bool
+same_codes [] [] = true
+same_codes (a ∷ rest) (b ∷ others) = eqb a b && same_codes rest others
+same_codes _ _ = false
+
+is_named : (name wanted : String) → Bool
+is_named name wanted = same_codes (codes name) (codes wanted)
+
+pub anywhere : Places
+anywhere _ = some 0
+
+left_out : Draft
+left_out = trap true
+
+ends_here : Draft
+ends_here = trap false
+
+or_left_out : Option Draft → Draft
+or_left_out (some it) = it
+or_left_out none = left_out
+
+-- ---- The steps in between
+
+record Slots : Type 0 where
+  unused : Word  -- where a result goes that nothing reads
+  old : Word  -- what an atomic operation finds
+  results : Word  -- four words, for a division
+
+slots_after : (depth : ℕ) → Slots
+slots_after depth = record {
+  unused = below (depth + 8);
+  old = below (depth + 16);
+  results = below (depth + 48);
+}
+
+slots_size : ℕ
+slots_size = 64
+
+-- ---- Exits
+
+-- The exits past this many blocks and loops go past one more.
+past_one : (inside : ℕ) → Draft → Draft
+past_one inside (then a b) = then (past_one inside a) (past_one inside b)
+past_one inside (branch test a b) = branch test (past_one inside a) (past_one inside b)
+past_one inside (block a) = block (past_one (suc inside) a)
+past_one inside (loop a) = loop (past_one (suc inside) a)
+past_one inside (exit depth) = exit (cond (ltb inside depth) (suc depth) depth)
+past_one _ it = it
+
+-- ---- Commands and words
+
+-- What the backend can't compile is left out.
+checked : Command → Draft
+checked it =
+    let it = all_in_order it in
+    elim (command_compiles anywhere it) [ true ↦ run it | false ↦ left_out ]
+
+mod _ (slots : Slots) where
+  single : Command → Draft
+  single it = elim (division_of it) [
+    | some (a, b, c, d) ↦
+        call_routine divide [ a, b, c, d, slots.results ] slots.unused
+        ⨾ checked (with_results slots.results it)
+    | none ↦ checked it
+  ]
+
+  command : Command → Draft
+  command (Words.then a b) = command a ⨾ command b
+  command (Words.branch test a b) = elim (compiles anywhere (in_order test) 0) [
+    | true ↦ branch (in_order test) (command a) (command b)
+    | false ↦ left_out
+  ]
+  command it = single it
+
+passed_word : Passed → Word
+passed_word (word_at depth) = load Bits64 (below depth)
+passed_word (address_at depth) = below depth
+passed_word (a_number n) = number (n % 2 ^ 64)
+
+-- A home has room for a whole word, unless it is empty.
+result_place : Slots → Home → Word
+result_place slots home = elim (eqb home.size 0) [ true ↦ slots.unused | false ↦ below home.depth ]
+
+keep : Slots → Home → Word → Draft
+keep slots home it = run (store Bits64 (result_place slots home) it)
+
+-- ---- Calls
+
+target : Word → List Word → (to : Word) → Draft
+target (address_of (function_item callee)) arguments to = call callee arguments to
+target pointer arguments to = elim (compiles anywhere pointer 8) [
+  | true ↦ call_pointer pointer arguments to
+  | false ↦ left_out
+]
+
+mod _ (places : Places) (context : Context) (plan : Plan) (slots : Slots) where
+  function_call : Word → List Operand → (result : Home) (top : ℕ) → Option Draft
+  function_call function arguments result top = bind (lay context plan places arguments top) λ laid.
+      let words = map passed_word laid.passed in
+      some (
+        command slots laid.command ⨾ elim (is_word result.type) [
+          | true ↦ target function words (result_place slots result)
+          | false ↦ target function (words ++ [ below result.depth ]) slots.unused
+        ])
+
+  call_statement : (to : ℕ) → FunctionRef → List Operand → (top : ℕ) → Option Draft
+  call_statement to name arguments top = do
+    home ← plan.home to
+    function ← Operands.callee_code context plan places name
+    function_call function arguments home top
+
+  -- ---- Atomics
+
+  mod _ (ty : Ty) (home : Home) where
+    atomic_width : Option (Bool × Width)
+    atomic_width = do
+      own ← concrete context ty >>= as_integer
+      w ← width_for (width own / 8)
+      some (is_signed own, w)
+
+    -- What the place gets, from what it has and the operand. The library has no use for the other operators.
+    updated : BinaryOp → (old new : Word) → Option Word
+    updated (M.add _) old new = some (binary Words.add old new)
+    updated _ _ _ = none
+
+    -- Keeps what is there, and then does this
+    atomic :
+        List Operand → (Bool → Width → (address : Word) → List Word → Option Command) → Option Draft
+    atomic operands next = do
+      own ← atomic_width
+      passed ← traverse (as_word context plan) operands
+      elim (map passed_word passed) [
+        | [] ↦ none
+        | address ∷ rest ↦ do
+          change ← next own.0 own.1 address rest
+          some (
+              run (store Bits64 slots.old (load own.1 address))
+              ⨾ checked change
+              ⨾ keep slots home (load Bits64 slots.old))
+      ]
+
+  -- ---- Intrinsics
+
+  words : Routine → List Operand → Home → Option Draft
+  words routine operands home =
+      bind (traverse (as_word context plan) operands)
+        λ passed. some (call_routine routine (map passed_word passed) (result_place slots home))
+
+  system_call : String → List Operand → Home → Option Draft
+  system_call name operands home = elim (is_named name "write") [
+    | true ↦ words write_file operands home
+    | false ↦ elim (is_named name "report") [
+      | true ↦ words write_file (M.constant Ty.usize 2 ∷ operands) home
+      | false ↦ none
+    ]
+  ]
+
+  intrinsic : Intrinsic → List Operand → Home → Option Draft
+  intrinsic M.map_pages [ a ] home = words map_pages [ a ] home
+  intrinsic M.unmap_pages [ a, b ] home = words unmap_pages [ a, b ] home
+  intrinsic M.remap_pages [ a, b, c ] home = words remap_pages [ a, b, c ] home
+  -- Nobody else is there to wake.
+  intrinsic M.wake _ home = some (keep slots home (number 0))
+  intrinsic M.fence [] home = some (keep slots home (number 0))
+  intrinsic (M.atomic_load _ ty) [ a ] home = atomic ty home [ a ] λ _ _ _ _. some skip
+  intrinsic (M.atomic_store _ ty) [ a, b ] home = atomic ty home [ a, b ] change
+    where
+      change : Bool → Width → Word → List Word → Option Command
+      change _ w address [ new ] = some (store w address new)
+      change _ _ _ _ = none
+  intrinsic (M.swap _ ty) [ a, b ] home = atomic ty home [ a, b ] change
+    where
+      change : Bool → Width → Word → List Word → Option Command
+      change _ w address [ new ] = some (store w address new)
+      change _ _ _ _ = none
+  intrinsic (M.compare_exchange _ ty) [ a, b, c ] home = atomic ty home [ a, b, c ] change
+    where
+      change : Bool → Width → Word → List Word → Option Command
+      change _ w address [ expected, new ] = some (
+          Words.branch
+            (binary Words.is_equal (load w address) (Words.unary (Words.zero_extend w) expected))
+            (store w address new) skip)
+      change _ _ _ _ = none
+  intrinsic (M.fetch op _ ty) [ a, b ] home = atomic ty home [ a, b ] change
+    where
+      change : Bool → Width → Word → List Word → Option Command
+      change _ w address [ new ] =
+          bind (updated ty home op (load w address) new) λ it. some (store w address it)
+      change _ _ _ _ = none
+  intrinsic (M.system_call name) operands home = system_call name (take 6 operands) home
+  intrinsic _ _ _ = none
+
+  special : Rvalue → Home → Option Draft
+  special (M.intrinsic name operands) home = intrinsic name operands home
+  special _ _ = none
+
+  simply : Statement → (otherwise_try : Unit {0} → Option Draft) → Draft
+  simply statement other = elim (Simple.simple context plan places statement) [
+    | some it ↦ command slots (short it)
+    | none ↦ or_left_out (other tt)
+  ]
+
+  begin_storage : (pointer : ℕ) → Ty → (top : ℕ) → Option (Draft × ℕ)
+  begin_storage pointer ty top = do
+    home ← plan.home pointer
+    own ← concrete context ty
+    bytes ← size context.declarations own
+    align ← alignment context.declarations own
+    let at = storage_at context top bytes align
+    only_if (leb at.0 plan.limit && ltb 0 align) (run (store Bits64 (below home.depth) at.1), at.0)
+
+  -- ---- Statements
+
+  mod _ (result : Concrete) (result_goes : Word) where
+    give_back : Operand → Option Draft
+    give_back a = elim (is_word result) [
+      | true ↦ bind (as_word context plan a) λ it. some (return (passed_word it))
+      | false ↦
+          bind (Operands.write context plan places a (object result_goes result))
+            λ writes. some (command slots (short writes) ⨾ return (number 0))
+    ]
+
+    test_of : Word → Draft → Draft → Draft
+    test_of test a b = elim (compiles anywhere (in_order test) 0) [
+      | true ↦ branch (in_order test) a b
+      | false ↦ left_out
+    ]
+
+    -- In MIR an exit from a loop's body goes on with the loop, and only one from a block around it ends it. A
+    -- loop has at least one instruction, so that the backend compiles it.
+    again : Draft → Draft
+    again it = loop (block (past_one 0 it) ⨾ run (store Bits64 slots.unused (number 0)))
+
+    mutual
+      statement_draft : Statement → (top : ℕ) → Draft
+      statement_draft (M.assign to rvalue) top =
+          simply (M.assign to rvalue) λ _. bind (plan.home to) λ home. special rvalue home
+      statement_draft (M.call to name arguments) top =
+          or_left_out (call_statement to name arguments top)
+      statement_draft (M.with_storage pointer ty body) top = elim (begin_storage pointer ty top) [
+        | some it ↦ it.0 ⨾ body_draft body it.1
+        | none ↦ left_out
+      ]
+      statement_draft (M.with_witness _ _ _ _ _) _ = left_out
+      statement_draft (M.cond condition on_true on_false) top =
+          elim (Operands.read context plan places condition) [
+            | some test ↦ test_of test.low (body_draft on_true top) (body_draft on_false top)
+            | none ↦ left_out
+          ]
+      statement_draft (M.switch a arms) top = elim (bits_of places context plan result a) [
+        | some it ↦ arms_draft arms it.0 it.1 top
+        | none ↦ left_out
+      ]
+      statement_draft (M.block body) top = block (body_draft body top)
+      statement_draft (M.loop body) top = again (body_draft body top)
+      statement_draft (M.exit depth) _ = exit depth
+      statement_draft (M.return a) _ = or_left_out (give_back a)
+      statement_draft (M.label _) _ = run skip
+      statement_draft (M.abort _) _ = ends_here
+      statement_draft M.unreachable _ = ends_here
+      statement_draft statement _ = simply statement λ _. none
+
+      body_draft : Body → (top : ℕ) → Draft
+      body_draft M.skip _ = run skip
+      body_draft (M.seq first rest) top = elim (late_method first) [
+        | some _ ↦ left_out
+        | none ↦ statement_draft first top ⨾ body_draft rest top
+      ]
+
+      arms_draft : Arms → (is_long : Bool) → Number → (top : ℕ) → Draft
+      arms_draft (M.otherwise body) _ _ top = body_draft body top
+      arms_draft (M.arm keys body rest) is_long bits top =
+          test_of (is_one_of is_long bits keys) (body_draft body top)
+            (arms_draft rest is_long bits top)
+
+-- ---- Functions
+
+-- Where the caller left an argument
+argument_place : (index : ℕ) → Word
+argument_place index = elim (ltb index 8) [
+  | true ↦ below (8 * suc index)
+  | false ↦ above (16 + 8 * (index - 8))
+]
+
+receive : (index : ℕ) → Home → Command
+receive index home = elim (is_word home.type) [
+  | true ↦ copy home.size (below home.depth) (argument_place index)
+  | false ↦ copy home.size (below home.depth) (parameter index)
+]
+
+receive_all : Slots → Plan → (count : ℕ) → Option Draft
+receive_all _ _ zero = some (run skip)
+receive_all slots plan (suc index) = do
+  earlier ← receive_all slots plan index
+  home ← plan.home index
+  some (earlier ⨾ command slots (short (receive index home)))
+
+drafted_in : Declarations → Places → Context → M.Function → Option Drafted
+drafted_in declarations places context f = do
+  _ ← only_if (all is_some context.environment) tt
+  result ← concrete context f.result
+  _ ← size declarations result
+  let count = length f.parameters
+  let gives_word = is_word result
+  let parameters = cond gives_word count (suc count)
+  let spilled = 8 * spilled_count parameters
+  let slots = slots_after spilled
+  homes ← homes_from context (spilled + slots_size) (M.local_types f)
+  let needed = body_needs context f.body homes.1
+  -- A call may pass one argument more than MIR has, for where its result goes.
+  let frame = round_up (max needed.0 homes.1 + 8 * (suc needed.1 - 8)) 16
+  plan ← plan_with context homes.0 homes.1 needed.0 frame
+  received ← receive_all slots plan count
+  some (record {
+    parameters = parameters;
+    size = frame;
+    gives_word = gives_word;
+    body =
+        received
+        ⨾ body_draft places context plan slots result (parameter count) f.body plan.homes_end;
+  })
+
+pub drafted : Declarations → Places → M.Function → Callee → Option Drafted
+drafted declarations places f callee =
+    bind (context_of declarations f callee.generic_args)
+      λ context. drafted_in declarations places context f

@@ -2,7 +2,7 @@
 
 This compiles the small language under the [bootstrap backend](../backend), `RattleMini.Words`, and functions made of it, to arm64 machine words, and proves in AnTT that the words do what the language says. It also makes whole executables for macOS that write and exit, and proves them from the first instruction to the last. The processor is the model of [`arm64-model`](../../../arm64-model/README.md), and what a command means is the same definition that [the x86-64 proof](../proof) uses.
 
-It is a first part. It can't compile a Rattle program yet: see below.
+[`compile.py`](#rattle-programs) compiles Rattle programs with it. **What a Rattle program means is not carried over by a proof**: the step from Rattle's MIR to this language is only tested. The proof starts after it.
 
 ## What is proved
 
@@ -34,9 +34,41 @@ Operands can be nested 16 deep. `compare_bytes` needs six registers of these.
 
 `call` stores the result, a word, at an address that is computed after the call. `write` does the same with macOS's answer: how many bytes it took, which may be less than all, or 2^64 less the error number.
 
-Nothing here covers the rest of a compiler yet: translating Rattle itself, threads, atomic operations, floating point, or system calls other than `write` and `exit`. For those, [`../apple`](../apple/README.md) goes through C and clang, without a proof.
+Threads, floating point, and system calls other than `write` and `exit` aren't covered. For those, [`../apple`](../apple/README.md) goes through C and clang, without a proof.
 
 `trailing_zeros` and `count_ones` use CTZ and CNT, which need FEAT_CSSC. An M5 Pro has it. `sysctl hw.optional.arm.FEAT_CSSC` tells whether a Mac does.
+
+## Rattle programs
+
+```
+./compile.py --unproved CRATES OUTPUT
+```
+
+`CRATES` lists crates as for [`../apple/stage0.py`](../apple/README.md), and the front end is the same: the [reference](../../reference), evaluated by AnTT. It takes about an hour the first time, and keeps what it has in `WORK`. The rest takes seconds for a small program and about a minute for one that uses the standard library.
+
+| Step | Where | Proved |
+|---|---|---|
+| Rattle to MIR | `../../reference` | no |
+| MIR to a program of the language above | [`front/`](front/src) | no, tested |
+| the program to headers, code and data | `src/` | yes, `programs_correct`, for a program that has a meaning |
+| a faster way to compute the same | [`src/Quick.antt`](src/Quick.antt) | yes, `quick_pieces_same` |
+| the signature, and writing the file | `build.py` | no |
+
+`programs_correct` asks for a proof that the program has a meaning, `Means`. There is none for a compiled Rattle program, so the theorem isn't applied to any yet. What the proof gives here is that the backend has no mistake of its own for every program that has one.
+
+`front/` finds which functions and data a program needs, numbers them, and adds some functions of its own:
+
+- **Calls through a pointer.** A pointer to a function is its number. A function for each count of arguments finds the number in a search tree of direct calls. A number that isn't there traps.
+- **Results of more than one word.** The caller passes the address for the result as one more argument.
+- **Pages.** The program has 512 MiB of its own memory for them, which macOS gives it as it is used. Only the last pages taken can be given back.
+- **Divisions of 128 bits.** A function subtracts and shifts.
+- **Atomic operations** are loads and stores, as there is one thread.
+- **Pointers in data.** The start of the program stores them.
+- **Panics** end the program with SIGTRAP, as does a stack of more than 64 KiB.
+
+A program that reaches something left out also ends with SIGTRAP: floating point, starting or waiting for a thread, any system call but `write`, `read` among them, and `exit` in the middle. `compile.py` lists the functions that have such a statement, by number. A program gets no arguments and no variables.
+
+Of the 131 programs that `test/rattle.py` tries, 117 pass. 12 stop with SIGTRAP at something left out: 10 at floating point, one at files, one at threads. 2 go on after an overflow where they should panic, which is a [known fault](../apple/README.md) of the reference.
 
 ## How the code uses registers
 
@@ -91,15 +123,22 @@ macOS runs only signed files. `file`, in [`Program.antt`](src/Program.antt), lea
 | `src/Program.antt` | Whole programs, and their executables |
 | `src/Evaluate.antt` | Runs a program by its meaning, for the test, with a proof that it agrees with `Meaning.antt` |
 | `src/Assembly.antt` | `compile` and `compile_program`: the instructions as machine words, each checked |
+| `src/Quick.antt` | Computes what `Program.antt` says without making any code twice, with a proof that it is the same |
 | `src/Theorem.antt`, `src/Theorem/` | What is proved |
 | `src/Example.antt`, `src/Example/` | A function that calls itself, and a program that prints a line, with proofs about them |
 | `src/Proofs/` | The proof: numbers, memory, single instructions, operators, loops, words, commands, frames, calls, writes, and what is where in the file and in memory |
 | `src/Unfold.antt` | The definitions that `refl` needs to see that a program links |
 | `build.py` | Makes an executable of a program, and signs it |
+| `compile.py` | Compiles Rattle crates |
+| `front/src/Lower.antt` | A function of MIR as statements. `Draft.antt` has these, which still name functions and data, and `Shorten.antt` changes commands to what the backend takes |
+| `front/src/Runtime.antt` | The functions that every program gets |
+| `front/src/Link.antt` | Numbers functions, places data, and checks the numbers that `compile.py` gives |
+| `front/src/Emit.antt` | Tells `compile.py` what each function needs |
 | `mount.py` | Lays out the arm64 model in `../../build` so that it shares Rattle's copy of the x86 model's library |
-| `test/all.sh` | Checks the proof without the cache, then runs the tests |
+| `test/all.sh` | Checks the proof without the cache, then runs the tests. It runs `test/rattle.py` only if its front end has been built |
 | `test/programs.py` | Compiles random commands, runs them on this Mac and compares all memory with what the commands mean |
 | `test/functions.py` | Does this for random programs of up to three functions, with recursion, loops, up to twelve arguments and stacks that are too small, and compares the result and the data. One program has an answer that is worked out without AnTT |
 | `test/executables.py` | Makes executables of random programs that also write, and compares output and status with what they mean, on macOS and for some also on the Lean version of the model. It closes files, breaks a pipe, and fills the stack to its last byte and beyond |
+| `test/rattle.py` | Compiles the 131 test programs of `../apple/tests.py` and compares output and status with what each should have. Takes about five minutes once the front end is done |
 
 The programs that run out of stack in the tests leave reports in macOS's Console. The tests need an arm64 Mac with Apple's command line tools, and AnTT built in `../../../antt`.

@@ -1,0 +1,13 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- From Rattle's MIR to programs that the proved arm64 backend compiles. Nothing here is proved.
+--
+-- Each function becomes a `Draft`, which names what it needs. `Link` gives all of it numbers and places,
+-- and adds the functions of `Runtime`.
+
+pub mod Draft
+pub mod Shorten
+pub mod Lower
+pub mod Runtime
+pub mod Link
+pub mod Emit

@@ -1,0 +1,41 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//= -7 -100 3 3 -1 250 9 250 250
+//= 240 204 252 15 240
+//= Ok(1) Err(2) 2 true false 5000000001
+//= returns 0
+
+// Every atomic operation, with values whose order depends on their sign and on how wide they are.
+
+#![dialect(Rust)]
+
+use std::sync::atomic::{AtomicBool, AtomicI8, AtomicU8, AtomicU32, AtomicU64, Ordering::SeqCst};
+
+pub fn main() -> u8 {
+    let signed = AtomicI8::new(-7);
+    let a = signed.fetch_min(-100, SeqCst);
+    let b = signed.fetch_max(3, SeqCst);
+    let c = signed.fetch_min(5, SeqCst);
+    let d = signed.swap(-1, SeqCst);
+    let e = signed.load(SeqCst);
+    let unsigned = AtomicU8::new(250);
+    let f = unsigned.fetch_min(9, SeqCst);
+    let g = unsigned.fetch_max(250, SeqCst);
+    let h = unsigned.fetch_max(3, SeqCst);
+    println!("{a} {b} {c} {d} {e} {f} {g} {h} {}", unsigned.load(SeqCst));
+    let bits = AtomicU8::new(0b1111_0000);
+    let a = bits.fetch_and(0b1100_1100, SeqCst);
+    let a = (a, bits.fetch_or(0b0000_1100, SeqCst));
+    let b = bits.fetch_xor(0b1100_0011, SeqCst);
+    println!("{} {} {} {} {}", a.0, a.1 | 0b1100, b | 0b0011_0000, bits.fetch_nand(0b1111, SeqCst), bits.load(SeqCst));
+    let word = AtomicU32::new(1);
+    let a = word.compare_exchange(1, 2, SeqCst, SeqCst);
+    let b = word.compare_exchange(1, 3, SeqCst, SeqCst);
+    let flag = AtomicBool::new(false);
+    let c = flag.swap(true, SeqCst);
+    let long = AtomicU64::new(5_000_000_000);
+    long.fetch_add(2, SeqCst);
+    long.fetch_sub(1, SeqCst);
+    println!("{a:?} {b:?} {} {} {c} {}", word.load(SeqCst), flag.load(SeqCst), long.load(SeqCst));
+    0
+}

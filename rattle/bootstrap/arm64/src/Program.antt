@@ -128,19 +128,16 @@ segment_command name start size file_start file_size rights =
 abbrev pub base : ℕ
 base = 0x100000000
 
-unfoldable pub header : Program → List (BitVec 8)
-header program =
-    let text = text_size program in
-    let link = signature_start program in
-    let signature = signature_size program in
+-- For parts of these sizes, and an entry this far into the file
+abbrev pub header_of : (text in_file size link signature entry : ℕ) → List (BitVec 8)
+header_of text in_file size link signature entry =
     numbers [ 0xFEEDFACF, 0x0100000C, 0, 2, 10, 464, 0x200085, 0 ]
     -- __PAGEZERO, __TEXT, __DATA and __LINKEDIT
     ++ (segment_command [ 95, 95, 80, 65, 71, 69, 90, 69, 82, 79 ] 0 base 0 0 0
         ++ (segment_command [ 95, 95, 84, 69, 88, 84 ] base text 0 text 5
-            ++ (segment_command [ 95, 95, 68, 65, 84, 65 ] (base + data_start) (data_size program)
-                  text (data_in_file program) 3
+            ++ (segment_command [ 95, 95, 68, 65, 84, 65 ] (base + data_start) size text in_file 3
                 ++ (segment_command [ 95, 95, 76, 73, 78, 75, 69, 68, 73, 84 ]
-                      (base + (data_start + data_size program)) (paged signature) link signature 1
+                      (base + (data_start + size)) (paged signature) link signature 1
                     -- The dynamic linker
                     ++ (numbers [ 0x0E, 32, 12 ]
                         ++ (text_of 20 dyld
@@ -150,14 +147,19 @@ header program =
                                 ++ (numbers [ 0x32, 24, 1, 0x0E0000, 0x0E0000, 0 ]
                                     -- Where `main` is, in the file
                                     ++ (numbers [ 0x80000028, 24 ]
-                                        ++ (bytes_of 8
-                                              (code_start + 4 * length (functions_code program))
+                                        ++ (bytes_of 8 entry
                                             ++ (bytes_of 8 0
                                                 -- libSystem, which every program must load
                                                 ++ (numbers [ 0x0C, 56, 24, 2, 0x10000, 0x10000 ]
                                                     ++ (text_of 32 libSystem
                                                         ++ numbers [ 0x1D, 16, link,
                                                             signature ])))))))))))))
+
+unfoldable pub header : Program → List (BitVec 8)
+header program =
+    header_of (text_size program) (data_in_file program) (data_size program)
+      (signature_start program) (signature_size program)
+      (code_start + 4 * length (functions_code program))
 
 -- The byte at an offset
 unfoldable pub byte_at : Program → (signature : ℕ → BitVec 8) → ℕ → BitVec 8

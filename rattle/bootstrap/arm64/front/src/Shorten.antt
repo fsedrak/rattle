@@ -1,0 +1,169 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Commands as the arm64 backend wants them: without divisions of 128 bits, which it leaves out, and with
+-- small copies as loads and stores, which are shorter.
+
+from Prim.Native.Nat use max, suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌
+from Rattle.assembler.specs.Instructions use Bits16, Bits32, Bits64, Bits8, Width
+from RattleMini.Objects use plus
+use RattleMini.Words as Words
+from RattleMini.Words use
+    Binary, Command, Half, Word, add, and, binary, branch, choose, compare_bytes, copy, high,
+    is_equal, load, long_quotient, long_remainder, low, or, skip, store, store_long, then, unary,
+    xor
+from native.Bool use leb, ltb
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.Option use Option, none, some
+
+-- ---- Copies
+
+-- At most this many steps
+abbrev longest : ℕ
+longest = 8
+
+-- `bytes` at a time, up to `size` from `from`
+steps : (fuel offset size : ℕ) (to from : Word) → Command
+steps zero _ _ _ _ = skip
+steps (suc fuel) offset size to from =
+    let step : Width → ℕ → Command = λ w bytes.
+      then (store w (plus to offset) (load w (plus from offset)))
+        (steps fuel (offset + bytes) (size - bytes) to from) in
+    elim (leb 8 size) [
+      | true ↦ step Bits64 8
+      | false ↦ elim (leb 4 size) [
+        | true ↦ step Bits32 4
+        | false ↦ elim (leb 2 size) [
+          | true ↦ step Bits16 2
+          | false ↦ elim (leb 1 size) [ true ↦ step Bits8 1 | false ↦ skip ]
+        ]
+      ]
+    ]
+
+-- An address that takes few instructions, and no loads
+is_near : Word → Bool
+is_near (Word.below _) = true
+is_near (Word.above _) = true
+is_near (Word.address_of _) = true
+is_near (Word.load _ (Word.below _)) = true
+is_near (binary _ (Word.load _ (Word.below _)) (Word.number _)) = true
+is_near _ = false
+
+-- It may change what `from` loads, but only if the places are not apart.
+pub short : Command → Command
+short (then a b) = both (short a) (short b)
+  where
+    both : Command → Command → Command
+    both skip d = d
+    both c skip = c
+    both c d = then c d
+short (branch test a b) = branch test (short a) (short b)
+short (copy size to from) = elim (leb size (8 * longest)) [
+  | true ↦ elim (is_near to) [
+    | true ↦ elim (is_near from) [
+      | true ↦ steps (longest + 3) 0 size to from
+      | false ↦ copy size to from
+    ]
+    | false ↦ copy size to from
+  ]
+  | false ↦ copy size to from
+]
+short it = it
+
+-- ---- Divisions of 128 bits
+
+-- The operands of one
+abbrev pub Division : Type 0
+Division = Word × Word × Word × Word
+
+either : {A : Type 0} → Option A → Option A → Option A
+either (some it) _ = some it
+either none other = other
+
+pub division_in : Word → Option Division
+division_in (load _ a) = division_in a
+division_in (unary _ a) = division_in a
+division_in (binary _ a b) = either (division_in a) (division_in b)
+division_in (choose test a b) = either (division_in test) (either (division_in a) (division_in b))
+division_in (compare_bytes a b count) =
+    either (division_in a) (either (division_in b) (division_in count))
+division_in (long_quotient _ a b c d) = some (a, b, c, d)
+division_in (long_remainder _ a b c d) = some (a, b, c, d)
+division_in _ = none
+
+pub division_of : Command → Option Division
+division_of (store _ to a) = either (division_in to) (division_in a)
+division_of (store_long to a b) = either (division_in to) (either (division_in a) (division_in b))
+division_of _ = none
+
+-- The same with the results in memory, the quotient first
+half_at : Half → Word → Word
+half_at low at = load Bits64 at
+half_at high at = load Bits64 (plus at 8)
+
+pub divided : (at : Word) → Word → Word
+divided at (load w a) = load w (divided at a)
+divided at (unary op a) = unary op (divided at a)
+divided at (binary op a b) = binary op (divided at a) (divided at b)
+divided at (choose test a b) = choose (divided at test) (divided at a) (divided at b)
+divided at (compare_bytes a b count) =
+    compare_bytes (divided at a) (divided at b) (divided at count)
+divided at (long_quotient half _ _ _ _) = half_at half at
+divided at (long_remainder half _ _ _ _) = half_at half (plus at 16)
+divided _ it = it
+
+pub with_results : (at : Word) → Command → Command
+with_results at (store w to a) = store w (divided at to) (divided at a)
+with_results at (store_long to a b) = store_long (divided at to) (divided at a) (divided at b)
+with_results _ it = it
+
+-- ---- Registers
+
+-- The backend computes the first operand of an operation, and keeps it in a register while it computes the
+-- second. So the one that needs more registers comes first, where the order doesn't matter.
+
+is_symmetric : Binary → Bool
+is_symmetric add = true
+is_symmetric and = true
+is_symmetric or = true
+is_symmetric xor = true
+is_symmetric is_equal = true
+is_symmetric _ = false
+
+-- With how many registers it needs
+ordered : Word → Word × ℕ
+ordered (load w a) = let it = ordered a in (load w it.0, it.1)
+ordered (Words.unary op a) = let it = ordered a in (Words.unary op it.0, it.1)
+ordered (binary op a b) =
+    let first = ordered a in
+    let second = ordered b in
+    cond (is_symmetric op && ltb first.1 second.1)
+      (binary op second.0 first.0, max second.1 (suc first.1))
+      (binary op first.0 second.0, max first.1 (suc second.1))
+ordered (choose test a b) =
+    let first = ordered test in
+    let second = ordered a in
+    let third = ordered b in (choose first.0 second.0 third.0, max first.1 (max second.1 third.1))
+ordered (Words.compare_bytes a b count) =
+    let first = ordered a in
+    let second = ordered b in
+    let third = ordered count in
+    (Words.compare_bytes first.0 second.0 third.0,
+      max (max 6 first.1) (max (1 + second.1) (2 + third.1)))
+ordered it = (it, 1)
+
+pub in_order : Word → Word
+in_order it = (ordered it).0
+
+pub all_in_order : Command → Command
+all_in_order (Words.then a b) = Words.then (all_in_order a) (all_in_order b)
+all_in_order (Words.branch test a b) =
+    Words.branch (in_order test) (all_in_order a) (all_in_order b)
+all_in_order (store w to a) = store w (in_order to) (in_order a)
+all_in_order (Words.store_long to a b) = Words.store_long (in_order to) (in_order a) (in_order b)
+all_in_order (copy size to from) = copy size (in_order to) (in_order from)
+all_in_order (Words.move_bytes to from count) =
+    Words.move_bytes (in_order to) (in_order from) (in_order count)
+all_in_order (Words.fill_bytes to byte count) =
+    Words.fill_bytes (in_order to) (in_order byte) (in_order count)
+all_in_order (Words.spread to size count) = Words.spread (in_order to) size count
+all_in_order it = it

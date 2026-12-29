@@ -1,0 +1,264 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The program of the arm64 backend for a program of MIR.
+--
+-- `Hints` lists what the program needs, in the order that it is to have. They are checked: `linked` has no
+-- value if something is missing or in another place than they say.
+
+from Prim.Native.Nat use max, suc, zero, ℕ, ◌+◌, ◌-◌, ◌^◌
+from Rattle.assembler.specs.Instructions use Bits64
+from Rattle.object.types use contents-Contents as Kinds
+from RattleArm64.Functions use Function, Statement
+from RattleArm64.Program use Program, page
+from RattleArm64Front.Draft use
+    Draft, Drafted, block, branch, call, call_pointer, call_routine, exit, loop, return, run, then,
+    trap
+from RattleArm64Front.Lower use anywhere, drafted
+from RattleArm64Front.Runtime use
+    caller, caller_number, first_index, pages_size, routine_number, runtime, trapped
+from RattleLanguage.Options use bind, only_if, repeat, traverse, ◌>>=◌
+from RattleLanguage.Value use Callee
+from RattleMini.Chunks use Chunk, Datum, bytes_in, literal, pointer, size_of, total, zeros
+from RattleMini.Control use round_up
+from RattleMini.Data use descriptor_datum, digits, local_contents, static_datum, table_datum
+from RattleMini.Item use Item, descriptor_item, function_item, local_item, static_item, table_item
+from RattleMini.Linker.Directory use Entries, hash, same_item, search_entries
+from RattleMini.Source use Source
+use RattleMini.Words
+from RattleMini.Words use Command, Word, address_of, binary, load, number, store
+from X86.Init use ◌#◌
+from native.Bool use eqb, leb
+from native.List use get_elem?, length
+from std.Bool use Bool, false, true, ◌&&◌
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+
+-- ---- What the program is made of
+
+-- A function that isn't there
+pub absent : (parameters : ℕ) → Drafted
+absent parameters = record {
+  parameters = parameters;
+  size = 64;
+  gives_word = true;
+  body = trap true;
+}
+
+pub function_for : Source → Callee → Option Drafted
+function_for source it = bind (source.functions it.id) λ f.
+    elim (drafted source.declarations anywhere f it) [
+      | some found ↦ some found
+      | none ↦ some (absent (length f.parameters))
+    ]
+
+-- The arguments and variables of the program: none. The library looks for the first byte of the arguments, the
+-- ends of both, the two arrays of pointers, and the end of the second.
+inputs : Datum
+inputs =
+    let at : ℕ → Chunk = pointer (static_item 2001) in
+    record {
+      chunks = [ at 48, at 48, at 48, at 64, at 72, at 80, zeros 48 ];
+      align = 8;
+      is_writable = true;
+    }
+
+pub datum_for : Source → Item → Option Datum
+datum_for source (descriptor_item it) = some (descriptor_datum it)
+datum_for source (table_item it) = table_datum source.declarations it
+datum_for source (static_item id) = elim (eqb id 2001) [
+  | true ↦ some inputs
+  | false ↦ bind (source.statics id) (static_datum source.declarations (λ _. true) anywhere)
+]
+datum_for source (local_item id) = elim (local_contents source.declarations id) [
+  | some (Kinds.ThreadLocal size align) ↦
+      some (record { chunks = [ zeros size ]; align = align; is_writable = true })
+  | _ ↦ none
+]
+datum_for _ _ = none
+
+pub record Hints : Type 0 where
+  pub main : Item
+  pub functions : List Item
+  pub filled : List Item  -- data that doesn't start as zeros
+  pub empty : List Item
+  pub most_arguments : ℕ  -- of a call through a pointer
+  pub numbers : Entries  -- of each function, and of each piece of data, in these lists
+
+mod _ (numbers : Entries) where
+  number_of : Item → Option ℕ
+  number_of item =
+      bind (search_entries (λ key _. key) (hash item) numbers)
+        λ found. only_if (same_item found.item item) found.offset
+
+  -- ---- From drafts to statements
+
+  -- A static with no place, so that the backend refuses the program
+  nowhere : ℕ
+  nowhere = 2 ^ 40
+
+  data_index : Item → ℕ
+  data_index item = elim (number_of item) [ some n ↦ first_index + n | none ↦ nowhere ]
+
+  function_number : Item → ℕ
+  function_number item = elim (number_of item) [ some n ↦ n | none ↦ nowhere ]
+
+  placed : Word → Word
+  placed (address_of item) = address_of (static_item (data_index item))
+  placed (load w a) = load w (placed a)
+  placed (RattleMini.Words.unary op a) = RattleMini.Words.unary op (placed a)
+  placed (binary op a b) = binary op (placed a) (placed b)
+  placed (RattleMini.Words.choose test a b) =
+      RattleMini.Words.choose (placed test) (placed a) (placed b)
+  placed (RattleMini.Words.compare_bytes a b count) =
+      RattleMini.Words.compare_bytes (placed a) (placed b) (placed count)
+  placed it = it
+
+  placed_command : Command → Command
+  placed_command (RattleMini.Words.then a b) =
+      RattleMini.Words.then (placed_command a) (placed_command b)
+  placed_command (RattleMini.Words.branch test a b) =
+      RattleMini.Words.branch (placed test) (placed_command a) (placed_command b)
+  placed_command (store w to a) = store w (placed to) (placed a)
+  placed_command (RattleMini.Words.store_long to a b) =
+      RattleMini.Words.store_long (placed to) (placed a) (placed b)
+  placed_command (RattleMini.Words.copy size to from) =
+      RattleMini.Words.copy size (placed to) (placed from)
+  placed_command (RattleMini.Words.move_bytes to from count) =
+      RattleMini.Words.move_bytes (placed to) (placed from) (placed count)
+  placed_command (RattleMini.Words.fill_bytes to byte count) =
+      RattleMini.Words.fill_bytes (placed to) (placed byte) (placed count)
+  placed_command (RattleMini.Words.spread to size count) =
+      RattleMini.Words.spread (placed to) size count
+  placed_command RattleMini.Words.skip = RattleMini.Words.skip
+
+  statement : Draft → Statement
+  statement (run it) = Statement.run (placed_command it)
+  statement (then a b) = Statement.then (statement a) (statement b)
+  statement (branch test a b) = Statement.branch (placed test) (statement a) (statement b)
+  statement (block a) = Statement.block (statement a)
+  statement (loop a) = Statement.loop (statement a)
+  statement (exit depth) = Statement.exit depth
+  statement (return a) = Statement.return (placed a)
+  statement (call it arguments to) =
+      Statement.call (function_number (function_item it)) (map placed arguments) (placed to)
+  statement (call_pointer function arguments to) =
+      Statement.call (caller_number (length arguments)) (map placed (arguments ++ [ function ]))
+        (placed to)
+  statement (call_routine routine arguments to) =
+      Statement.call (routine_number routine) (map placed arguments) (placed to)
+  statement (trap _) = trapped
+
+  function : Drafted → Function
+  function it = record { parameters = it.parameters; size = it.size; body = statement it.body }
+
+  -- ---- Data
+
+  -- A pointer to a function is its number.
+  linked_chunk : Chunk → Chunk
+  linked_chunk (pointer (function_item it) _) =
+      literal (digits 8 (function_number (function_item it)))
+  linked_chunk it = it
+
+  -- The program itself stores the pointers in its data, as it learns where it is only when it runs.
+  pointers : (index offset : ℕ) → List Chunk → Statement → Statement
+  pointers _ _ [] later = later
+  pointers index offset (pointer item addend ∷ rest) later =
+      Statement.then
+        (Statement.run (
+          store Bits64
+            (binary RattleMini.Words.add (address_of (static_item index)) (number offset))
+            (binary RattleMini.Words.add (address_of (static_item (data_index item)))
+              (number addend))))
+        (pointers index (offset + 8) rest later)
+  pointers index offset (chunk ∷ rest) later = pointers index (offset + size_of chunk) rest later
+
+  all_pointers : (index : ℕ) → List Datum → Statement
+  all_pointers _ [] = Statement.run RattleMini.Words.skip
+  all_pointers index (it ∷ rest) = pointers index 0 it.chunks (all_pointers (suc index) rest)
+
+  -- No two pieces of data have one address.
+  place_for : (from : ℕ) → Datum → ℕ
+  place_for from it = round_up from (max 16 it.align)
+
+  places_from : (from : ℕ) → List Datum → List ℕ × ℕ
+  places_from from [] = ([], from)
+  places_from from (it ∷ rest) =
+      let here = place_for from it in
+      let later = places_from (here + max 1 (total it.chunks)) rest in (here ∷ later.0, later.1)
+
+  bytes_from : (from : ℕ) → List Datum → List ℕ
+  bytes_from _ [] = []
+  bytes_from from (it ∷ rest) =
+      let here = place_for from it in
+      repeat (here - from) 0 ++ (bytes_in it.chunks ++ bytes_from (here + total it.chunks) rest)
+
+  -- ---- Checks
+
+  are_numbered : (first : ℕ) → List Item → Bool
+  are_numbered _ [] = true
+  are_numbered first (it ∷ rest) = elim (number_of it) [
+    | some n ↦ eqb n first && are_numbered (suc first) rest
+    | none ↦ false
+  ]
+
+-- The functions that a call through a pointer may reach
+reached : Entries → List Item → List ℕ
+reached numbers [] = []
+reached numbers (descriptor_item it ∷ rest) =
+    function_number numbers (function_item it) ∷ reached numbers rest
+reached numbers (_ ∷ rest) = reached numbers rest
+
+ordered : List ℕ → List ℕ
+ordered [] = []
+ordered (first ∷ rest) = insert first (ordered rest)
+  where
+    insert : ℕ → List ℕ → List ℕ
+    insert n [] = [ n ]
+    insert n (m ∷ others) = elim (leb n m) [ true ↦ n ∷ (m ∷ others) | false ↦ m ∷ insert n others ]
+
+with_arguments : (first count : ℕ) → List Drafted → List ℕ → List ℕ
+with_arguments first count all [] = []
+with_arguments first count all (n ∷ rest) =
+    let others = with_arguments first count all rest in
+    elim (get_elem? all (n - first)) [
+      | some it ↦ elim (eqb it.parameters count) [ true ↦ n ∷ others | false ↦ others ]
+      | none ↦ others
+    ]
+
+callers : (count arguments first : ℕ) → List Drafted → List ℕ → List Function
+callers zero _ _ _ _ = []
+callers (suc count) arguments first all known =
+    caller arguments (with_arguments first arguments all known)
+    ∷ callers count (suc arguments) first all known
+
+pub linked : Source → Hints → Option Program
+linked source hints = do
+  functions ←
+      traverse (λ it. elim it [ function_item f ↦ function_for source f | _ ↦ none ])
+        hints.functions
+  filled ← traverse (datum_for source) hints.filled
+  empty ← traverse (datum_for source) hints.empty
+  main ← elim hints.main [ function_item f ↦ function_for source f | _ ↦ none ]
+  let numbers = hints.numbers
+  let first = caller_number (suc hints.most_arguments)
+  let known = ordered (reached numbers hints.filled)
+  let contents = map (λ it. record it { chunks = map (linked_chunk numbers) it.chunks }) filled
+  -- The first two statics are the routines'. The pages are last.
+  let of_data = places_from numbers 16 contents
+  let of_empty = places_from numbers of_data.1 empty
+  let pages = round_up of_empty.1 page
+  _ ←
+      only_if
+        (are_numbered numbers first hints.functions
+          && are_numbered numbers 0 (hints.filled ++ hints.empty))
+        tt
+  some (record {
+    functions =
+        runtime (function_number numbers hints.main) main.gives_word
+          (all_pointers numbers first_index contents)
+        ++ (callers (suc hints.most_arguments) 0 first functions known
+            ++ map (function numbers) functions);
+    initial = map (λ n. n # 8) (repeat 16 0 ++ bytes_from numbers 16 contents);
+    size = pages + pages_size;
+    statics = 0 ∷ (pages ∷ (of_data.0 ++ of_empty.0));
+  })
