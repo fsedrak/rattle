@@ -73,7 +73,7 @@ world_of program image top room =
       image = image;
       thread = 0;
       limit = top - stack_size;
-      rights = record { may_read = mine; may_write = mine };
+      rights = λ _. record { may_read = mine; may_write = mine };
       may_ask = true;
     }
 
@@ -349,7 +349,7 @@ mod _ (program : Program) (signature : ℕ → BitVec 8) (l : Linked program) (s
 
   -- What the program may touch is in its data or in its stack.
   mine : (a : ℕ)
-      → world.rights.may_read a ≡ true
+      → (world.rights []).may_read a ≡ true
       → ((i : ℕ) × (i < program.size) × (a ≡ first_byte + data_start + i))
         ⊎ ((top - stack_size ≤ a) × (a < top + inputs.room))
   mine a may = elim (either may) [
@@ -414,7 +414,7 @@ mod _ (program : Program) (signature : ℕ → BitVec 8) (l : Linked program) (s
   found = found_at (places_of program) program.functions (functions_code program) refl l.laid
 
   may_touch : (a : ℕ)
-      → world.rights.may_read a ≡ true
+      → (world.rights []).may_read a ≡ true
       → (a < 2 ^ 56) × (s.mem.perm (a # 64) ≡ record { read = true; write = true; exec = false })
   may_touch a may = elim (mine a may) [
     | inl (i, less, is) ↦ (omega (less, is, ready.low, l.sizes.small),
@@ -433,7 +433,7 @@ mod _ (program : Program) (signature : ℕ → BitVec 8) (l : Linked program) (s
   ]
 
   not_code : (a : ℕ)
-      → world.rights.may_read a ≡ true
+      → (world.rights []).may_read a ≡ true
       → (a < toNat entry) ⊎ (toNat entry + 4 * length (program_code program) ≤ a)
   not_code a may = elim (mine a may) [
     | inl (i, less, is) ↦ inr (omega (is, entry_is, l.sizes.code_fits))
@@ -516,10 +516,11 @@ mod _ (program : Program) (signature : ℕ → BitVec 8) (l : Linked program) (s
     starts = start_of (places_of program) program.functions;
     count = length program.functions;
     entry = entry;
-    perm = s.mem.perm;
+    perm = λ _. s.mem.perm;
+    steady = λ _ _ _. refl;
     decodes = λ i x is. survives_decodes x (each_survives (program_code program) l.survive i x is);
-    reads = λ a may. let it = may_touch a may in (it.0, ap (λ p. p.read) it.1);
-    writes = λ a may. let it = may_touch a may in (it.0, ap (λ p. p.write) it.1, not_code a may);
+    reads = λ _ a may. let it = may_touch a may in (it.0, ap (λ p. p.read) it.1);
+    writes = λ _ a may. let it = may_touch a may in (it.0, ap (λ p. p.write) it.1, not_code a may);
     fits = record { pointer = omega; thread = omega; places = places_fit };
     kept = kept;
     limit = refl;
@@ -528,9 +529,9 @@ mod _ (program : Program) (signature : ℕ → BitVec 8) (l : Linked program) (s
     top = top;
     low = ready.stack_low.1;
     stack_reads =
-        λ a above under. second _ (is_one_of _ _ a above (omega (under, ready.stack_low.0)));
+        λ _ a above under. second _ (is_one_of _ _ a above (omega (under, ready.stack_low.0)));
     stack_writes =
-        λ a above under. second _ (is_one_of _ _ a above (omega (under, ready.stack_low.0)));
+        λ _ a above under. second _ (is_one_of _ _ a above (omega (under, ready.stack_low.0)));
     short = omega (code_length, short);
     ends = λ k f is. omega ((found k f is).before, code_length);
     is_there = λ k f is. in_all (found k f is).is_there;
@@ -544,7 +545,7 @@ mod _ (program : Program) (signature : ℕ → BitVec 8) (l : Linked program) (s
     n = length (functions_code program)
 
     abbrev at : Setting
-    at = setting_at placed 0 top none omega
+    at = setting_at placed [] 0 top none omega
 
     start_lies : Lies (program_code program) n (start_code n)
     unfolding program_code
@@ -670,17 +671,17 @@ mod _ (program : Program) (posts : Inputs → Post) (signature : ℕ → BitVec 
         means (toNat slide + base) top inputs (register s) _ f
           (begins program signature l slide inputs s top ready) l.is_first in
       sets_up program signature l slide inputs s top ready λ t1 it1 same1.
-        runs_bl this 0 top zero 0 {i = n + 4} omega omega it1
+        runs_bl this [] 0 top zero 0 {i = n + 4} omega omega it1
           (ap (get? (program_code program)) omega ∙ lies_head l4)
           λ t2 it2 same2.
-            runs_function this {Q = Ends post} 0 f 0 top link zero (register s)
+            runs_function this {Q = Ends post} [] 0 f 0 top link zero (register s)
               (λ result out _. post (Status.exited (result # 8)) out)
               (λ none_left t it. trapped_ends post [] t (called.0 none_left) it) l.is_first omega
               omega
               (λ q less.
                 let few = few_registers f.parameters l.few_given in
                 same2 q (omega (less, few)) ∙ same1 q (omega (less, few)))
-              (stands_at (setting_at this 0 top (some link) zero)
+              (stands_at (setting_at this [] 0 top (some link) zero)
                 (zero_first (places_of program) program.functions) it2)
               (λ sits room t i it lies ok ends_there leave.
                 runs_statement this {P = Ends post} (trapped_ends post) (λ _. answers_all post)

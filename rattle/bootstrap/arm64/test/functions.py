@@ -242,7 +242,7 @@ world functions room = record {{
   image = {IMAGE};
   thread = {THREAD};
   limit = {TOP} - room;
-  rights = record {{ may_read = λ _. true; may_write = λ _. true }};
+  rights = λ _. record {{ may_read = λ _. true; may_write = λ _. true }};
   may_ask = false;
 }}
 

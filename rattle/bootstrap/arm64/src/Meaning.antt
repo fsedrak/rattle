@@ -31,9 +31,17 @@ pub record World : Type 0 where
   pub image : ℕ  -- the address of the executable's first byte
   pub thread : ℕ
   pub limit : ℕ  -- the lowest address that the stack may use
-  pub rights : Rights
+  -- What a program may touch once this has happened. Only threads hand memory to each other, so for other
+  -- programs it is always the same.
+  pub rights : List Event → Rights
   -- Whether functions may ask macOS for something. Else `write`, `ask` and `quit` have no meaning.
   pub may_ask : Bool
+
+-- Whether an event is something that a program had macOS do with files. Such an event changes no rights.
+-- Numbers from 2^16 on are for what a thread notes for the others.
+unfoldable pub outside : Event → Bool
+outside (Event.wrote _ _) = true
+outside (Event.asked number _ _ _ _ _) = ltb number (2 ^ 16)
 
 -- One call of a function
 pub record Activation : Type 0 where
@@ -181,10 +189,10 @@ mod _ (world : World) where
   given_by pointer bytes (a ∷ _) zero = value (frame_at pointer) bytes a
   given_by pointer bytes (_ ∷ rest) (suc index) = given_by pointer bytes rest index
 
-  unfoldable pub CanPass : (pointer : ℕ) → Bytes → List Word → Type 0
-  CanPass pointer bytes [] = Unit
-  CanPass pointer bytes (a ∷ rest) =
-      CanCompute (frame_at pointer) world.rights bytes a × CanPass pointer bytes rest
+  unfoldable pub CanPass : List Event → (pointer : ℕ) → Bytes → List Word → Type 0
+  CanPass out pointer bytes [] = Unit
+  CanPass out pointer bytes (a ∷ rest) =
+      CanCompute (frame_at pointer) (world.rights out) bytes a × CanPass out pointer bytes rest
 
   -- `stops` is what is wanted if the program ends before its functions do: with SIGTRAP if there is no
   -- room for a function's frame, with SIGPIPE at a `write` that nobody can read any more, or by `quit`.
@@ -196,7 +204,7 @@ mod _ (world : World) where
     -- That must be so wherever a call returns to, and whatever macOS answers.
     pub data Runs : Activation → Statement → List Event → Bytes → Wanted → Type 1 where
       run : {here : Activation} {c : Command} {out : List Event} {bytes : Bytes} {wanted : Wanted}
-          → CanRun (frame_at here.pointer) world.rights bytes c
+          → CanRun (frame_at here.pointer) (world.rights out) bytes c
           → wanted.onward out (after (frame_at here.pointer) c bytes)
           → Runs here (Statement.run c) out bytes wanted
       then :
@@ -208,7 +216,7 @@ mod _ (world : World) where
       branch :
           {here : Activation} {test : Word} {a b : Statement} {out : List Event} {bytes : Bytes}
           {wanted : Wanted}
-          → CanCompute (frame_at here.pointer) world.rights bytes test
+          → CanCompute (frame_at here.pointer) (world.rights out) bytes test
           → (¬ (value (frame_at here.pointer) bytes test ≡ 0) → Runs here a out bytes wanted)
           → (value (frame_at here.pointer) bytes test ≡ 0 → Runs here b out bytes wanted)
           → Runs here (Statement.branch test a b) out bytes wanted
@@ -229,7 +237,7 @@ mod _ (world : World) where
           → wanted.leaving depth out bytes
           → Runs here (Statement.exit depth) out bytes wanted
       return : {here : Activation} {a : Word} {out : List Event} {bytes : Bytes} {wanted : Wanted}
-          → CanCompute (frame_at here.pointer) world.rights bytes a
+          → CanCompute (frame_at here.pointer) (world.rights out) bytes a
           → wanted.returning (value (frame_at here.pointer) bytes a) out bytes
           → Runs here (Statement.return a) out bytes wanted
       call :
@@ -244,9 +252,10 @@ mod _ (world : World) where
               bytes
           → CanRun
               (frame_at here.pointer)
-              world.rights bytes
+              (world.rights out)
+              bytes
               (leave_on_stack here.size 0 (after_registers register_arguments arguments))
-          → CanPass here.pointer now (registered register_arguments arguments)
+          → CanPass out here.pointer now (registered register_arguments arguments)
           → (¬ (world.limit + f.size + 16 ≤ here.pointer - here.size) → stops Status.trapped out)
           → (world.limit + f.size + 16 ≤ here.pointer - here.size
               → (link : ℕ) → link < 2 ^ 64
@@ -260,8 +269,8 @@ mod _ (world : World) where
                     (given_by here.pointer now (registered register_arguments arguments))
                     now)
                   (finishing (here.pointer - here.size - 16) here.pointer link λ result out' later.
-                    CanCompute (frame_at here.pointer) world.rights later to
-                    × AllIn world.rights.may_write (value (frame_at here.pointer) later to) 8
+                    CanCompute (frame_at here.pointer) (world.rights out') later to
+                    × AllIn (world.rights out').may_write (value (frame_at here.pointer) later to) 8
                     × wanted.onward out'
                         (stored 8 (value (frame_at here.pointer) later to) result later)))
           → Runs here (Statement.call k arguments to) out bytes wanted
@@ -271,10 +280,10 @@ mod _ (world : World) where
           → world.may_ask ≡ true
           → value (frame_at here.pointer) bytes address ≡ from
           → value (frame_at here.pointer) bytes size ≡ count
-          → CanPass here.pointer bytes [ file, address, size ]
+          → CanPass out here.pointer bytes [ file, address, size ]
           → count < 2 ^ 31
           → from + count ≤ 2 ^ 47
-          → AllIn world.rights.may_read from count
+          → AllIn (world.rights out).may_read from count
           → ((sent : ℕ) (out' : List Event)
               → sent ≤ count
               → out' ≡ out
@@ -282,8 +291,11 @@ mod _ (world : World) where
               → stops Status.killed out'
                 × ((answer : ℕ)
                     → Answers sent answer
-                    → CanCompute (frame_at here.pointer) world.rights bytes to
-                      × AllIn world.rights.may_write (value (frame_at here.pointer) bytes to) 8
+                    → CanCompute (frame_at here.pointer) (world.rights out') bytes to
+                      × AllIn
+                          (world.rights out').may_write
+                          (value (frame_at here.pointer) bytes to)
+                          8
                       × wanted.onward out'
                           (stored 8 (value (frame_at here.pointer) bytes to) answer bytes)))
           → Runs here (Statement.write file address size to) out bytes wanted
@@ -293,30 +305,30 @@ mod _ (world : World) where
           → world.may_ask ≡ true
           → callOf number ≡ some kind
           → given ≡ given_by here.pointer bytes arguments
-          → CanPass here.pointer bytes arguments
-          → CanRead world.rights.may_read given bytes kind.reads
-          → CanFill world.rights.may_write given bytes kind.fills
+          → CanPass out here.pointer bytes arguments
+          → CanRead (world.rights out).may_read given bytes kind.reads
+          → CanFill (world.rights out).may_write given bytes kind.fills
           → ((got : List (BitVec 8)) (x0 : ℕ) (failed : Bool) (out' : List Event) (now : Bytes)
               → Gives given bytes kind.fills got
               → Returns kind.fills got x0 failed
               → out' ≡ out ++ [ asked_for kind given bytes got x0 failed ]
               → now ≡ filled given kind.fills got bytes
-              → CanCompute (frame_at here.pointer) world.rights now to
-                × AllIn world.rights.may_write (value (frame_at here.pointer) now to) 8
+              → CanCompute (frame_at here.pointer) (world.rights out') now to
+                × AllIn (world.rights out').may_write (value (frame_at here.pointer) now to) 8
                 × wanted.onward out'
                     (stored 8 (value (frame_at here.pointer) now to) (answer_of x0 failed) now))
           → Runs here (Statement.ask number arguments to) out bytes wanted
       quit : {here : Activation} {a : Word} {out : List Event} {bytes : Bytes} {wanted : Wanted}
           → world.may_ask ≡ true
-          → CanCompute (frame_at here.pointer) world.rights bytes a
+          → CanCompute (frame_at here.pointer) (world.rights out) bytes a
           → stops (Status.exited (value (frame_at here.pointer) bytes a # 8)) out
           → Runs here (Statement.quit a) out bytes wanted
       compute :
           {here : Activation} {op : Operation} {arguments : List Word} {to : Word}
           {out : List Event} {bytes : Bytes} {wanted : Wanted}
-          → CanPass here.pointer bytes arguments
-          → CanCompute (frame_at here.pointer) world.rights bytes to
-          → AllIn world.rights.may_write (value (frame_at here.pointer) bytes to) 8
+          → CanPass out here.pointer bytes arguments
+          → CanCompute (frame_at here.pointer) (world.rights out) bytes to
+          → AllIn (world.rights out).may_write (value (frame_at here.pointer) bytes to) 8
           → wanted.onward out (
               stored 8
                 (value (frame_at here.pointer) bytes to)

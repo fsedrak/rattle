@@ -188,15 +188,16 @@ pub record Calls (world : World) (code : List (BitVec 32)) (entry : Addr) (k : �
   -- The stack may be read and written from the limit up to SP, and is below 2^47.
   pub low : register s stack_register < 2 ^ 47
   pub above : world.limit ≤ register s stack_register
-  pub stack_reads :
-      AllIn world.rights.may_read world.limit (register s stack_register - world.limit)
-  pub stack_writes :
-      AllIn world.rights.may_write world.limit (register s stack_register - world.limit)
+  pub stack_reads : (out : List Event)
+      → AllIn (world.rights out).may_read world.limit (register s stack_register - world.limit)
+  pub stack_writes : (out : List Event)
+      → AllIn (world.rights out).may_write world.limit (register s stack_register - world.limit)
   -- What the functions may touch, the program may touch. It may not write over its code.
-  pub reads :
-      (a : ℕ) → world.rights.may_read a ≡ true → (a < 2 ^ 56) × ((s.mem.perm (a # 64)).read ≡ true)
-  pub writes : (a : ℕ)
-      → world.rights.may_write a ≡ true
+  pub reads : (out : List Event) (a : ℕ)
+      → (world.rights out).may_read a ≡ true
+      → (a < 2 ^ 56) × ((s.mem.perm (a # 64)).read ≡ true)
+  pub writes : (out : List Event) (a : ℕ)
+      → (world.rights out).may_write a ≡ true
       → (a < 2 ^ 56)
         × ((s.mem.perm (a # 64)).write ≡ true)
         × ((a < toNat entry) ⊎ (toNat entry + 4 * length code ≤ a))
@@ -246,11 +247,12 @@ mod _ (world : World) (code : List (BitVec 32)) (entry : Addr) (k : ℕ) (f : Fu
         starts = starts;
         count = count;
         entry = entry;
-        perm = s.mem.perm;
+        perm = λ _. s.mem.perm;
+        steady = λ _ _ _. refl;
         decodes = λ i x is. survives_decodes x (each_survives whole all_survive i x is);
         reads = calls.reads;
-        writes = λ a may.
-            let it = calls.writes a may in
+        writes = λ out a may.
+            let it = calls.writes out a may in
             (it.0, it.1,
               subst (λ n. (a < toNat entry) ⊎ (toNat entry + 4 * n ≤ a)) (sym same) it.2);
         fits = calls.fits;
@@ -268,7 +270,7 @@ mod _ (world : World) (code : List (BitVec 32)) (entry : Addr) (k : ℕ) (f : Fu
         sized = λ k f is. (found k f is).sized;
         checked = λ k f is. (found k f is).checked;
       } in
-      let stands : Stands (setting_at this old stack (some link) calls.old) (starts k) bytes s =
+      let stands : Stands (setting_at this [] old stack (some link) calls.old) (starts k) bytes s =
         record {
           place = calls.place;
           pointer = refl;
@@ -281,7 +283,7 @@ mod _ (world : World) (code : List (BitVec 32)) (entry : Addr) (k : ℕ) (f : Fu
           others = λ q _ _. refl;
           link = λ n is. some-injective _ _ is;
         } in
-      runs_function this {Q = After} k f old stack link calls.old given (λ result _. ends result)
+      runs_function this {Q = After} [] k f old stack link calls.old given (λ result _. ends result)
         (λ _ t it. Goes.here (inr it)) calls.is_function calls.above omega calls.arguments stands
         (λ sits room t i it lies ok ends_there leave.
           runs_statement this {P = After} (λ _ t _ it. Goes.here (inr it))

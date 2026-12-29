@@ -60,7 +60,7 @@ mod _ (limit thread image : ℕ) where
     image = image;
     thread = thread;
     limit = limit;
-    rights = record { may_read = λ _. true; may_write = λ _. true };
+    rights = λ _. record { may_read = λ _. true; may_write = λ _. true };
     may_ask = false;
   }
 
@@ -167,7 +167,7 @@ mod _ (limit thread image : ℕ) where
                     (subst (λ o. ends (sum_to (suc n)) o now) (sym facts.0) (wanted now facts.5))))
         λ none_left. absurd (omega (at.is_n, none_left))
     where
-      can : CanPass world pointer (entered pointer old link 1 given bytes) [ one_less ]
+      can : CanPass world [] pointer (entered pointer old link 1 given bytes) [ one_less ]
       can = (((omega, λ _ _ _. refl), tt, tt), tt)
 
       one_down : (a : ℕ) → a ≡ suc n → wrap (a + 18446744073709551615) ≡ n

@@ -37,6 +37,8 @@ Operands can be nested 16 deep. `compare_bytes` needs six registers of these.
 
 `call` stores the result, a word, at an address that is computed after the call. `write` does the same with macOS's answer: how many bytes it took, which may be less than all, or 2^64 less the error number. `ask` is the same for the calls of [the model](../../../arm64-model/README.md#what-it-says): `read`, `pread`, `pwrite`, `openat`, `close`, `lseek`, `fstat`, `fstatat`, `unlinkat` and `renameatx_np`. A program has a meaning only if it is right for every answer that macOS may give, as the model says nothing of what is in files. `quit` ends the program from inside any function.
 
+What a program may touch may depend on what has happened so far, for threads that hand memory to each other. `write` and `ask` never change it, and nothing else does yet: there are no operations for threads. In a whole program it is always the data, the stack and what the program is started with.
+
 Threads and other system calls aren't covered. For those, [`../apple`](../apple/README.md) goes through C and clang, without a proof.
 
 `trailing_zeros` and `count_ones` use CTZ and CNT, which need FEAT_CSSC. An M5 Pro has it. `sysctl hw.optional.arm.FEAT_CSSC` tells whether a Mac does.
