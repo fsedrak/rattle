@@ -174,10 +174,10 @@ one_of n m less e = grind
 none_of : (n m : ℕ) → m ≤ n → bit (ltb n m) ≡ 0
 none_of n m less = grind
 
-mod _ {P : Machine → Type 0} (at : Setting) (trapped : (t : Machine) → Trapped t → Goes P t)
-    {bytes : ℕ → ℕ} where
+mod _ {P : Machine → Type 0} (at : Setting) {bytes : ℕ → ℕ} where
   -- X8 is the new SP afterwards, and the arguments are where they were.
   runs_room : (size : ℕ) {i : ℕ} {s : Machine}
+      → (¬ (at.kept limit_register + size + 16 ≤ at.stack) → (t : Machine) → Trapped t → Goes P t)
       → size < 2 ^ 30
       → at.stack < 2 ^ 47
       → at.kept limit_register ≤ at.stack
@@ -190,7 +190,7 @@ mod _ {P : Machine → Type 0} (at : Setting) (trapped : (t : Machine) → Trapp
           → Goes P t)
       → Goes P s
   unfolding room_code
-  runs_room size {i} {s} small low above it lies rest =
+  runs_room size {i} {s} trapped small low above it lies rest =
       let need = size + 16 in
       let l1 = lies_tail lies in
       let l2 = lies_second l1 in
@@ -219,9 +219,10 @@ mod _ {P : Machine → Type 0} (at : Setting) (trapped : (t : Machine) → Trapp
                       ∙ k2 q omega
                       ∙ k1 q omega omega in
                     runs_test at 9 1 omega omega it5 (lies_head l5)
-                      (λ filled t6 it6 same. trapped t6 (
-                        step_bare at (bare at it6) (lies_head (lies_tail l5))
-                        ∙ run_brk t6 (1 # 16)))
+                      (λ filled t6 it6 same.
+                        trapped (λ fits. filled (test ∙ none_of _ _ (omega fits))) t6
+                          (step_bare at (bare at it6) (lies_head (lies_tail l5))
+                            ∙ run_brk t6 (1 # 16)))
                       λ none_left t6 it6 same. elim (dec_le need (at.stack - limit)) [
                         | yes enough ↦
                             rest (omega enough) t6
@@ -374,8 +375,9 @@ five : length link_code ≡ 5
 unfolding link_code
 five = refl
 
-mod _ {P : Machine → Type 0} (at : Setting) (trapped : (t : Machine) → Trapped t → Goes P t) where
+mod _ {P : Machine → Type 0} (at : Setting) where
   pub runs_enter : (size parameters link : ℕ) (given : ℕ → ℕ) {i : ℕ} {bytes : ℕ → ℕ} {s : Machine}
+      → (¬ (at.kept limit_register + size + 16 ≤ at.stack) → (t : Machine) → Trapped t → Goes P t)
       → size < 2 ^ 30
       → 8 * spilled_count parameters ≤ size
       → at.stack < 2 ^ 47
@@ -396,15 +398,15 @@ mod _ {P : Machine → Type 0} (at : Setting) (trapped : (t : Machine) → Trapp
           → Goes P t)
       → Goes P s
   unfolding enter_code entered
-  runs_enter size parameters link given {i} {bytes} {s} small few low above may linked has it lies
-        rest =
+  runs_enter size parameters link given {i} {bytes} {s} trapped small few low above may linked has
+        it lies rest =
       let count = spilled_count parameters in
       let pointer = at.stack - 16 in
       let limit = at.kept limit_register in
       let l2 = lies_second lies in
       let l3 = lies_second l2 in
       let last = subtract_number 9 12 (8 * count) ∷ spills count count in
-      runs_room at trapped size small low above it (lies_first lies) λ room t it1 new k1.
+      runs_room at size trapped small low above it (lies_first lies) λ room t it1 new k1.
         let fits : pointer < 2 ^ 47 = omega in
         let into = inside at pointer size fits in
         runs_link at size fits linked omega new (λ a from to. may a omega omega) it1 (lies_first l2)

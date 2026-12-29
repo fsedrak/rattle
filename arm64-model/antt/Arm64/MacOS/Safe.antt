@@ -2,7 +2,7 @@
 -- How to prove `Correct`: follow the program from its start, for every choice, to its end.
 from Arm64.Decode use decode
 from Arm64.Instr use Instr
-from Arm64.Instr.Instr use svc
+from Arm64.Instr.Instr use brk, svc
 from Arm64.MacOS.MachO use File, Image, guard, parse
 from Arm64.MacOS.Process use
     Choice, Correct, Event, Process, Reply, Runs, Started, Status, answered, bytesAt, call,
@@ -17,12 +17,14 @@ from Prim.Native.Nat use ◌<◌, ◌≤◌
 use X86.Base.Bits
 from X86.Init use
     BitVec, Bool, List, Nat, Option, [], addBits, addNat, eqBits, false, inl, inr, modNat, none,
-    refl, some, subNat, suc, true, zero, if◌then◌else◌, ◌#◌, ◌%◌, ◌&&◌, ◌++◌, ◌+◌, ◌-◌, ◌==◌, ◌^◌,
-    ◌∷◌, ◌≡◌, ◌≢◌, ◌⊎◌
+    refl, some, subNat, suc, true, zero, !◌, if◌then◌else◌, ◌#◌, ◌%◌, ◌&&◌, ◌++◌, ◌+◌, ◌-◌, ◌==◌,
+    ◌^◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌⊎◌
+from X86.Proofs.Basics use and_left, and_right
 use X86.Std.BitVec
 use X86.Std.List
 use X86.Std.Nat
 use X86.Std.Option
+from std.Bool use false≢true
 from std.Option use none-ne-some, some-injective
 from std.Path use ap, subst, sym, ◌∙◌
 
@@ -55,6 +57,7 @@ step_none p c ended = go p.status ended
     go Status.running h = absurd (h refl)
     go (Status.exited _) h = refl
     go Status.killed h = refl
+    go Status.trapped h = refl
 
 pub Safe-done : (post : Post) (n : Nat) (p : Process) (before : List Event)
     → p.status ≢ Status.running
@@ -139,19 +142,32 @@ at_end post (suc n) p es (inr h) ended =
     is_none none e t = grind
     is_none (some a) e t = none-ne-some a (sym e)
 
+-- How long it takes at most may depend on where macOS puts things.
+pub correct_of_each : (f : File) (post : Post)
+    → Option.isSome (parse f) ≡ true
+    → ((image : Image) (slide : Addr) (p : Process)
+        → Started f image slide p
+        → (n : Nat) × Safe post n p [])
+    → Correct f post
+correct_of_each f post loadable h = record {
+  loadable = loadable;
+  goesOn = λ image slide p k es q start run going.
+      let (n, safe) = h image slide p start in
+      can_go post (n - k) q es (Safe-run post n k p q [] es safe run).1 going;
+  ends = λ image slide p start.
+      let (n, safe) = h image slide p start in
+      (n, λ k es q run. (Safe-run post n k p q [] es safe run).0);
+  result = λ image slide p k es q start run ended.
+      let (n, safe) = h image slide p start in
+      at_end post (n - k) q es (Safe-run post n k p q [] es safe run).1 ended;
+}
+
 pub correct_of_safe : (f : File) (post : Post) (n : Nat)
     → Option.isSome (parse f) ≡ true
     → ((image : Image) (slide : Addr) (p : Process) → Started f image slide p → Safe post n p [])
     → Correct f post
-correct_of_safe f post n loadable h = record {
-  loadable = loadable;
-  goesOn = λ image slide p k es q start run going.
-      can_go post (n - k) q es (Safe-run post n k p q [] es (h image slide p start) run).1 going;
-  ends = λ image slide p start.
-      (n, λ k es q run. (Safe-run post n k p q [] es (h image slide p start) run).0);
-  result = λ image slide p k es q start run ended.
-      at_end post (n - k) q es (Safe-run post n k p q [] es (h image slide p start) run).1 ended;
-}
+correct_of_safe f post n loadable h =
+    correct_of_each f post loadable λ image slide p start. (n, h image slide p start)
 
 -- ## Rules for one step
 
@@ -166,7 +182,18 @@ Safe-known post n p before f e h = inr ((plainChoice, ap Option.isSome (e plainC
     λ c es q s.
       subst (λ r. Safe post n r.1 (before ++ r.0)) (some-injective _ _ (sym (e c) ∙ s)) (h c))
 
--- The instruction at word `i` of loaded code. X18 may be anything after it.
+-- One instruction, whatever it is. X18 may be anything after it.
+pub Safe-step : (post : Post) (n : Nat) (s t : Machine) (before : List Event)
+    → Arm64.Machine.step s ≡ Result.ok t
+    → ((v : BitVec 64) → Safe post n (going (withX18 t v)) before)
+    → Safe post (suc n) (going s) before
+unfolding step continue
+Safe-step post n s t before e h =
+    Safe-known post n (going s) before (λ c. ([], going (withX18 t c.x18)))
+      (λ c. ap (continue s c) e)
+      λ c. subst (Safe post n (going (withX18 t c.x18))) (sym (append_nil before)) (h c.x18)
+
+-- The instruction at word `i` of loaded code
 pub Safe-at :
     (post : Post) (n : Nat) (s t : Machine) (before : List Event) (entry : Addr)
     (code : List (BitVec 32)) (i : Nat) (w : BitVec 32) (instr : Instr)
@@ -177,11 +204,8 @@ pub Safe-at :
     → run s instr ≡ Result.ok t
     → ((v : BitVec 64) → Safe post n (going (withX18 t v)) before)
     → Safe post (suc n) (going s) before
-unfolding step continue
 Safe-at post n s t before entry code i w instr loaded pc inside known e h =
-    Safe-known post n (going s) before (λ c. ([], going (withX18 t c.x18)))
-      (λ c. ap (continue s c) (Run.step_code s entry code i w instr loaded pc inside known ∙ e))
-      λ c. subst (Safe post n (going (withX18 t c.x18))) (sym (append_nil before)) (h c.x18)
+    Safe-step post n s t before (Run.step_code s entry code i w instr loaded pc inside known ∙ e) h
 
 -- An SVC at word `i` of loaded code stops the machine for the kernel.
 pub step_svc : (s : Machine) (entry : Addr) (code : List (BitVec 32)) (i : Nat) (w : BitVec 32)
@@ -224,6 +248,32 @@ Safe-exit post n s before stop number h =
     ended : {b : BitVec 8} → Status.exited b ≡ Status.running → ⊥
     ended e = grind
 
+-- A `BRK #1` at word `i` of loaded code stops the machine for the kernel.
+pub step_brk : (s : Machine) (entry : Addr) (code : List (BitVec 32)) (i : Nat) (w : BitVec 32)
+    → CodeAt s.mem entry code
+    → s.regs.pc ≡ wordAt entry i
+    → List.get? code i ≡ some w
+    → decode w ≡ some (brk (1 # 16))
+    → Arm64.Machine.step s ≡ Result.error (Stop.exit (Exit.brk (1 # 16)))
+unfolding Arm64.Unfold.all
+step_brk s entry code i w loaded pc inside known =
+    Run.step_code s entry code i w (brk (1 # 16)) loaded pc inside known
+
+pub Safe-trap : (post : Post) (n : Nat) (s : Machine) (before : List Event)
+    → Arm64.Machine.step s ≡ Result.error (Stop.exit (Exit.brk (1 # 16)))
+    → post Status.trapped before
+    → Safe post (suc n) (going s) before
+unfolding step continue BitVec.ofNat BitVec.toNat
+Safe-trap post n s before stop h =
+    let last : Process = record { machine = s; status = Status.trapped } in
+    Safe-known post n (going s) before (λ _. ([], last)) (λ c. ap (continue s c) stop)
+      λ c.
+        Safe-done post n last (before ++ []) (λ e. ended e)
+          (subst (post last.status) (sym (append_nil before)) h)
+  where
+    ended : Status.trapped ≡ Status.running → ⊥
+    ended e = grind
+
 dead : Status.killed ≡ Status.running → ⊥
 dead e = grind
 
@@ -253,7 +303,10 @@ pub Safe-write : (post : Post) (k n : Nat) (s : Machine) (before : List Event)
           },
         ] in
           ((c : Choice) → Safe post k (going (returned s c (sent # 64) false)) out)
-          × ((c : Choice) (errno : BitVec 64) → Safe post k (going (returned s c errno true)) out)
+          × ((c : Choice) (errno : BitVec 64)
+              → errno ≢ 0 # 64
+              → BitVec.toNat errno < 4096
+              → Safe post k (going (returned s c errno true)) out)
           × post Status.killed out)
     → Safe post (suc k) (going s) before
 unfolding Safe call write answered BitVec.ofNat BitVec.toNat guard plainChoice
@@ -292,6 +345,9 @@ Safe-write post k n s before stop number size small low readable h =
     small_nat : (n : Nat) → n < 2 ^ 31 → n % 2 ^ 64 ≡ n
     small_nat n h = omega
 
+    nonzero : (e : BitVec 64) → ! (e == 0 # 64) ≡ true → e ≢ 0 # 64
+    nonzero e t is = false≢true (sym (ap (λ b. ! (b == 0 # 64)) is) ∙ t)
+
     ends : (c : Choice) (e : List Event) (q : Process) (r : Reply)
         → (((c' : Choice)
               → Safe post k (going (returned s c' (c.sent # 64) false)) (
@@ -302,6 +358,8 @@ Safe-write post k n s before stop number size small low readable h =
                     },
                   ]))
             × ((c' : Choice) (errno : BitVec 64)
+                → errno ≢ 0 # 64
+                → BitVec.toNat errno < 4096
                 → Safe post k (going (returned s c' errno true)) (
                     before ++ [
                       record {
@@ -330,7 +388,8 @@ Safe-write post k n s before stop number size small low readable h =
         subst (λ r. Safe post k r.1 (before ++ r.0)) (some-injective _ _ g) (h.0 c)
     ends c e q (Reply.fails errno) h g =
         subst (λ r. Safe post k r.1 (before ++ r.0)) (some-injective _ _ (guarded _ _ _ g).1)
-          (h.1 c errno)
+          let (good, _) = guarded _ _ _ g in
+            h.1 c errno (nonzero errno (and_left _ _ good)) (Nat.le_of_ble _ _ (and_right _ _ good))
     ends c e q Reply.kills h g =
         subst (λ r. Safe post k r.1 (before ++ r.0)) (some-injective _ _ g)
           (Safe-done post k _ _ (λ e. dead e) h.2)

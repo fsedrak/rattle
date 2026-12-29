@@ -130,6 +130,22 @@ theorem Safe.exit {n : Nat} {s : Machine} {before : List Event}
   obtain ⟨rfl, rfl⟩ := h'
   exact .done (by simp) (by simpa using h)
 
+/-- A `BRK #1` at word `i` of loaded code stops the machine for the kernel. -/
+theorem step_brk {s : Machine} {entry : Addr} {code : List (BitVec 32)} (i : Nat)
+    (loaded : CodeAt s.mem entry code) (pc : s.regs.pc = wordAt entry i) (inside : i < code.length)
+    (known : decode code[i] = some (.brk 1)) : s.step = .error (.exit (.brk 1#16)) :=
+  step_code i loaded pc inside known
+
+theorem Safe.trap {n : Nat} {s : Machine} {before : List Event}
+    (stop : s.step = .error (.exit (.brk 1#16))) (h : post .trapped before) :
+    Safe post (n + 1) ⟨s, .running⟩ before := by
+  have step (c : Choice) : Process.step ⟨s, .running⟩ c = some ([], ⟨s, .trapped⟩) := by
+    simp only [Process.step, stop]
+  refine .inr ⟨⟨{}, _, step _⟩, fun c es q h' => ?_⟩
+  rw [step, Option.some.injEq, Prod.mk.injEq] at h'
+  obtain ⟨rfl, rfl⟩ := h'
+  exact .done (by simp) (by simpa using h)
+
 /-- A write of `n` bytes, of which any number may be out when it returns, fails or is the end. -/
 theorem Safe.write {k n : Nat} {s : Machine} {before : List Event}
     (call : s.step = .error (.exit (.svc 0x80#16))) (number : s.regs.x[16] = 4#64)
@@ -138,7 +154,8 @@ theorem Safe.write {k n : Nat} {s : Machine} {before : List Event}
     (h : ∀ sent, sent ≤ n →
       let out := before ++ [⟨s.regs.x[0].setWidth 32, bytesAt s.mem s.regs.x[1] sent⟩]
       (∀ c, Safe post k ⟨returned s c (.ofNat 64 sent) false, .running⟩ out) ∧
-      (∀ c errno, Safe post k ⟨returned s c errno true, .running⟩ out) ∧ post .killed out) :
+      (∀ c errno, errno ≠ 0 → errno.toNat < 4096 →
+        Safe post k ⟨returned s c errno true, .running⟩ out) ∧ post .killed out) :
     Safe post (k + 1) ⟨s, .running⟩ before := by
   have four : ¬(4#64 = 1#64) := by decide
   have count : s.regs.x[2].toNat = n := by
@@ -158,10 +175,13 @@ theorem Safe.write {k n : Nat} {s : Machine} {before : List Event}
       obtain ⟨rfl, rfl⟩ := step
       exact done c
     · simp only [Option.bind_eq_some_iff] at step
-      obtain ⟨_, _, step⟩ := step
+      obtain ⟨_, errno, step⟩ := step
       simp only [Option.pure_def, Option.some.injEq, Prod.mk.injEq] at step
       obtain ⟨rfl, rfl⟩ := step
-      exact fails c _
+      simp only [guard] at errno
+      split at errno
+      · next h => exact fails c _ h.1 h.2
+      · simp at errno
     · simp only [Option.pure_def, Option.some.injEq, Prod.mk.injEq] at step
       obtain ⟨rfl, rfl⟩ := step
       exact .done (by simp) kills

@@ -34,7 +34,7 @@ pub twelve : (n : ℕ) → n < 4096 → toNat (Bits.zext 64 (n # 12)) ≡ n
 unfolding Bits.zext BitVec.setWidth BitVec.ofNat BitVec.toNat
 twelve n small = omega
 
-zero_wide : toNat (Bits.zext 64 (0 # 16)) ≡ 0
+pub zero_wide : toNat (Bits.zext 64 (0 # 16)) ≡ 0
 unfolding toNat Bits.zext BitVec.setWidth BitVec.ofNat
 zero_wide = refl
 
@@ -128,12 +128,12 @@ mod _ (at : Setting) where
 
 -- ---- Loops
 
-below_zero : (m k : ℕ) → suc k ≤ m → Int.subNatNat (m - suc k) m ≡ Int.Int.negSucc k
+pub below_zero : (m k : ℕ) → suc k ≤ m → Int.subNatNat (m - suc k) m ≡ Int.Int.negSucc k
 below_zero m k less =
     let e : m - (m - suc k) ≡ suc k = omega in
     ap (λ d. elim d [ zero ↦ Int.Int.ofNat (m - suc k - m) | suc j ↦ Int.Int.negSucc j ]) e
 
-negative : (k : ℕ) → k < 2 ^ 32 → BitVec.ofInt 64 (Int.Int.negSucc k) ≡ (2 ^ 64 - suc k) # 64
+pub negative : (k : ℕ) → k < 2 ^ 32 → BitVec.ofInt 64 (Int.Int.negSucc k) ≡ (2 ^ 64 - suc k) # 64
 unfolding BitVec.ofInt
 negative k small =
     let whole : k % 2 ^ 64 ≡ k = omega in

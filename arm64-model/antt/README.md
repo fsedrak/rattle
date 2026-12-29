@@ -32,7 +32,7 @@ No theorem says that a definition here means the same as its Lean twin, so `../t
 
 - random instructions with random registers and memory: the whole state after, or the reason for the stop;
 - 40 random words for each of these, near the encodings that the model knows: which of them `decode` accepts;
-- two executables, with each bit of their headers changed in turn: whether `parse` accepts the file, and the segments and entry it finds;
+- three executables, with each bit of their headers changed in turn: whether `parse` accepts the file, and the segments and entry it finds;
 - runs of these executables from `launch`, with random answers from macOS: the output, status and registers.
 
 The script then puts a wrong number in a few of these, which must fail. `Started`, `Runs`, `Correct` and the statements of the theorems were compared by reading only.

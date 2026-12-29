@@ -24,6 +24,7 @@ SLOTS = 4  # words of its own that a function has, of which the last two count l
 class Maker:
     """Makes the body of one function. Every read is of something written before: a function's parameters, its own words,
     which it sets first, or data. So nothing depends on where calls return to, which the stack also holds."""
+    first = 0  # the first function that others may call
 
     def __init__(self, r, me, functions):
         self.r, self.me, self.functions = r, me, functions  # `functions` has how many parameters each has
@@ -38,11 +39,15 @@ class Maker:
     def parameter(self, i):
         return f"(Word.load Bits64 (Word.below {8 * (i + 1)}))" if i < 8 else f"(Word.load Bits64 (Word.above {8 * i - 48}))"
 
+    def at(self, i):
+        """The address of byte `i` of the data"""
+        return f"(Word.number {START + i})"
+
     def data(self, size=8):
         r = self.r
         if r.random() < 0.3:
-            return f"(Word.binary Binary.add (Word.number {START}) (Word.binary Binary.and {self.word(1)} (Word.number 127)))"
-        return f"(Word.number {START + r.randrange(SIZE - size + 1)})"
+            return f"(Word.binary Binary.add {self.at(0)} (Word.binary Binary.and {self.word(1)} (Word.number 127)))"
+        return self.at(r.randrange(SIZE - size + 1))
 
     def word(self, depth):
         r = self.r
@@ -55,7 +60,7 @@ class Maker:
             return f"(Word.load Bits64 {self.slot(r.randrange(SLOTS))})"
         if kind == 4:
             return r.choice((self.slot(0), "Word.thread_pointer", "(Word.address_of (Item.static_item 0))",
-                             f"(Word.load Bits8 (Word.number {START + r.randrange(SIZE)}))"))
+                             f"(Word.load Bits8 {self.at(r.randrange(SIZE))})"))
         if kind == 5:
             return f"(Word.unary {r.choice(UNARY)} {self.word(depth - 1)})"
         if kind == 6:
@@ -75,7 +80,7 @@ class Maker:
     def call(self):
         r = self.r
         self.calls += 1
-        k = r.randrange(len(self.functions))
+        k = r.randrange(self.first, len(self.functions))
         # The first argument is how many calls deep the callee may still go.
         given = [f"(Word.binary Binary.subtract {self.parameter(0)} (Word.number 1))"]
         given += [self.word(r.choice((0, 1, 2))) for _ in range(self.functions[k] - 1)]
@@ -94,7 +99,7 @@ class Maker:
             return self.store(self.target(), self.word(3))
         if kind == 2:
             n = r.randrange(40)
-            return f"(Statement.run (Command.fill_bytes (Word.number {START + r.randrange(SIZE - n)}) {self.word(1)} (Word.number {n})))"
+            return f"(Statement.run (Command.fill_bytes {self.at(r.randrange(SIZE - n))} {self.word(1)} (Word.number {n})))"
         if kind == 3:
             return f"(Statement.branch {self.word(2)} {self.statement(depth - 1, around, loops)} {self.statement(depth - 1, around, loops)})"
         if kind == 4:
@@ -153,7 +158,7 @@ def known():
 HEADER = f"""from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌
 from Rattle.assembler.specs.Instructions use Bits16, Bits32, Bits64, Bits8
 from RattleArm64.Assembly use compile_program
-from RattleArm64.Evaluate use Outcome, evaluate
+from RattleArm64.Evaluate use Outcome, evaluate, simple_host
 from RattleArm64.Functions use Function, Statement, spilled_count
 from RattleArm64.Meaning use Bytes, World, entered
 use RattleMini.Item
@@ -165,7 +170,7 @@ use X86.Std.BitVec
 use X86.Std.List
 from X86.Std.List use get?
 from native.Bool use leb
-from std.Bool use cond, true
+from std.Bool use cond, false, true
 from std.List use [], map, ◌∷◌
 from std.Option use Option, none, some
 
@@ -185,6 +190,7 @@ world functions room = record {{
   thread = {THREAD};
   limit = {TOP} - room;
   rights = record {{ may_read = λ _. true; may_write = λ _. true }};
+  may_ask = false;
 }}
 
 argument : List ℕ → ℕ → ℕ
@@ -192,8 +198,8 @@ argument given n = elim (get? given n) [ some a ↦ a | none ↦ 0 ]
 
 -- [1, the result, the data], [2] if there is no room, or [3] if something is wrong
 seen : Outcome → List ℕ
-seen (Outcome.returning result bytes) = 1 ∷ (result ∷ map (λ i. bytes ({START} + i)) (List.range {SIZE}))
-seen Outcome.overflowed = [ 2 ]
+seen (Outcome.returning result _ bytes) = 1 ∷ (result ∷ map (λ i. bytes ({START} + i)) (List.range {SIZE}))
+seen (Outcome.overflowed _) = [ 2 ]
 seen _ = [ 3 ]
 
 meaning : List Function → (room : ℕ) → List ℕ → List ℕ
@@ -202,8 +208,8 @@ meaning functions room given = elim functions [
   | f ∷ rest ↦
       cond (leb (f.size + 16) room)
         (seen
-          (evaluate (world (f ∷ rest) room) 12345 {FUEL}
-            (record {{ pointer = {TOP} - 16; size = f.size }}) f.body
+          (evaluate (world (f ∷ rest) room) (simple_host λ _. false) 12345 {FUEL}
+            (record {{ pointer = {TOP} - 16; size = f.size }}) f.body []
             (entered ({TOP} - 16) {OLD} 12345 (spilled_count f.parameters) (argument given)
               first_byte)))
         [ 2 ]

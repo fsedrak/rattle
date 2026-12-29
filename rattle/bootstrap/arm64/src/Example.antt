@@ -2,6 +2,8 @@
 
 -- A function that calls itself, and a proof about it by `Meaning`: 1 + 2 + … + n.
 
+pub mod Hello
+from Arm64.MacOS.Process use Event, Status
 from Arm64.Machine use Machine
 from Arm64.Proofs.Run use Reaches
 from Arm64.State use Addr
@@ -22,10 +24,10 @@ from RattleArm64.Theorem.Functions use Calls, Returned, functions_correct
 from RattleMini.Words use Binary, Word
 from RattleMiniProof.Machine.Meaning use CanCompute, CanRun, after, value
 from X86.Init use BitVec, addNat, ◌+◌, ◌⊎◌
-from std.Bool use true
+from std.Bool use false, true
 from std.List use List, [], ◌∷◌
 from std.Option use none, some
-from std.Path use refl, subst, ◌∙◌, ◌≡◌
+from std.Path use refl, subst, sym, ◌∙◌, ◌≡◌
 
 one_less : Word
 one_less = Word.binary Binary.subtract (parameter 0) (Word.number 1)
@@ -58,6 +60,7 @@ mod _ (limit thread image : ℕ) where
     thread = thread;
     limit = limit;
     rights = record { may_read = λ _. true; may_write = λ _. true };
+    may_ask = false;
   }
 
   small_sum : (n : ℕ) → n ≤ 2 ^ 16 → sum_to n ≤ n * 2 ^ 16
@@ -102,58 +105,65 @@ mod _ (limit thread image : ℕ) where
       }
 
   pub totals :
-      (n pointer old link : ℕ) (given : ℕ → ℕ) (bytes : Bytes)
-      (ends : (result : ℕ) → Bytes → Type 0)
+      (stops : Status → List Event → Type 0) (out : List Event) (n pointer old link : ℕ)
+      (given : ℕ → ℕ) (bytes : Bytes) (ends : (result : ℕ) → List Event → Bytes → Type 0)
       → n < 2 ^ 16
       → 16 ≤ pointer
       → pointer < 2 ^ 47
       → old < 2 ^ 64
       → link < 2 ^ 64
       → given 0 ≡ n
-      → ((later : Bytes) → ((b : ℕ) → pointer + 16 ≤ b → later b ≡ bytes b) → ends (sum_to n) later)
-      → Runs world
+      → stops Status.trapped out
+      → ((later : Bytes)
+          → ((b : ℕ) → pointer + 16 ≤ b → later b ≡ bytes b)
+          → ends (sum_to n) out later)
+      → Runs world stops
           (record { pointer = pointer; size = 16 })
-          total.body
+          total.body out
           (entered pointer old link 1 given bytes)
           (finishing pointer old link ends)
   unfolding total sum_to value CanCompute CanPass CanRun given_by registered after_registers
       leave_on_stack after one_less rest_of_it parameter spilled_count
-  totals zero pointer old link given bytes ends few room low old_small link_small is wanted =
+  totals stops out zero pointer old link given bytes ends few room low old_small link_small is short
+        wanted =
       let at = started zero pointer old link given bytes few room old_small link_small is in
       Runs.branch (omega, λ _ _ _. refl) (λ filled. absurd (filled at.is_n))
         λ _. Runs.return tt ((at.old_is, at.link_is), wanted _ at.above)
-  totals (suc n) pointer old link given bytes ends few room low old_small link_small is wanted =
+  totals stops out (suc n) pointer old link given bytes ends few room low old_small link_small is
+        short wanted =
       let at = started (suc n) pointer old link given bytes few room old_small link_small is in
       let memory = entered pointer old link 1 given bytes in
       Runs.branch (omega, λ _ _ _. refl)
         (λ _.
           Runs.then
-            (λ now.
-              (load 8 pointer now ≡ old)
+            (λ out' now.
+              (out' ≡ out)
+              × (load 8 pointer now ≡ old)
               × (load 8 (pointer + 8) now ≡ link)
               × (load 8 (pointer - 8) now ≡ suc n)
               × (load 8 (pointer - 16) now ≡ sum_to n)
               × ((b : ℕ) → pointer + 16 ≤ b → now b ≡ bytes b))
-            (Runs.call total refl refl memory refl tt can λ space link' small'.
-              totals n (pointer - 16 - 16) pointer link' _ memory _ omega omega omega omega small'
-                less
-                λ later same.
-                  let next = stored 8 (pointer - 16) (sum_to n) later in
-                  let kept = λ (a : ℕ) (high : pointer ≤ a + 8).
-                    load_apart 8 a 8 (pointer - 16) (sum_to n) later omega
-                    ∙ load_same 8 a later memory λ b from to. same b omega in
-                  (omega, λ _ _ _. refl, (kept pointer omega ∙ at.old_is,
-                    kept (pointer + 8) omega ∙ at.link_is, kept (pointer - 8) omega ∙ at.is_n,
-                    load_stored 8 (pointer - 16) (sum_to n) later (omega (small_sum n omega)),
-                    λ b high.
-                      stored_apart 8 (pointer - 16) (sum_to n) later b omega
-                      ∙ same b omega
-                      ∙ at.above b high)))
-            λ now facts.
-              Runs.return ((omega, λ _ _ _. refl), (omega, λ _ _ _. refl), tt) ((facts.0, facts.1),
-                  subst (λ r. ends r now)
-                    (added (load 8 (pointer - 8) now) (load 8 (pointer - 16) now) facts.2 facts.3)
-                    (wanted now facts.4)))
+            (Runs.call total refl refl memory refl tt can (λ _. short)
+              λ space link' small'.
+                totals stops out n (pointer - 16 - 16) pointer link' _ memory _ omega omega omega
+                  omega small' less short
+                  λ later same.
+                    let next = stored 8 (pointer - 16) (sum_to n) later in
+                    let kept = λ (a : ℕ) (high : pointer ≤ a + 8).
+                      load_apart 8 a 8 (pointer - 16) (sum_to n) later omega
+                      ∙ load_same 8 a later memory λ b from to. same b omega in
+                    (omega, λ _ _ _. refl, (refl, kept pointer omega ∙ at.old_is,
+                      kept (pointer + 8) omega ∙ at.link_is, kept (pointer - 8) omega ∙ at.is_n,
+                      load_stored 8 (pointer - 16) (sum_to n) later (omega (small_sum n omega)),
+                      λ b high.
+                        stored_apart 8 (pointer - 16) (sum_to n) later b omega
+                        ∙ same b omega
+                        ∙ at.above b high)))
+            λ out' now facts.
+              Runs.return ((omega, λ _ _ _. refl), (omega, λ _ _ _. refl), tt) ((facts.1, facts.2),
+                  subst (λ r. ends r out' now)
+                    (added (load 8 (pointer - 8) now) (load 8 (pointer - 16) now) facts.3 facts.4)
+                    (subst (λ o. ends (sum_to (suc n)) o now) (sym facts.0) (wanted now facts.5))))
         λ none_left. absurd (omega (at.is_n, none_left))
     where
       can : CanPass world pointer (entered pointer old link 1 given bytes) [ one_less ]
@@ -185,7 +195,8 @@ mod _ (limit thread image : ℕ) where
         ⊎ Trapped t
   unfolding total spilled_count
   total_is_correct code entry given bytes s compiled calls few =
-      functions_correct world code entry 0 total given bytes _ s compiled calls λ room link small.
-        totals (given 0) (register s stack_register - 16) (register s frame_register) link given
-          bytes _ few omega (omega calls.low) (omega calls.old) small refl
-          λ later same. (refl, λ b high. same b omega)
+      functions_correct world code entry 0 total given bytes _ s compiled calls refl (λ _. tt,
+        λ room link small.
+          totals _ [] (given 0) (register s stack_register - 16) (register s frame_register) link
+            given bytes _ few omega (omega calls.low) (omega calls.old) small refl tt
+            λ later same. (refl, λ b high. same b omega))

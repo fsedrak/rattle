@@ -9,11 +9,11 @@ lake build arm64-run
 run=$PWD/.lake/build/bin/arm64-run
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
-for name in hello numbers; do
+for name in hello numbers trap; do
   for level in 0 1 2 3 s; do
     file=$work/$name-O$level
     clang "-O$level" -fno-stack-protector -Wall -o "$file" "../example/$name.c"
-    status=0; "$file" > "$work/out" 2> "$work/err" 17>&- || status=$?
+    status=0; { "$file" > "$work/out" 2> "$work/err" 17>&-; } 2> /dev/null || status=$?
     model=0; "$run" "$file" > "$work/model-out" 2> "$work/model-err" || model=$?
     if cmp "$work/out" "$work/model-out" && cmp "$work/err" "$work/model-err" &&
       [[ $status == "$model" ]]

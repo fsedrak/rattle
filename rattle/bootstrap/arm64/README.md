@@ -1,6 +1,6 @@
 # A proved arm64 backend, begun
 
-This compiles the small language under the [bootstrap backend](../backend), `RattleMini.Words`, and functions made of it, to arm64 machine words, and proves in AnTT that the words do what the language says. The processor is the model of [`arm64-model`](../../../arm64-model/README.md), and what a command means is the same definition that [the x86-64 proof](../proof) uses.
+This compiles the small language under the [bootstrap backend](../backend), `RattleMini.Words`, and functions made of it, to arm64 machine words, and proves in AnTT that the words do what the language says. It also makes whole executables for macOS that write and exit, and proves them from the first instruction to the last. The processor is the model of [`arm64-model`](../../../arm64-model/README.md), and what a command means is the same definition that [the x86-64 proof](../proof) uses.
 
 It is a first part. It can't compile a Rattle program yet: see below.
 
@@ -14,6 +14,10 @@ It is a first part. It can't compile a Rattle program yet: see below.
 
 This asks for a proof that the program has a meaning, `Called` in [`Meaning.antt`](src/Meaning.antt): that it ends, that it reads and writes only what it may, and that no function changes the two words of its frame that say where to return. A program can't assume anything about where that is. [`Example.antt`](src/Example.antt) has such a proof for a function that calls itself.
 
+`programs_correct`, in [`Theorem/Programs.antt`](src/Theorem/Programs.antt), is about whole programs. If `links` holds of a program, and the program has a meaning wherever macOS puts it (`Means`), then `Correct` of [the model](../../../arm64-model/README.md#what-it-says) holds of its executable, byte for byte: however macOS loads the file and answers its calls, the program never faults, it ends, and how it ends and what it has written are as the meaning says. It exits with the low byte of its first function's result, or SIGPIPE kills it at a write, or SIGTRAP does when there is no stack left for a frame. The meaning has to say something of all of these. A program that may run forever has no meaning here.
+
+[`Example/Hello.antt`](src/Example/Hello.antt) uses it: `hello` prints its text and exits with 0, or exits with 1 or is killed after printing a beginning of it, and never runs out of stack.
+
 The code of each word is also decoded again as it is made, and `compile` gives nothing if an instruction doesn't come back. So the proof doesn't trust the encoder.
 
 ## What it covers
@@ -22,14 +26,15 @@ The code of each word is also decoded again as it is made, and `compile` gives n
 |---|---|---|
 | Words | numbers, addresses in the frame and of items, the thread's pointer, loads, all unary and binary operators, `choose`, `compare_bytes` | 128-bit division, and operands nested too deep |
 | Commands | all: `skip`, `then`, `branch`, `store`, `store_long`, `copy`, `move_bytes`, `fill_bytes`, `spread` | |
-| Statements | commands, one after another, `branch`, `block`, `loop`, `exit` from any block or loop around it, `call`, `return` | calls through a pointer, and results of more than one word |
+| Statements | commands, one after another, `branch`, `block`, `loop`, `exit` from any block or loop around it, `call`, `return`, `write` | calls through a pointer, results of more than one word, and all other system calls |
 | Functions | any number of parameters, each a word; they may call each other and themselves | a frame of 2^30 bytes or more, or whose size isn't a multiple of 16; a program of 2^23 instructions or more |
+| Programs | functions, and up to 2^30 bytes of data, with an address for each static | anything from a library, arguments and the environment |
 
 Operands can be nested 16 deep. `compare_bytes` needs six registers of these.
 
-`call` stores the result, a word, at an address that is computed after the call.
+`call` stores the result, a word, at an address that is computed after the call. `write` does the same with macOS's answer: how many bytes it took, which may be less than all, or 2^64 less the error number.
 
-Nothing here covers the rest of a compiler yet: translating Rattle itself, threads, atomic operations, floating point, system calls, or the executable file. For those, [`../apple`](../apple/README.md) goes through C and clang, without a proof.
+Nothing here covers the rest of a compiler yet: translating Rattle itself, threads, atomic operations, floating point, or system calls other than `write` and `exit`. For those, [`../apple`](../apple/README.md) goes through C and clang, without a proof.
 
 `trailing_zeros` and `count_ones` use CTZ and CNT, which need FEAT_CSSC. An M5 Pro has it. `sysctl hw.optional.arm.FEAT_CSSC` tells whether a Mac does.
 
@@ -51,6 +56,25 @@ The first eight arguments are in X0 to X7, and the others are at SP, eight bytes
 
 [`Proofs/Arguments.antt`](src/Proofs/Arguments.antt) proves that a function finds each argument there. A function traps before it stores anything if its frame would go below X26.
 
+## Executables
+
+```
+./build.py Example.Hello hello hello    # makes the executable `hello` of `hello` in src/Example/Hello.antt
+```
+
+| In the file | In memory, from the first byte | What |
+|---|---|---|
+| 0 | 0 | The headers |
+| 4096 | 4096 | The functions, and then the start of the program, 7 instructions |
+| the next page | 2^25 | The data that doesn't start as zeros |
+| after that | | The signature |
+
+The data is always as far from the code, so the code of a function doesn't depend on how much code there is. The program starts by finding out where it is, takes 64 KiB of the stack that macOS gives it as its limit, calls the first function, and exits with the result.
+
+macOS runs only signed files. `file`, in [`Program.antt`](src/Program.antt), leaves room for the signature, and the theorem holds whatever bytes are there. `build.py` makes an ad-hoc signature, which needs no certificate. It isn't proved, and neither is `build.py`, which puts together what `pieces` says. The test compares some bytes of each file with `file`.
+
+`Correct` is about the model's macOS. [What that assumes](../../../arm64-model/README.md#what-is-assumed-of-macos) holds here too.
+
 ## Runs of bytes
 
 `copy`, `move_bytes`, `fill_bytes` and `compare_bytes` go eight bytes at a time, and then one at a time for what remains. `move_bytes` goes down from the end if the bytes go to a place that begins among those they come from, and else up. `spread` goes one at a time if what it repeats is 2 to 7 bytes long. Nothing is unrolled or uses vectors, so short copies of a known size take more instructions than they need.
@@ -64,14 +88,18 @@ The first eight arguments are in X0 to X7, and the others are at SP, eight bytes
 | `src/Code.antt` | The code of each word and command, as instructions of the model |
 | `src/Functions.antt` | Statements and functions, and their code |
 | `src/Meaning.antt` | What statements and functions mean |
+| `src/Program.antt` | Whole programs, and their executables |
 | `src/Evaluate.antt` | Runs a program by its meaning, for the test, with a proof that it agrees with `Meaning.antt` |
 | `src/Assembly.antt` | `compile` and `compile_program`: the instructions as machine words, each checked |
 | `src/Theorem.antt`, `src/Theorem/` | What is proved |
-| `src/Example.antt` | A function that calls itself, and a proof about it |
-| `src/Proofs/` | The proof: numbers, memory, single instructions, operators, loops, words, commands, frames, calls |
+| `src/Example.antt`, `src/Example/` | A function that calls itself, and a program that prints a line, with proofs about them |
+| `src/Proofs/` | The proof: numbers, memory, single instructions, operators, loops, words, commands, frames, calls, writes, and what is where in the file and in memory |
+| `src/Unfold.antt` | The definitions that `refl` needs to see that a program links |
+| `build.py` | Makes an executable of a program, and signs it |
 | `mount.py` | Lays out the arm64 model in `../../build` so that it shares Rattle's copy of the x86 model's library |
 | `test/all.sh` | Checks the proof without the cache, then runs the tests |
 | `test/programs.py` | Compiles random commands, runs them on this Mac and compares all memory with what the commands mean |
 | `test/functions.py` | Does this for random programs of up to three functions, with recursion, loops, up to twelve arguments and stacks that are too small, and compares the result and the data. One program has an answer that is worked out without AnTT |
+| `test/executables.py` | Makes executables of random programs that also write, and compares output and status with what they mean, on macOS and for some also on the Lean version of the model. It closes files, breaks a pipe, and fills the stack to its last byte and beyond |
 
-The tests need an arm64 Mac with Apple's command line tools, and AnTT built in `../../../antt`.
+The programs that run out of stack in the tests leave reports in macOS's Console. The tests need an arm64 Mac with Apple's command line tools, and AnTT built in `../../../antt`.

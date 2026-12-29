@@ -183,6 +183,22 @@ mod _ (s : Machine) where
   unfolding Arm64.Unfold.all advance
   run_cset condition rd nzd = ap Result.ok (written s rd _ _ nzd (self _))
 
+  -- CSNEG
+  pub run_negate_unless : (condition : BitVec 4) (rm rn rd : Reg)
+      → (rm == 31 # 5) ≡ false
+      → (rn == 31 # 5) ≡ false
+      → (rd == 31 # 5) ≡ false
+      → run s (condSelect (1 # 1) (1 # 1) rm condition (1 # 1) rn rd)
+        ≡ Result.ok (
+            wrote s rd
+              (if holds condition s.regs.flags then s.regs.x rn else ~~~ (s.regs.x rm) + 1 # 64))
+  unfolding Arm64.Unfold.all advance
+  run_negate_unless condition rm rn rd nzm nzn nzd = ap Result.ok (
+      written s rd _ _ nzd (
+        self _
+        ∙ ap₂ (λ x y. if holds condition s.regs.flags then x else ~~~ y + 1 # 64)
+            (reg_of s.regs rn nzn) (reg_of s.regs rm nzm)))
+
   -- MOVK
   pub run_movk : (index : BitVec 2) (imm : BitVec 16) (rd : Reg)
       → (rd == 31 # 5) ≡ false

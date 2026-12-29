@@ -55,7 +55,7 @@ notice "instructions" '^case\d+ : \(goesTo .* (\w+)\) ≡ true$'
 "$bin/arm64-check" antt "$seed" 5 > "$work/src/Lib.antt"
 notice "words" '^words\d+ : knows 40 \w+ (\w+) ≡ true$'
 
-for name in hello numbers; do
+for name in hello numbers trap; do
   clang -O1 -fno-stack-protector -Wall -o "$work/$name" "example/$name.c"
   "$bin/arm64-run" --antt "$seed" "$work/$name" > "$work/src/Lib.antt"
   agree "the file $name"

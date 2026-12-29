@@ -4,6 +4,7 @@
 -- the model of arm64 in `arm64-model`.
 
 pub mod Functions
+pub mod Programs
 from Arm64.MacOS.Process use withX18
 from Arm64.Machine use Machine
 from Arm64.Proofs.Memory use plus_zero

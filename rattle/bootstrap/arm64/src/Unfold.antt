@@ -1,0 +1,34 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- `unfolding RattleArm64.Unfold.all` evaluates the compiler and the model, so that `refl` can prove that a
+-- program compiles.
+
+unfoldable pub all : Unit {0}
+unfolding Arm64.Unfold.all RattleArm64.Code.put_part RattleArm64.Code.put_number
+    RattleArm64.Code.unary_code RattleArm64.Code.binary_code RattleArm64.Code.either
+    RattleArm64.Code.repeat RattleArm64.Code.split_count RattleArm64.Code.move_step
+    RattleArm64.Code.moves RattleArm64.Code.moves_down RattleArm64.Code.moves_either_way
+    RattleArm64.Code.fill_step RattleArm64.Code.fills RattleArm64.Code.spreads
+    RattleArm64.Code.skip_step RattleArm64.Code.sign_code RattleArm64.Code.compare_step
+    RattleArm64.Code.compares_bytes RattleArm64.Code.word_code RattleArm64.Code.compiles
+    RattleArm64.Code.command_code RattleArm64.Code.command_compiles RattleArm64.Functions.registered
+    RattleArm64.Functions.after_registers RattleArm64.Functions.leave_on_stack
+    RattleArm64.Functions.spilled_count RattleArm64.Functions.parameter RattleArm64.Functions.spills
+    RattleArm64.Functions.room_code RattleArm64.Functions.link_code RattleArm64.Functions.enter_code
+    RattleArm64.Functions.leave_code RattleArm64.Functions.ask_code RattleArm64.Functions.pass
+    RattleArm64.Functions.keep_code RattleArm64.Functions.statement_code
+    RattleArm64.Functions.can_pass RattleArm64.Functions.statement_compiles
+    RattleArm64.Functions.function_code RattleArm64.Functions.function_compiles
+    RattleArm64.Functions.lay RattleArm64.Functions.are_laid RattleArm64.Functions.sum_of
+    RattleArm64.Functions.sizes RattleArm64.Functions.start_of RattleArm64.Assembly.same
+    RattleArm64.Assembly.survives RattleArm64.Assembly.compile RattleArm64.Assembly.compile_program
+    RattleArm64.Program.start_code RattleArm64.Program.functions_code
+    RattleArm64.Program.program_code RattleArm64.Program.paged RattleArm64.Program.text_size
+    RattleArm64.Program.data_in_file RattleArm64.Program.data_size
+    RattleArm64.Program.signature_start RattleArm64.Program.signature_size
+    RattleArm64.Program.bytes_of RattleArm64.Program.text_of RattleArm64.Program.numbers
+    RattleArm64.Program.segment_command RattleArm64.Program.header RattleArm64.Program.byte_at
+    RattleArm64.Program.file RattleArm64.Program.text_segment RattleArm64.Program.data_segment
+    RattleArm64.Program.last_segment RattleArm64.Program.image RattleArm64.Program.starts_well
+    RattleArm64.Program.links
+all = tt

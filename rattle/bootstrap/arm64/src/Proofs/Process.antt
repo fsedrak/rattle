@@ -1,0 +1,197 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- From `Goes`, which follows one machine, to `Safe`, which follows a process whatever macOS chooses, and
+-- within so many steps.
+
+from Arm64.MacOS.Process use Choice, Event, Reply, Status, bytesAt, returned, withX18
+from Arm64.MacOS.Safe use Post, Safe, Safe-more, Safe-step, Safe-trap, Safe-write, going
+from Arm64.Machine use Machine
+from Prim.Native.Nat use suc, zero, ℕ, ◌<◌, ◌^◌, ◌≤◌
+from RattleArm64.Proofs.Asking use Asked, Came
+from RattleArm64.Proofs.Frames use Trapped
+from RattleArm64.Proofs.Memory use address_number, number_address
+from RattleArm64.Proofs.Scene use Goes
+use X86.Base.Bits
+from X86.Init use BitVec, addNat, ◌#◌, ◌+◌
+from X86.Std.BitVec use toNat, toNat_lt
+from native.Decide use ℕ_discrete
+from std.Bool use Bool, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use ◌≢◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- One bound for many cases
+
+-- A larger bound will do too.
+abbrev Grows : (ℕ → Type 0) → Type 0
+Grows Q = (n k : ℕ) → n ≤ k → Q n → Q k
+
+larger : (n k : ℕ) → (m : ℕ) × (n ≤ m) × (k ≤ m)
+larger n k = (n + k, omega, omega)
+
+below : (Q : ℕ → ℕ → Type 0) (count : ℕ)
+    → ((k : ℕ) → Grows (Q k))
+    → ((k : ℕ) → k < count → (n : ℕ) × Q k n)
+    → (n : ℕ) × ((k : ℕ) → k < count → Q k n)
+below Q zero grows each = (0, λ k none_there. absurd omega)
+below Q (suc count) grows each =
+    let (n, before) = below Q count grows λ k less. each k omega in
+    let (m, last) = each count omega in
+    (n + m,
+      λ k less. elim (ℕ_discrete k count) [
+        | yes is ↦ subst (λ j. Q j (n + m)) (sym is) (grows count m (n + m) omega last)
+        | no other ↦ grows k n (n + m) omega (before k omega)
+      ])
+
+for_words : (Q : BitVec 64 → ℕ → Type 0)
+    → ((v : BitVec 64) → Grows (Q v))
+    → ((v : BitVec 64) → (n : ℕ) × Q v n)
+    → (n : ℕ) × ((v : BitVec 64) → Q v n)
+for_words Q grows each =
+    let (n, all) = below (λ k. Q (k # 64)) (2 ^ 64) (λ k. grows (k # 64)) λ k _. each (k # 64) in
+    (n, λ v. subst (λ v. Q v n) (number_address v) (all (toNat v) (toNat_lt v)))
+
+for_bools : (Q : Bool → ℕ → Type 0)
+    → ((b : Bool) → Grows (Q b))
+    → ((b : Bool) → (n : ℕ) × Q b n)
+    → (n : ℕ) × ((b : Bool) → Q b n)
+for_bools Q grows each =
+    let (n, one) = each true in let (m, other) = each false in (n + m, go n m one other)
+  where
+    go : (n m : ℕ) → Q true n → Q false m → (b : Bool) → Q b (n + m)
+    go n m one other true = grows true n (n + m) omega one
+    go n m one other false = grows false m (n + m) omega other
+
+-- What of a choice counts when a system call returns
+abbrev choice : (x18 x1 : BitVec 64) (n z v : Bool) → Choice
+choice x18 x1 n z v = record {
+  x18 = x18;
+  sent = 0;
+  reply = Reply.done;
+  x1 = x1;
+  flags = record { n = n; z = z; c = false; v = v };
+}
+
+for_choices : (Q : Choice → ℕ → Type 0)
+    → ((c : Choice) → Grows (Q c))
+    → ((c : Choice) → (n : ℕ) × Q c n)
+    → (n : ℕ) × ((x18 x1 : BitVec 64) (n' z v : Bool) → Q (choice x18 x1 n' z v) n)
+for_choices Q grows each =
+    for_words (λ x18 n. (x1 : BitVec 64) (n' z v : Bool) → Q (choice x18 x1 n' z v) n)
+      (λ x18 n k le h x1 n' z v. grows _ n k le (h x1 n' z v))
+      λ x18.
+        for_words (λ x1 n. (n' z v : Bool) → Q (choice x18 x1 n' z v) n)
+          (λ x1 n k le h n' z v. grows _ n k le (h n' z v))
+          λ x1.
+            for_bools (λ n' n. (z v : Bool) → Q (choice x18 x1 n' z v) n)
+              (λ n' n k le h z v. grows _ n k le (h z v))
+              λ n'.
+                for_bools (λ z n. (v : Bool) → Q (choice x18 x1 n' z v) n)
+                  (λ z n k le h v. grows _ n k le (h v))
+                  λ z.
+                    for_bools (λ v n. Q (choice x18 x1 n' z v) n) (λ v. grows _)
+                      λ v. each (choice x18 x1 n' z v)
+
+small_number : (n : ℕ) → n < 4096 → toNat (n # 64) ≡ n
+small_number n small = address_number n omega
+
+-- An error is a number that isn't 0.
+not_zero : (n : ℕ) → suc n < 4096 → suc n # 64 ≢ 0 # 64
+not_zero n small is =
+    let same = sym (small_number (suc n) small) ∙ ap toNat is ∙ small_number 0 omega in omega same
+
+some_error : (error : BitVec 64)
+    → error ≢ 0 # 64
+    → toNat error < 4096
+    → (e : ℕ) × (e < 4095) × (suc e # 64 ≡ error)
+some_error error other small = go (toNat error) refl
+  where
+    go : (n : ℕ) → toNat error ≡ n → (e : ℕ) × (e < 4095) × (suc e # 64 ≡ error)
+    go zero is = absurd (other (sym (number_address error) ∙ ap (◌# 64) is))
+    go (suc e) is = (e, omega (is, small), ap (◌# 64) (sym is) ∙ number_address error)
+
+-- ---- The process
+
+mod _ (post : Post) where
+  -- The process ends as `post` says, if it is here now and `out` has been written.
+  abbrev pub Ends : List Event → Machine → Type 0
+  Ends out s = (n : ℕ) × Safe post n (going s) out
+
+  pub ends : {out : List Event} {s : Machine} → Goes (Ends out) s → Ends out s
+  ends (Goes.here it) = it
+  ends {out} {s} (Goes.next {t = t} first rest) =
+      let (n, all) =
+        for_words (λ v n. Safe post n (going (withX18 t v)) out)
+          (λ v n k le h. Safe-more post n k _ out h le) λ v. ends (rest v) in
+      (suc n, Safe-step post n s t out first all)
+
+  pub trapped_ends :
+      (out : List Event) (t : Machine) → post Status.trapped out → Trapped t → Goes (Ends out) t
+  trapped_ends out t wanted stopped = Goes.here (1, Safe-trap post 0 t out stopped wanted)
+
+  pub writes : Asked Ends post
+  unfolding returned
+  writes out s from count stops number from_is count_is few low readable rest =
+      let sent_to : ℕ → List Event = λ sent. out ++ [
+        record {
+          fd = Bits.zext 32 (s.regs.x (0 # 5));
+          bytes = bytesAt s.mem (s.regs.x (1 # 5)) sent;
+        },
+      ] in
+      let After : ℕ → (c : Choice) (x0 : BitVec 64) (failed : Bool) → ℕ → Type 0 =
+        λ sent c x0 failed n. Safe post n (going (returned s c x0 failed)) (sent_to sent) in
+      let grows =
+        λ (sent : ℕ) (c : Choice) (x0 : BitVec 64) (failed : Bool) (n k : ℕ) (le : n ≤ k)
+            (h : After sent c x0 failed n).
+          Safe-more post n k _ (sent_to sent) h le in
+      let all_sent =
+        below
+          (λ sent n.
+            (x18 x1 : BitVec 64) (n' z v : Bool)
+            → After sent (choice x18 x1 n' z v) (sent # 64) false n)
+          (suc count)
+          (λ sent n k le h x18 x1 n' z v.
+            grows sent (choice x18 x1 n' z v) (sent # 64) false n k le (h x18 x1 n' z v))
+          λ sent less.
+            for_choices (λ c n. After sent c (sent # 64) false n) (λ c. grows sent c _ _)
+              λ c. ends ((rest sent (sent_to sent) omega refl).1 c _ _ Came.wrote_all) in
+      let all_failed =
+        below
+          (λ sent n.
+            (e : ℕ)
+            → e < 4095
+            → (x18 x1 : BitVec 64) (n' z v : Bool)
+            → After sent (choice x18 x1 n' z v) (suc e # 64) true n)
+          (suc count)
+          (λ sent n k le h e small x18 x1 n' z v.
+            grows sent (choice x18 x1 n' z v) (suc e # 64) true n k le (h e small x18 x1 n' z v))
+          λ sent less.
+            below
+              (λ e n.
+                (x18 x1 : BitVec 64) (n' z v : Bool)
+                → After sent (choice x18 x1 n' z v) (suc e # 64) true n)
+              4095
+              (λ e n k le h x18 x1 n' z v.
+                grows sent (choice x18 x1 n' z v) (suc e # 64) true n k le (h x18 x1 n' z v))
+              λ e small.
+                for_choices (λ c n. After sent c (suc e # 64) true n) (λ c. grows sent c _ _)
+                  λ c. ends (
+                    (rest sent (sent_to sent) omega refl).1 c _ _ (
+                      Came.failed (suc e # 64) (not_zero e omega)
+                        (omega (small_number (suc e) omega, small)))) in
+      let (n, good) = all_sent in
+      let (m, bad) = all_failed in
+      Goes.here (suc (n + m),
+        Safe-write post (n + m) count s out stops number
+          (sym (number_address (s.regs.x (2 # 5))) ∙ ap (◌# 64) count_is) few (omega (from_is, low))
+          readable
+          λ sent less.
+            (λ c.
+                grows sent c (sent # 64) false n (n + m) omega
+                  (good sent omega c.x18 c.x1 c.flags.n c.flags.z c.flags.v),
+              λ c error other small.
+                let (e, below_it, same) = some_error error other small in
+                grows sent c error true m (n + m) omega (
+                  subst (λ x. After sent c x true m) same
+                    (bad sent omega e below_it c.x18 c.x1 c.flags.n c.flags.z c.flags.v)),
+              (rest sent (sent_to sent) less refl).0))

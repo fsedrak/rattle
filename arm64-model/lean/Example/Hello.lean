@@ -23,7 +23,7 @@ def helloPost (status : Status) (es : List Event) : Prop :=
     match status with
     | .exited code => code = 0#8 ∧ out = text ∨ code = 1#8 ∧ out <+: text
     | .killed => out <+: text
-    | .running => False
+    | .trapped | .running => False
 
 /-! ## The file -/
 
@@ -254,7 +254,7 @@ theorem loop_safe (loadedImage : image.In helloFile slide m) (low : slide.toNat 
     rw [text_loaded loadedImage i sent (by omega)]
     exact printed_more past
   simp
-  refine ⟨fun c => ?_, fun c errno => ?_, _, out, List.take_prefix ..⟩
+  refine ⟨fun c => ?_, fun c errno _ _ => ?_, _, out, List.take_prefix ..⟩
   · refine .at 7 (instr := .condSelect 1 1 31 3 0 0 0) (by exact loaded)
       (by simp [returned, pc, wordAt, BitVec.add_assoc]) (by decide) (by decide) ?_
     run_instr [withX18, returned]

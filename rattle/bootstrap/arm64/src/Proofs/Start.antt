@@ -1,0 +1,110 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The code that runs a program's first function and then exits.
+
+from Arm64.Instr.Instr use addSubImm, adr
+from Arm64.Machine use Machine, Result, run
+from Arm64.Proofs.Run use addSub_sub, advance, self, written, wrote
+from Arm64.Proofs.Words use toNat_page
+from Arm64.State use Reg
+from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌*◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from RattleArm64.Program use find_image
+from RattleArm64.Proofs.Scene use differs
+from RattleArm64.Proofs.Steps use below_zero, negative
+use X86.Base.Bits
+from X86.Init use
+    BitVec, addBits, addNat, eqBits, subBits, subInt, subNat, if◌then◌else◌, ~~~◌, ◌#◌, ◌&&&◌,
+    ◌+++◌, ◌+◌, ◌-◌, ◌<<<◌, ◌==◌
+use X86.Std.BitVec
+from X86.Std.BitVec use toNat, toNat_lt
+use X86.Std.Int
+use X86.Std.Nat
+from std.Bool use false
+from std.Path use ap, ap₂, refl, ◌∙◌, ◌≡◌
+
+-- ADRP
+run_page : (s : Machine) (low : BitVec 2) (high : BitVec 19) (rd : Reg)
+    → (rd == 31 # 5) ≡ false
+    → run s (adr (1 # 1) low high rd)
+      ≡ Result.ok
+          (wrote s rd ((s.regs.pc &&& ~~~ (0xFFF # 64)) + (Bits.sext 64 (high +++ low) <<< 12)))
+unfolding Arm64.Unfold.all advance
+run_page s low high rd nz = ap Result.ok (written s rd _ _ nz (self _))
+
+-- SUB of a number of 4096-byte pages
+run_less_pages : (s : Machine) (imm : BitVec 12) (rn rd : Reg)
+    → run s (addSubImm (1 # 1) (1 # 1) (0 # 1) (1 # 1) imm rn rd)
+      ≡ Result.ok (wrote s rd (s.regs.x rn - (Bits.zext 64 imm <<< 12)))
+unfolding Arm64.Unfold.all wrote
+run_less_pages s imm rn rd =
+    ap (λ v. Result.ok (wrote s rd v))
+      (self _
+        ∙ addSub_sub (Bits.zext 64 (s.regs.x rn)) (Bits.zext 64 imm <<< 12)
+        ∙ ap (◌- (Bits.zext 64 imm <<< 12)) (self (s.regs.x rn)))
+
+pages_back : (n : ℕ)
+    → 0 < n
+    → n < 2 ^ 16
+    → Bits.sext 64 (((2 ^ 21 - n) / 4) # 19 +++ ((2 ^ 21 - n) % 4) # 2) ≡ (2 ^ 64 - n) # 64
+unfolding BitVec.append BitVec.ofNat BitVec.toNat Bits.sext BitVec.signExtend BitVec.toInt
+pages_back n some_way small =
+    let x = BitVec.append (((2 ^ 21 - n) / 4) # 19) (((2 ^ 21 - n) % 4) # 2) in
+    let is : toNat x ≡ 2 ^ 21 - n = omega in
+    let first : 2 ^ 21 - n ≡ 2 ^ 21 - suc (n - 1) = omega in
+    let last : 2 ^ 64 - suc (n - 1) ≡ 2 ^ 64 - n = omega in
+    let large : Nat.blt (2 * toNat x) (2 ^ 21) ≡ false = grind in
+    ap
+      (λ c.
+        BitVec.ofInt 64
+          (if c then Int.Int.ofNat (toNat x) else Int.Int.ofNat (toNat x) - Int.Int.ofNat (2 ^ 21)))
+      large
+    ∙ ap (λ m. BitVec.ofInt 64 (Int.Int.ofNat m - Int.Int.ofNat (2 ^ 21))) is
+    ∙ ap (BitVec.ofInt 64)
+        (ap (λ m. Int.subNatNat m (2 ^ 21)) first ∙ below_zero (2 ^ 21) (n - 1) omega)
+    ∙ negative (n - 1) omega
+    ∙ ap (◌# 64) last
+
+shifted_back :
+    (n : ℕ) → n < 2 ^ 16 → toNat ((2 ^ 64 - n) # 64 <<< 12) ≡ (2 ^ 64 - 4096 * n) % 2 ^ 64
+unfolding BitVec.◌<<<◌ BitVec.ofNat BitVec.toNat
+shifted_back n small = omega small
+
+adds : (a b : BitVec 64) → toNat (a + b) ≡ (toNat a + toNat b) % 2 ^ 64
+unfolding BitVec.add BitVec.ofNat BitVec.toNat
+adds a b = refl
+
+-- `n` is this instruction's number in the code, which starts 4096 bytes after the image does.
+pub finds_image : (s : Machine) (image n : ℕ)
+    → image % 16384 ≡ 0
+    → image < 2 ^ 47
+    → n < 2 ^ 24
+    → toNat s.regs.pc ≡ image + 4096 + 4 * n
+    → (v : BitVec 64) × (run s (find_image (n / 1024 + 1)) ≡ Result.ok (wrote s (27 # 5) v))
+      × (toNat v ≡ image)
+finds_image s image n whole low small at =
+    let pages = n / 1024 + 1 in
+    let back = Bits.sext 64 (((2 ^ 21 - pages) / 4) # 19 +++ ((2 ^ 21 - pages) % 4) # 2) <<< 12 in
+    ((s.regs.pc &&& ~~~ (0xFFF # 64)) + back,
+      run_page s _ _ (27 # 5) (differs 27 31 omega omega omega),
+      adds _ back
+        ∙ ap₂ (λ a b. (a + b) % 2 ^ 64) (toNat_page s.regs.pc ∙ ap (λ a. a / 2 ^ 12 * 2 ^ 12) at)
+            (ap (λ x. toNat (x <<< 12)) (pages_back pages omega (omega small))
+              ∙ shifted_back pages (omega small))
+        ∙ omega (whole, low, small))
+
+less_pages : (a : BitVec 64)
+    → 65536 ≤ toNat a
+    → toNat (a - (Bits.zext 64 (16 # 12) <<< 12)) ≡ toNat a - 65536
+unfolding BitVec.sub BitVec.◌<<<◌ Bits.zext BitVec.setWidth BitVec.ofNat BitVec.toNat
+less_pages a enough = omega (enough, toNat_lt a)
+
+-- The lowest address that the stack may use
+pub finds_limit : (s : Machine) (stack : ℕ)
+    → 65536 ≤ stack
+    → toNat (s.regs.x (31 # 5)) ≡ stack
+    → (v : BitVec 64) × (run s
+          (addSubImm (1 # 1) (1 # 1) (0 # 1) (1 # 1) (16 # 12) (31 # 5) (26 # 5))
+        ≡ Result.ok (wrote s (26 # 5) v))
+      × (toNat v ≡ stack - 65536)
+finds_limit s stack enough is = (s.regs.x (31 # 5) - (Bits.zext 64 (16 # 12) <<< 12),
+    run_less_pages s _ _ _, less_pages (s.regs.x (31 # 5)) (omega (is, enough)) ∙ ap (◌- 65536) is)

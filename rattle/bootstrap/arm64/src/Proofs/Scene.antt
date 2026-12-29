@@ -46,12 +46,12 @@ pub length-append : (a b : Code) → length (a ++ b) ≡ length a + length b
 length-append [] b = omega
 length-append (_ ∷ a) b = omega (length-append a b)
 
-in_first : (a b : Code) (k : ℕ) (x : Instr) → get? a k ≡ some x → get? (a ++ b) k ≡ some x
+pub in_first : (a b : Code) (k : ℕ) (x : Instr) → get? a k ≡ some x → get? (a ++ b) k ≡ some x
 in_first [] b k x h = absurd (none-ne-some x h)
 in_first (_ ∷ a) b zero x h = h
 in_first (_ ∷ a) b (suc k) x h = in_first a b k x h
 
-in_second : (a b : Code) (k : ℕ) → get? (a ++ b) (length a + k) ≡ get? b k
+pub in_second : (a b : Code) (k : ℕ) → get? (a ++ b) (length a + k) ≡ get? b k
 in_second [] b k = ap (get? b) omega
 in_second (y ∷ a) b k =
     let shift : length (y ∷ a) + k ≡ suc (length a + k) = omega in
@@ -169,11 +169,11 @@ differs q r small small' other =
     beq_false_of_ne (q # 5) (r # 5)
       λ same. other (narrow q r small small' (ap (toNat {n = 5}) same))
 
-put_same : (f : Reg → BitVec 64) (r : Reg) (v : BitVec 64) → put f r v r ≡ v
+pub put_same : (f : Reg → BitVec 64) (r : Reg) (v : BitVec 64) → put f r v r ≡ v
 unfolding put
 put_same f r v = ap (λ c. if c then v else f r) (beq_self r)
 
-put_differs :
+pub put_differs :
     (f : Reg → BitVec 64) (r q : Reg) (v : BitVec 64) → (q == r) ≡ false → put f r v q ≡ f q
 unfolding put
 put_differs f r q v other = ap (λ c. if c then v else f q) other

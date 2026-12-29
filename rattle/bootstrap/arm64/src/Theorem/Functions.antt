@@ -3,6 +3,7 @@
 -- What is proved of compiled functions: a call of one does what `Meaning` says, and comes back, or the
 -- program stops because the stack has run out.
 
+from Arm64.MacOS.Process use Event
 from Arm64.Machine use Machine
 from Arm64.Proofs.Run use CodeAt, Reaches, wordAt
 from Arm64.State use Addr
@@ -30,7 +31,7 @@ use X86.Std.List
 from X86.Std.List use get?, length
 from native.Bool use ltb
 from native.Decide use dec_lt, ℕ_discrete
-from std.Bool use Bool, false, true, ◌&&◌
+from std.Bool use Bool, false, false≢true, true, ◌&&◌
 from std.List use List, [], ◌++◌, ◌∷◌
 from std.Logic use ◌≢◌
 from std.Option use none, none-ne-some, some, some-injective
@@ -39,7 +40,7 @@ from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 -- ---- The code of each function is where `start_of` says
 
 mod _ (places : Places) (starts : ℕ → ℕ) (count : ℕ) (whole : Code) where
-  record Found (k : ℕ) (f : Function) (end : ℕ) : Type 0 where
+  pub record Found (k : ℕ) (f : Function) (end : ℕ) : Type 0 where
     pub is_there : Lies whole (starts k) (function_code places starts count f (starts (suc k)))
     pub sized :
         starts k + length (function_code places starts count f (starts (suc k))) ≡ starts (suc k)
@@ -97,11 +98,11 @@ mod _ (places : Places) (starts : ℕ → ℕ) (count : ℕ) (whole : Code) wher
       length_is : (a b : ℕ) (x y : Code) → a + length x ≡ b → b + length y ≡ a + length (x ++ y)
       length_is a b x y is = omega (is, length-append x y)
 
-zero_first : (places : Places) (functions : List Function) → start_of places functions 0 ≡ 0
+pub zero_first : (places : Places) (functions : List Function) → start_of places functions 0 ≡ 0
 unfolding start_of sum_of
 zero_first places functions = refl
 
-found_at : (places : Places) (functions : List Function) (whole : Code)
+pub found_at : (places : Places) (functions : List Function) (whole : Code)
     → whole ≡ lay places (start_of places functions) (length functions) functions 0
     → are_laid places (start_of places functions) (length functions) functions 0 ≡ true
     → (k : ℕ) (f : Function) → get? functions k ≡ some f
@@ -216,13 +217,20 @@ pub record Returned (ends : (result : ℕ) → Bytes → Type 0) (code : List (B
 
 mod _ (world : World) (code : List (BitVec 32)) (entry : Addr) (k : ℕ) (f : Function)
     (given : ℕ → ℕ) (bytes : Bytes) (ends : (result : ℕ) → Bytes → Type 0) (s : Machine) where
+  -- What the program means, if it asks macOS for nothing
+  abbrev pub Means : Type 1
+  Means =
+      Called world (λ _ _. Unit {0}) f (register s stack_register) (register s frame_register) given
+        [] bytes λ result _. ends result
+
   -- X18 may change after each step, as macOS may change it.
   pub functions_correct_whatever_x18 :
       compile_program world.places world.functions ≡ some code
       → Calls world code entry k f given bytes s
-      → Called world f (register s stack_register) (register s frame_register) given bytes ends
+      → world.may_ask ≡ false
+      → Means
       → Goes (λ t. Returned ends code entry s t ⊎ Trapped t) s
-  functions_correct_whatever_x18 compiled calls means =
+  functions_correct_whatever_x18 compiled calls silent means =
       let (whole, is_whole, laid, short, all_survive, is_code) =
         checks world.places world.functions code compiled in
       let starts = start_of world.places world.functions in
@@ -273,19 +281,20 @@ mod _ (world : World) (code : List (BitVec 32)) (entry : Addr) (k : ℕ) (f : Fu
           others = λ q _ _. refl;
           link = λ n is. some-injective _ _ is;
         } in
-      runs_function this (λ t it. Goes.here (inr it)) k f old stack link calls.old given ends
-        calls.is_function calls.above omega calls.arguments stands
+      runs_function this {Q = After} k f old stack link calls.old given (λ result _. ends result)
+        (λ _ t it. Goes.here (inr it)) calls.is_function calls.above omega calls.arguments stands
         (λ sits room t i it lies ok ends_there leave.
-          runs_statement this (λ t it. Goes.here (inr it))
-            (means room link (toNat_lt (s.regs.x (link_register # 5)))) sits [] 0 (starts (suc k))
+          runs_statement this {P = After} (λ _ t _ it. Goes.here (inr it))
+            (λ may. absurd (false≢true (sym silent ∙ may)))
+            (means.1 room link (toNat_lt (s.regs.x (link_register # 5)))) sits [] 0 (starts (suc k))
             ok (this.ends k f calls.is_function) (omega ends_there) it lies
             (record {
-              onward = λ _ _ never _. absurd never;
-              leaving = λ _ _ _ _ _ never _. absurd never;
-              returning = λ result last u n wants is_result it5 lies5.
-                  leave result last u n wants is_result it5 lies5;
+              onward = λ _ _ _ never _. absurd never;
+              leaving = λ _ _ _ _ _ _ never _. absurd never;
+              returning = λ result out last u n wants is_result it5 lies5.
+                  leave result out last u n wants is_result it5 lies5;
             }))
-        λ result last t wants left. Goes.here (inl (record {
+        λ result _ last t wants left. Goes.here (inl (record {
           result = result;
           bytes = last;
           as_meant = wants;
@@ -298,6 +307,9 @@ mod _ (world : World) (code : List (BitVec 32)) (entry : Addr) (k : ℕ) (f : Fu
           perms = left.perms;
         }))
     where
+      After : List Event → Machine → Type 0
+      After _ t = Returned ends code entry s t ⊎ Trapped t
+
       kept_of : (t : Machine)
           → ((q : ℕ) → 18 < q → q < 29 → register t q ≡ register s q)
           → register t frame_register ≡ register s frame_register
@@ -317,7 +329,8 @@ mod _ (world : World) (code : List (BitVec 32)) (entry : Addr) (k : ℕ) (f : Fu
   pub functions_correct :
       compile_program world.places world.functions ≡ some code
       → Calls world code entry k f given bytes s
-      → Called world f (register s stack_register) (register s frame_register) given bytes ends
+      → world.may_ask ≡ false
+      → Means
       → Reaches s λ t. Returned ends code entry s t ⊎ Trapped t
-  functions_correct compiled calls means =
-      undisturbed (functions_correct_whatever_x18 compiled calls means)
+  functions_correct compiled calls silent means =
+      undisturbed (functions_correct_whatever_x18 compiled calls silent means)

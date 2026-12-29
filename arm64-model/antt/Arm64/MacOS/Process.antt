@@ -48,7 +48,10 @@ pub data Status : Type 0 where
   running : Status
   -- With the byte that the parent process sees.
   exited : (status : BitVec 8) → Status
+  -- By SIGPIPE, at a write
   killed : Status
+  -- By SIGTRAP, at the instruction `BRK #1`, which `__builtin_trap` becomes
+  trapped : Status
 
 -- Bytes that went to a file descriptor.
 pub record Event : Type 0 where
@@ -112,6 +115,8 @@ unfoldable pub continue : Machine → Choice → Result Machine → Option (List
 continue s c (Result.ok t) =
     some ([], record { machine = withX18 t c.x18; status = Status.running })
 continue s c (Result.error (Stop.exit (Exit.svc k))) = if k == 0x80 # 16 then call s c else none
+continue s c (Result.error (Stop.exit (Exit.brk k))) =
+    if k == 1 # 16 then some ([], record { machine = s; status = Status.trapped }) else none
 continue s c (Result.error _) = none
 
 -- One instruction or system call, for a choice. `none` if the process has ended, the choice is not

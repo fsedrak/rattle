@@ -1,0 +1,265 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What of a program is in memory when it starts.
+
+from Arm64.MacOS.MachO use File, In, Segment, byteAt, byteIn, pageBytes, segmentAt
+from Arm64.Proofs.Memory use allows_of, read_of_bytes
+from Arm64.Proofs.Run use CodeAt, get?_lt, wordAt
+from Arm64.State use Addr, Memory
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from RattleArm64.Assembly use words
+use RattleArm64.Program as Program
+from RattleArm64.Program use Program, base, code_start, data_start, file, image, page, program_code
+from RattleArm64.Proofs.File use Measures, Sizes, measures
+from RattleArm64.Proofs.Stores use words_length
+use X86.Base.Bits
+from X86.Init use BitVec, addBits, addNat, if◌then◌else◌, ◌#◌, ◌+◌
+use X86.Std.BitVec
+from X86.Std.BitVec use toNat
+use X86.Std.List
+from X86.Std.List use length
+use X86.Std.Nat
+use X86.Std.Option
+from native.Bool use ltb
+from native.Decide use dec_lt
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ap, ap₂, refl, sym, ◌∙◌, ◌≡◌
+
+mod _ {A : Type 0} (test : A → Bool) (x : A) (rest : List A) where
+  is_first : test x ≡ true → List.find? test (x ∷ rest) ≡ some x
+  is_first yes_it_is = ap (λ b. elim b [ true ↦ some x | false ↦ List.find? test rest ]) yes_it_is
+
+  is_later : test x ≡ false → List.find? test (x ∷ rest) ≡ List.find? test rest
+  is_later it_is_not = ap (λ b. elim b [ true ↦ some x | false ↦ List.find? test rest ]) it_is_not
+
+both_true : (a b : Bool) → a ≡ true → b ≡ true → (a && b) ≡ true
+both_true a b one two = grind
+
+second_false : (a b : Bool) → b ≡ false → (a && b) ≡ false
+second_false a b two = grind
+
+blt_true : (a b : ℕ) → a < b → Nat.blt a b ≡ true
+blt_true a b less = Nat.ble_of_le (suc a) b less
+
+blt_false : (a b : ℕ) → b ≤ a → Nat.blt a b ≡ false
+blt_false a b more = go (Nat.blt a b) refl
+  where
+    go : (t : Bool) → Nat.blt a b ≡ t → t ≡ false
+    go true is = absurd (omega (Nat.le_of_ble (suc a) b is, more))
+    go false is = refl
+
+ltb_true : (a b : ℕ) → a < b → ltb a b ≡ true
+ltb_true a b less = grind
+
+ltb_false : (a b : ℕ) → b ≤ a → ltb a b ≡ false
+ltb_false a b more = grind
+
+mod _ (program : Program) (signature : ℕ → BitVec 8) (sizes : Sizes program) where
+  m : Measures program
+  m = measures program sizes
+
+  abbrev f : File
+  f = file program signature
+
+  abbrev holds_it : ℕ → Segment → Bool
+  holds_it a s = Nat.ble s.start a && Nat.blt a (s.start + s.size)
+
+  pub in_text : (j : ℕ)
+      → j < Program.text_size program
+      → segmentAt (image program) (base + j) ≡ some (Program.text_segment program)
+  unfolding segmentAt image Program.text_segment
+  in_text j less =
+      is_first (holds_it (base + j)) (Program.text_segment program)
+        [ Program.data_segment program, Program.last_segment program ]
+        (both_true (Nat.ble base (base + j)) (Nat.blt (base + j) (base + Program.text_size program))
+          (Nat.ble_of_le base (base + j) omega) (blt_true _ _ (omega less)))
+
+  pub in_data : (j : ℕ)
+      → j < Program.data_size program
+      → segmentAt (image program) (base + data_start + j) ≡ some (Program.data_segment program)
+  unfolding segmentAt image Program.text_segment Program.data_segment
+  in_data j less =
+      let a = base + data_start + j in
+      is_later (holds_it a) (Program.text_segment program)
+        [ Program.data_segment program, Program.last_segment program ]
+        (second_false (Nat.ble base a) (Nat.blt a (base + Program.text_size program))
+          (blt_false _ _ (omega m.text_small)))
+      ∙ is_first (holds_it a) (Program.data_segment program) [ Program.last_segment program ] (
+          both_true (Nat.ble (base + data_start) a)
+            (Nat.blt a (base + data_start + Program.data_size program))
+            (Nat.ble_of_le (base + data_start) a omega) (blt_true _ _ (omega less)))
+
+  from_file : (s : Segment) (i : ℕ)
+      → i < s.fileSize
+      → byteIn f s i ≡ some (Program.byte_at program signature (s.fileStart + i))
+  unfolding byteIn file
+  from_file s i less =
+      ap
+        (λ b.
+          if b then some (Program.byte_at program signature (s.fileStart + i))
+          else if Nat.ble ((s.fileSize + pageBytes - 1) / pageBytes * pageBytes) i then some (0 # 8)
+          else none)
+        (blt_true i s.fileSize less)
+
+  code_at : (j : ℕ)
+      → j < 4 * length (program_code program)
+      → Program.byte_at program signature (code_start + j)
+        ≡ Bits.slice (List.getD (words (program_code program)) (j / 4) (0 # 32)) (8 * (j % 4)) 8
+  unfolding Program.byte_at
+  code_at j less =
+      let word_byte : ℕ → BitVec 8 = λ k.
+        Bits.slice (List.getD (words (program_code program)) (k / 4) (0 # 32)) (8 * (k % 4)) 8 in
+      let far : BitVec 8 =
+        cond (ltb (code_start + j) (Program.signature_start program))
+          (List.getD program.initial (code_start + j - Program.text_size program) (0 # 8))
+          (signature (code_start + j - Program.signature_start program)) in
+      ap
+        (λ b. cond b (List.getD (Program.header program) (code_start + j) (0 # 8)) (
+          cond (ltb (code_start + j) (Program.text_size program))
+            (word_byte (code_start + j - code_start)) far))
+        (ltb_false (code_start + j) code_start omega)
+      ∙ ap (λ b. cond b (word_byte (code_start + j - code_start)) far)
+          (ltb_true (code_start + j) (Program.text_size program) (omega (less, m.text_holds)))
+      ∙ ap word_byte omega
+
+  code_byte : (j : ℕ)
+      → j < 4 * length (program_code program)
+      → byteAt (image program) f (base + (code_start + j))
+        ≡ some
+            (Bits.slice (List.getD (words (program_code program)) (j / 4) (0 # 32)) (8 * (j % 4)) 8)
+  unfolding byteAt Program.text_segment
+  code_byte j less =
+      ap (λ s. Option.bind s λ s. byteIn f s (base + (code_start + j) - s.start))
+        (in_text (code_start + j) (omega (less, m.text_holds)))
+      ∙ ap (byteIn f (Program.text_segment program)) omega
+      ∙ from_file (Program.text_segment program) (code_start + j) (omega (less, m.text_holds))
+      ∙ ap some (ap (Program.byte_at program signature) omega ∙ code_at j less)
+
+  -- Past the end of a list
+  past : (l : List (BitVec 8)) (i : ℕ) → length l ≤ i → List.getD l i (0 # 8) ≡ 0 # 8
+  unfolding List.getD
+  past [] i more = refl
+  past (_ ∷ l) zero more = absurd (omega more)
+  past (_ ∷ l) (suc i) more = past l i (omega more)
+
+  initial_at : (j : ℕ)
+      → j < Program.data_in_file program
+      → Program.byte_at program signature (Program.text_size program + j)
+        ≡ List.getD program.initial j (0 # 8)
+  unfolding Program.byte_at Program.signature_start
+  initial_at j less =
+      let i = Program.text_size program + j in
+      let of_code : BitVec 8 =
+        Bits.slice (List.getD (words (program_code program)) ((i - code_start) / 4) (0 # 32))
+          (8 * ((i - code_start) % 4)) 8 in
+      let of_data : BitVec 8 = List.getD program.initial (i - Program.text_size program) (0 # 8) in
+      let of_end : BitVec 8 = signature (i - Program.signature_start program) in
+      ap
+        (λ b. cond b (List.getD (Program.header program) i (0 # 8)) (
+          cond (ltb i (Program.text_size program)) of_code
+            (cond (ltb i (Program.signature_start program)) of_data of_end)))
+        (ltb_false i code_start (omega m.text_holds))
+      ∙ ap (λ b. cond b of_code (cond (ltb i (Program.signature_start program)) of_data of_end))
+          (ltb_false i (Program.text_size program) omega)
+      ∙ ap (λ b. cond b of_data of_end) (ltb_true i (Program.signature_start program) (omega less))
+      ∙ ap (λ k. List.getD program.initial k (0 # 8)) omega
+
+  pub data_byte : (j : ℕ)
+      → j < program.size
+      → byteAt (image program) f (base + data_start + j)
+        ≡ some (List.getD program.initial j (0 # 8))
+  unfolding byteAt byteIn Program.data_segment file
+  data_byte j less =
+      let s = Program.data_segment program in
+      ap (λ s. Option.bind s λ s. byteIn f s (base + data_start + j - s.start))
+        (in_data j (omega (less, m.data_holds)))
+      ∙ ap (byteIn f s) omega
+      ∙ elim (dec_lt j (Program.data_in_file program)) [
+        | yes inside ↦ from_file s j inside ∙ ap some (initial_at j inside)
+        | no out ↦
+            let in_file : Option (BitVec 8) =
+              some (Program.byte_at program signature (s.fileStart + j)) in
+            let zeros : Bool =
+              Nat.ble ((Program.data_in_file program + pageBytes - 1) / pageBytes * pageBytes) j in
+            ap (λ b. if b then in_file else if zeros then some (0 # 8) else none)
+              (blt_false j (Program.data_in_file program) (omega out))
+            ∙ ap (λ b. if b then some (0 # 8) else none)
+                (Nat.ble_of_le
+                  ((Program.data_in_file program + pageBytes - 1) / pageBytes * pageBytes) j
+                  (omega (out, m.file_whole)))
+            ∙ ap some (sym (past program.initial j (omega (out, m.file_holds))))
+      ]
+
+  -- ---- In memory, `slide` bytes above the file's addresses
+
+  mod _ (slide : Addr) (memory : Memory) (there : In (image program) f slide memory)
+      (whole : toNat slide % page ≡ 0) (low : toNat slide < 2 ^ 46) where
+    abbrev pub first_byte : ℕ
+    first_byte = toNat slide + base
+
+    abbrev pub entry : Addr
+    entry = (first_byte + code_start) # 64
+
+    pub entry_is : toNat entry ≡ first_byte + code_start
+    unfolding BitVec.ofNat BitVec.toNat
+    entry_is = omega low
+
+    pub place_of : (a b : ℕ) → a ≡ toNat slide + b → a # 64 ≡ slide + b # 64
+    unfolding BitVec.add BitVec.ofNat BitVec.toNat
+    place_of a b is = BitVec.ext _ _ (omega is)
+
+    in_code : (i k : ℕ) → wordAt entry i + k # 64 ≡ slide + (base + (code_start + (4 * i + k))) # 64
+    unfolding wordAt BitVec.add BitVec.ofNat BitVec.toNat
+    in_code i k = BitVec.ext _ _ omega
+
+    quotient : (i k : ℕ) → k < 4 → (4 * i + k) / 4 ≡ i
+    quotient i k less = omega less
+
+    remainder : (i k : ℕ) → k < 4 → (4 * i + k) % 4 ≡ k
+    remainder i k less = omega less
+
+    pub code_loaded : CodeAt memory entry (words (program_code program))
+    unfolding List.getD Program.text_segment
+    code_loaded =
+        let code = words (program_code program) in
+        let same : length code ≡ length (program_code program) =
+          words_length (program_code program) in
+        record {
+          aligned = omega (entry_is, whole);
+          low = omega (entry_is, same, low, sizes.code_fits);
+          words = λ i w is.
+              let less : i < length code = get?_lt code i w is in
+              read_of_bytes 4 memory (wordAt entry i) w λ k small.
+                ap memory.byte (in_code i k)
+                ∙ there.byte (base + (code_start + (4 * i + k))) _
+                    (code_byte (4 * i + k) (omega (less, small, same)))
+                ∙ ap₂ (λ d r. Bits.slice (List.getD code d (0 # 32)) (8 * r) 8) (quotient i k small)
+                    (remainder i k small)
+                ∙ ap (λ o. Bits.slice (Option.getD o (0 # 32)) (8 * k) 8) is;
+          rights = λ i less.
+              allows_of memory (λ p. p.exec) (wordAt entry i) 4
+                λ k small.
+                  ap (λ a. (memory.perm a).exec) (in_code i k)
+                  ∙ ap (λ p. p.exec)
+                      (there.perm (base + (code_start + (4 * i + k))) _ (
+                        in_text (code_start + (4 * i + k))
+                          (omega (less, small, same, m.text_holds))));
+        }
+
+    pub data_loaded : (j : ℕ)
+        → j < program.size
+        → memory.byte ((first_byte + data_start + j) # 64) ≡ List.getD program.initial j (0 # 8)
+    data_loaded j less =
+        ap memory.byte (place_of _ (base + data_start + j) omega)
+        ∙ there.byte (base + data_start + j) _ (data_byte j less)
+
+    pub data_rights : (j : ℕ)
+        → j < program.size
+        → memory.perm ((first_byte + data_start + j) # 64)
+          ≡ record { read = true; write = true; exec = false }
+    unfolding Program.data_segment
+    data_rights j less =
+        ap memory.perm (place_of _ (base + data_start + j) omega)
+        ∙ there.perm (base + data_start + j) _ (in_data j (omega (less, m.data_holds)))

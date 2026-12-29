@@ -6,8 +6,8 @@ from Arm64.Decode use decode
 from Arm64.Encode use encode
 from Arm64.Instr use Instr
 from Arm64.Instr.Instr use
-    addSubImm, addSubReg, binary, bitfield, branch, branchReg, brk, compareBranch, condSelect,
-    logicReg, memImm12, moveWide, multiply, unary
+    addSubImm, addSubReg, adr, binary, bitfield, branch, branchReg, brk, compareBranch, condSelect,
+    logicReg, memImm12, moveWide, multiply, svc, unary
 from RattleArm64.Code use Code, command_code, command_compiles
 from RattleArm64.Functions use Function, are_laid, far, lay, start_of
 from RattleMini.Item use Places
@@ -24,6 +24,7 @@ from std.Path use ap, ◌≡◌
 
 -- Of the kinds that `Code` uses. The others count as different.
 unfoldable pub same : Instr → Instr → Bool
+same (adr a b c d) (adr a' b' c' d') = a == a' && (b == b' && (c == c' && d == d'))
 same (addSubReg a b c d e f g h) (addSubReg a' b' c' d' e' f' g' h') =
     a == a' && (b == b' && (c == c' && (d == d' && (e == e' && (f == f' && (g == g' && h == h'))))))
 same (addSubImm a b c d e f g) (addSubImm a' b' c' d' e' f' g') =
@@ -33,6 +34,7 @@ same (bitfield a b c d e f) (bitfield a' b' c' d' e' f') =
 same (branch a b) (branch a' b') = a == a' && b == b'
 same (branchReg a b) (branchReg a' b') = a == a' && b == b'
 same (brk a) (brk a') = a == a'
+same (svc a) (svc a') = a == a'
 same (compareBranch a b c d) (compareBranch a' b' c' d') =
     a == a' && (b == b' && (c == c' && d == d'))
 same (condSelect a b c d e f g) (condSelect a' b' c' d' e' f' g') =
@@ -124,6 +126,8 @@ same_is_equal (branchReg a b) (branchReg a' b') h0 =
 same_is_equal (branchReg _ _) _ h = absurd (false≢true h)
 same_is_equal (brk a) (brk a') h = λ j. brk (eq_of_beq a a' h j)
 same_is_equal (brk _) _ h = absurd (false≢true h)
+same_is_equal (svc a) (svc a') h = λ j. svc (eq_of_beq a a' h j)
+same_is_equal (svc _) _ h = absurd (false≢true h)
 same_is_equal (compareBranch a b c d) (compareBranch a' b' c' d') h0 =
     let h1 = both h0 in
     let h2 = both h1.1 in
@@ -188,6 +192,14 @@ same_is_equal (multiply a b c d e f g) (multiply a' b' c' d' e' f' g') h0 =
         (eq_of_beq d d' h4.0 j) (eq_of_beq e e' h5.0 j) (eq_of_beq f f' h6.0 j)
         (eq_of_beq g g' h6.1 j)
 same_is_equal (multiply _ _ _ _ _ _ _) _ h = absurd (false≢true h)
+same_is_equal (adr a b c d) (adr a' b' c' d') h0 =
+    let h1 = both h0 in
+    let h2 = both h1.1 in
+    let h3 = both h2.1 in
+    λ j.
+      adr (eq_of_beq a a' h1.0 j) (eq_of_beq b b' h2.0 j) (eq_of_beq c c' h3.0 j)
+        (eq_of_beq d d' h3.1 j)
+same_is_equal (adr _ _ _ _) _ h = absurd (false≢true h)
 same_is_equal (unary a b c d) (unary a' b' c' d') h0 =
     let h1 = both h0 in
     let h2 = both h1.1 in

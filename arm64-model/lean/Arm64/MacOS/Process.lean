@@ -33,7 +33,10 @@ inductive Status
   | running
   /-- With the byte that the parent process sees. -/
   | exited (status : BitVec 8)
+  /-- By SIGPIPE, at a write -/
   | killed
+  /-- By SIGTRAP, at the instruction `BRK #1`, which `__builtin_trap` becomes -/
+  | trapped
   deriving DecidableEq, Repr
 
 /-- Bytes that went to a file descriptor. -/
@@ -85,6 +88,7 @@ def Process.step (p : Process) (c : Choice) : Option (List Event × Process) :=
       some ([], ⟨p.machine, .exited (p.machine.regs.x[0].setWidth 8)⟩)
     else if p.machine.regs.x[16] = 4#64 then write p.machine c
     else none
+  | .running, .error (.exit (.brk 1#16)) => some ([], ⟨p.machine, .trapped⟩)
   | _, _ => none
 
 /-- `q` follows from `p` in so many steps, with these events. -/

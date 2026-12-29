@@ -1,0 +1,620 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What is proved of whole programs: the executable file of one does what the program means, from its
+-- start to its exit, however macOS loads it and answers its calls.
+
+from Arm64.MacOS.MachO use In, segmentAt
+from Arm64.MacOS.Process use Correct, Status
+from Arm64.MacOS.Safe use Post, Safe, Safe-exit, correct_of_each
+from Arm64.Machine use Machine
+from Arm64.Proofs.Run use CodeAt, run_movz, wordAt
+from Arm64.State use Addr
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌<◌, ◌^◌, ◌≤◌
+from RattleArm64.Assembly use both, survives, survives_decodes, words
+from RattleArm64.Code use Code
+from RattleArm64.Functions use Function, are_laid, spilled_count, start_of
+from RattleArm64.Meaning use Bytes, Called, World
+use RattleArm64.Program as Program
+from RattleArm64.Program use
+    Program, base, code_start, data_start, file, functions_code, image, links, page, places_of,
+    program_code, stack_size, start_code
+from RattleArm64.Proofs.Asking use run_svc
+use RattleArm64.Proofs.File as File
+from RattleArm64.Proofs.File use Sizes, file_read
+from RattleArm64.Proofs.Functions use Placed, runs_bl, runs_function, runs_statement, setting_at
+use RattleArm64.Proofs.Loaded as Loaded
+from RattleArm64.Proofs.Memory use number_address
+from RattleArm64.Proofs.Process use Ends, ends, trapped_ends, writes
+from RattleArm64.Proofs.Scene use
+    Bare, Goes, Lies, Setting, Stands, differs, in_first, in_second, length-append, lies_head,
+    lies_tail, put_any, register, stands_at, step_bare
+from RattleArm64.Proofs.Start use finds_image, finds_limit
+from RattleArm64.Proofs.Steps use zero_wide
+from RattleArm64.Theorem use each_survives
+from RattleArm64.Theorem.Functions use Found, found_at, zero_first
+from RattleMini.Item use Item
+use X86.Base.Bits
+from X86.Init use BitVec, addBits, addNat, inl, inr, subBits, subNat, ◌#◌, ◌+◌, ◌-◌, ◌⊎◌
+use X86.Std.BitVec
+from X86.Std.BitVec use toNat, toNat_lt
+use X86.Std.List
+from X86.Std.List use get?, length
+use X86.Std.Option
+from native.Bool use eqb, leb, ltb
+from native.Decide use dec_lt, ℕ_discrete
+from std.Bool use Bool, cond, false, false≢true, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Logic use ◌≢◌
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- What a program means
+
+-- Whether `a` is one of so many addresses
+unfoldable pub one_of : (start size a : ℕ) → Bool
+one_of start size a = leb start a && ltb a (start + size)
+
+-- A program that starts with its first byte at `image` and the stack's top at `top`. It may read and write
+-- its own data and its stack.
+abbrev pub world_of : (program : Program) (image top : ℕ) → World
+world_of program image top =
+    let mine : ℕ → Bool =
+      λ a. one_of (image + data_start) program.size a || one_of (top - stack_size) stack_size a in
+    record {
+      functions = program.functions;
+      places = places_of program;
+      image = image;
+      thread = 0;
+      limit = top - stack_size;
+      rights = record { may_read = mine; may_write = mine };
+      may_ask = true;
+    }
+
+-- What a program finds when it starts
+pub record Begins (program : Program) (image top : ℕ) (bytes : Bytes) : Type 0 where
+  pub image_whole : image % page ≡ 0
+  pub image_low : image + 2 ^ 31 < 2 ^ 47
+  pub top_whole : top % 16 ≡ 0
+  pub top_low : top < 2 ^ 47
+  pub stack : stack_size ≤ top
+  -- The stack is outside the data.
+  pub apart : (a : ℕ)
+      → top - stack_size ≤ a
+      → a < top
+      → (a < image + data_start) ⊎ (image + data_start + program.size ≤ a)
+  pub are_bytes : (a : ℕ) → a < 2 ^ 64 → bytes a < 256
+  pub initial : (i : ℕ)
+      → i < program.size
+      → bytes (image + data_start + i) ≡ toNat (List.getD program.initial i (0 # 8))
+
+-- The program's first function comes to its end wherever the program is, and `post` holds of how the
+-- program ends then and what it has written: it exits with the low byte of the function's result. `post`
+-- also holds if the program ends earlier, for lack of stack or at a write.
+abbrev pub Means : Program → Post → Type 1
+Means program post =
+    (image top : ℕ) (bytes : Bytes) (f : Function)
+    → Begins program image top bytes
+    → get? program.functions 0 ≡ some f
+    → Called (world_of program image top) post f top 0 (λ _. 0) [] bytes
+        λ result out _. post (Status.exited (result # 8)) out
+
+-- ---- What `links` checks
+
+record Linked (program : Program) : Type 0 where
+  first : Function
+  is_first : get? program.functions 0 ≡ some first
+  none_given : first.parameters ≡ 0
+  laid :
+      are_laid
+        (places_of program)
+        (start_of (places_of program) program.functions)
+        (length program.functions)
+        program.functions 0
+      ≡ true
+  survive : List.all (program_code program) survives ≡ true
+  sizes : Sizes program
+  statics_low : List.all program.statics (λ offset. ltb offset (2 ^ 30)) ≡ true
+
+linked : (program : Program) → links program ≡ true → Linked program
+unfolding links Program.starts_well program_code start_code
+linked program ok =
+    let h1 = both ok in
+    let h2 = both h1.1 in
+    let h3 = both h2.1 in
+    let h4 = both h3.1 in
+    let h5 = both h4.1 in
+    let h6 = both h5.1 in
+    let (f, is, none_given) = first_of program.functions h1.0 in
+    record {
+      first = f;
+      is_first = is;
+      none_given = none_given;
+      laid = h2.0;
+      survive = h3.0;
+      sizes = record {
+        code_fits = leb_true _ _ h4.0;
+        functions_fit =
+            omega
+              (length-append (functions_code program)
+                  (start_code (length (functions_code program))),
+                seven (length (functions_code program)));
+        data_fits = leb_true _ _ h5.0;
+        small = leb_true _ _ h6.0;
+      };
+      statics_low = h6.1;
+    }
+  where
+    leb_true : (a b : ℕ) → leb a b ≡ true → a ≤ b
+    leb_true a b h = grind
+
+    seven : (n : ℕ) → length (start_code n) ≡ 7
+    seven n = refl
+
+    first_of : (l : List Function)
+        → Program.starts_well l ≡ true
+        → (f : Function) × (get? l 0 ≡ some f) × (f.parameters ≡ 0)
+    first_of [] h = absurd (false≢true h)
+    first_of (f ∷ _) h = (f, refl, grind)
+
+-- ---- Where the first function's code is, and what it may touch
+
+one_of_is : (start size a : ℕ) → one_of start size a ≡ true → (start ≤ a) × (a < start + size)
+unfolding one_of
+one_of_is start size a h = let it = both h in (less it.0, below it.1)
+  where
+    less : {a b : ℕ} → leb a b ≡ true → a ≤ b
+    less h = grind
+
+    below : {a b : ℕ} → ltb a b ≡ true → a < b
+    below h = grind
+
+is_one_of : (start size a : ℕ) → start ≤ a → a < start + size → one_of start size a ≡ true
+unfolding one_of
+is_one_of start size a above under = grind
+
+either : {a b : Bool} → (a || b) ≡ true → (a ≡ true) ⊎ (b ≡ true)
+either {a = true} h = inl refl
+either {a = false} h = inr h
+
+second : (a : Bool) {b : Bool} → b ≡ true → (a || b) ≡ true
+second true h = refl
+second false h = h
+
+-- A program may read and write its data, and its stack.
+pub data_is_mine : (image size top a : ℕ)
+    → image + data_start ≤ a
+    → a < image + data_start + size
+    → (one_of (image + data_start) size a || one_of (top - stack_size) stack_size a) ≡ true
+data_is_mine image size top a above under =
+    ap (λ b. b || one_of (top - stack_size) stack_size a) (is_one_of _ _ a above under)
+
+pub stack_is_mine : (image size top a : ℕ)
+    → stack_size ≤ top
+    → top - stack_size ≤ a
+    → a < top
+    → (one_of (image + data_start) size a || one_of (top - stack_size) stack_size a) ≡ true
+stack_is_mine image size top a enough above under =
+    second (one_of (image + data_start) size a) (is_one_of _ _ a above (omega (under, enough)))
+
+-- The process at its start, but for its status
+record Ready (program : Program) (signature : ℕ → BitVec 8) (slide : Addr) (s : Machine) (top : ℕ)
+    : Type 0 where
+  there : In (image program) (file program signature) slide s.mem
+  whole : toNat slide % page ≡ 0
+  low : toNat slide < 2 ^ 46
+  place : s.regs.pc ≡ slide + (base + (code_start + 4 * length (functions_code program))) # 64
+  stack_is : register s 31 ≡ top
+  stack_whole : top % 16 ≡ 0
+  stack_low : (stack_size ≤ top) × (top < 2 ^ 47)
+  stack_perm : (i : ℕ)
+      → i < stack_size
+      → s.mem.perm (s.regs.x (31 # 5) - suc i # 64)
+        ≡ record { read = true; write = true; exec = false }
+  stack_apart : (i a : ℕ)
+      → i < stack_size
+      → Option.isSome (segmentAt (image program) a) ≡ true
+      → s.regs.x (31 # 5) - suc i # 64 ≢ slide + a # 64
+
+mod _ (program : Program) (signature : ℕ → BitVec 8) (l : Linked program) (slide : Addr)
+    (s : Machine) (top : ℕ) (ready : Ready program signature slide s top) where
+  abbrev first_byte : ℕ
+  first_byte = toNat slide + base
+
+  abbrev entry : Addr
+  entry = (first_byte + code_start) # 64
+
+  abbrev world : World
+  world = world_of program first_byte top
+
+  abbrev bytes : Bytes
+  bytes a = toNat (s.mem.byte (a # 64))
+
+  is_code : CodeAt s.mem entry (words (program_code program))
+  is_code =
+      Loaded.code_loaded program signature l.sizes slide s.mem ready.there ready.whole ready.low
+
+  entry_is : toNat entry ≡ first_byte + code_start
+  entry_is = Loaded.entry_is program signature l.sizes slide s.mem ready.there ready.whole ready.low
+
+  -- An address in the stack, as `Started` has it
+  in_stack :
+      (a : ℕ) → top - stack_size ≤ a → a < top → s.regs.x (31 # 5) - suc (top - 1 - a) # 64 ≡ a # 64
+  unfolding BitVec.sub BitVec.ofNat BitVec.toNat
+  in_stack a above under =
+      BitVec.ext _ _ (omega (above, under, ready.stack_is, ready.stack_low.0, ready.stack_low.1))
+
+  stack_free : (a b : ℕ)
+      → top - stack_size ≤ a
+      → a < top
+      → Option.isSome (segmentAt (image program) b) ≡ true
+      → a ≢ toNat slide + b
+  stack_free a b above under some_there is =
+      ready.stack_apart (top - 1 - a) b (omega (above, under, ready.stack_low.0)) some_there (
+        in_stack a above under
+        ∙ Loaded.place_of program signature l.sizes slide s.mem ready.there ready.whole ready.low a
+            b is)
+
+  -- What the program may touch is in its data or in its stack.
+  mine : (a : ℕ)
+      → world.rights.may_read a ≡ true
+      → ((i : ℕ) × (i < program.size) × (a ≡ first_byte + data_start + i))
+        ⊎ ((top - stack_size ≤ a) × (a < top))
+  mine a may = elim (either may) [
+    | inl h ↦
+        let it = one_of_is _ _ a h in
+        inl (a - (first_byte + data_start), omega (it.0, it.1), omega it.0)
+    | inr h ↦ let it = one_of_is _ _ a h in inr (it.0, omega (it.1, ready.stack_low.0))
+  ]
+
+  begins : Begins program first_byte top bytes
+  begins = record {
+    image_whole = omega ready.whole;
+    image_low = omega ready.low;
+    top_whole = ready.stack_whole;
+    top_low = ready.stack_low.1;
+    stack = ready.stack_low.0;
+    apart = λ a above under. elim (dec_lt a (first_byte + data_start)) [
+      | yes less ↦ inl less
+      | no more ↦ elim (dec_lt a (first_byte + data_start + program.size)) [
+        | yes inside ↦
+            let i = a - (first_byte + data_start) in
+            let sizes = File.measures program l.sizes in
+            absurd (
+              stack_free a (base + data_start + i) above under
+                (ap Option.isSome (
+                  Loaded.in_data program signature l.sizes i
+                    (omega (more, inside, sizes.data_holds))))
+                (omega more))
+        | no past ↦ inr (omega past)
+      ]
+    ];
+    are_bytes = λ a _. toNat_lt (s.mem.byte (a # 64));
+    initial = λ i less. ap toNat (
+        Loaded.data_loaded program signature l.sizes slide s.mem ready.there ready.whole ready.low i
+          less);
+  }
+
+  code_length : length (functions_code program) + 7 ≡ length (program_code program)
+  code_length = l.sizes.functions_fit
+
+  -- Where a function is in the code
+  found : (k : ℕ) (f : Function)
+      → get? program.functions k ≡ some f
+      → Found
+          (places_of program)
+          (start_of (places_of program) program.functions)
+          (length program.functions)
+          (functions_code program)
+          k f
+          (length (functions_code program))
+  unfolding functions_code
+  found = found_at (places_of program) program.functions (functions_code program) refl l.laid
+
+  may_touch : (a : ℕ)
+      → world.rights.may_read a ≡ true
+      → (a < 2 ^ 56) × (s.mem.perm (a # 64) ≡ record { read = true; write = true; exec = false })
+  may_touch a may = elim (mine a may) [
+    | inl (i, less, is) ↦ (omega (less, is, ready.low, l.sizes.small),
+        ap (λ a. s.mem.perm (a # 64)) is
+          ∙ Loaded.data_rights program signature l.sizes slide s.mem ready.there ready.whole
+              ready.low i less)
+    | inr (above, under) ↦ (omega (under, ready.stack_low.1),
+        ap s.mem.perm (sym (in_stack a above under))
+          ∙ ready.stack_perm (top - 1 - a) (omega (above, under, ready.stack_low.0)))
+  ]
+
+  not_code : (a : ℕ)
+      → world.rights.may_read a ≡ true
+      → (a < toNat entry) ⊎ (toNat entry + 4 * length (program_code program) ≤ a)
+  not_code a may = elim (mine a may) [
+    | inl (i, less, is) ↦ inr (omega (is, entry_is, l.sizes.code_fits))
+    | inr (above, under) ↦ elim (dec_lt a (toNat entry)) [
+      | yes before ↦ inl before
+      | no after ↦ elim (dec_lt a (toNat entry + 4 * length (program_code program))) [
+        | yes inside ↦
+            let i = a - toNat entry in
+            let sizes = File.measures program l.sizes in
+            absurd (
+              stack_free a (base + (code_start + i)) above under
+                (ap Option.isSome (
+                  Loaded.in_text program signature l.sizes (code_start + i)
+                    (omega (after, inside, sizes.text_holds))))
+                (omega (after, entry_is)))
+        | no past ↦ inr (omega past)
+      ]
+    ]
+  ]
+
+  abbrev kept : ℕ → ℕ
+  kept q =
+      cond (eqb q 26) (top - stack_size)
+        (cond (eqb q 27) first_byte (cond (eqb q 28) 0 (register s q)))
+
+  kept_other : (q : ℕ) → q ≢ 26 → q ≢ 27 → q ≢ 28 → register s q ≡ kept q
+  kept_other q a b c = sym (
+      ap
+        (λ t.
+          cond t (top - stack_size) (cond (eqb q 27) first_byte (cond (eqb q 28) 0 (register s q))))
+        (differ q 26 a)
+      ∙ ap (λ t. cond t first_byte (cond (eqb q 28) 0 (register s q))) (differ q 27 b)
+      ∙ ap (λ t. cond t 0 (register s q)) (differ q 28 c))
+    where
+      differ : (n m : ℕ) → n ≢ m → eqb n m ≡ false
+      differ n m other = grind
+
+  in_all : {part : Code} {i : ℕ}
+      → Lies (functions_code program) i part
+      → Lies (program_code program) i part
+  unfolding program_code
+  in_all lies = record { each = λ k x h. in_first (functions_code program) _ _ x (lies.each k x h) }
+
+  short : length (functions_code program) + 7 < 8388608
+  short = omega (code_length, l.sizes.code_fits)
+
+  static_low : (all : List ℕ) (i offset : ℕ)
+      → List.all all (λ offset. ltb offset (2 ^ 30)) ≡ true
+      → get? all i ≡ some offset
+      → offset < 2 ^ 30
+  static_low [] i offset ok is = absurd (none-ne-some offset is)
+  static_low (o ∷ _) zero offset ok is = below (both ok).0 (some-injective _ _ is)
+    where
+      below : {a b c : ℕ} → ltb a c ≡ true → a ≡ b → b < c
+      below h is = grind
+  static_low (_ ∷ all) (suc i) offset ok is = static_low all i offset (both ok).1 is
+
+  places_fit : (item : Item) (offset : ℕ)
+      → places_of program item ≡ some offset
+      → (offset < 2 ^ 31) × (first_byte + offset < 2 ^ 47)
+  places_fit (Item.static_item i) offset is = go (get? program.statics i) refl is
+    where
+      go : (o : Option ℕ)
+          → get? program.statics i ≡ o
+          → elim o [ some offset ↦ some (data_start + offset) | none ↦ none ] ≡ some offset
+          → (offset < 2 ^ 31) × (first_byte + offset < 2 ^ 47)
+      go none there is = absurd (none-ne-some offset is)
+      go (some o) there is =
+          let small = static_low program.statics i o l.statics_low there in
+          let same = some-injective _ _ is in (omega (small, same), omega (small, same, ready.low))
+  places_fit (Item.function_item _) offset is = absurd (none-ne-some offset is)
+  places_fit (Item.descriptor_item _) offset is = absurd (none-ne-some offset is)
+  places_fit (Item.table_item _) offset is = absurd (none-ne-some offset is)
+  places_fit (Item.local_item _) offset is = absurd (none-ne-some offset is)
+  places_fit (Item.routine_item _) offset is = absurd (none-ne-some offset is)
+
+  abbrev placed : Placed world
+  placed = record {
+    code = program_code program;
+    starts = start_of (places_of program) program.functions;
+    count = length program.functions;
+    entry = entry;
+    perm = s.mem.perm;
+    decodes = λ i x is. survives_decodes x (each_survives (program_code program) l.survive i x is);
+    reads = λ a may. let it = may_touch a may in (it.0, ap (λ p. p.read) it.1);
+    writes = λ a may. let it = may_touch a may in (it.0, ap (λ p. p.write) it.1, not_code a may);
+    fits = record { pointer = omega; thread = omega; places = places_fit };
+    kept = kept;
+    limit = refl;
+    thread = refl;
+    image = refl;
+    top = top;
+    low = ready.stack_low.1;
+    stack_reads =
+        λ a above under. second _ (is_one_of _ _ a above (omega (under, ready.stack_low.0)));
+    stack_writes =
+        λ a above under. second _ (is_one_of _ _ a above (omega (under, ready.stack_low.0)));
+    short = omega (code_length, short);
+    ends = λ k f is. omega ((found k f is).before, code_length);
+    is_there = λ k f is. in_all (found k f is).is_there;
+    sized = λ k f is. (found k f is).sized;
+    checked = λ k f is. (found k f is).checked;
+  }
+
+  -- What `start_code` does before it calls the first function
+  mod _ {P : Machine → Type 0} where
+    abbrev n : ℕ
+    n = length (functions_code program)
+
+    abbrev at : Setting
+    at = setting_at placed 0 top none omega
+
+    start_lies : Lies (program_code program) n (start_code n)
+    unfolding program_code
+    start_lies = record { each = λ k x h. in_second (functions_code program) (start_code n) k ∙ h }
+
+    at_start : wordAt entry n ≡ slide + (base + (code_start + 4 * n)) # 64
+    unfolding wordAt BitVec.add BitVec.ofNat BitVec.toNat
+    at_start = BitVec.ext _ _ omega
+
+    at_is : toNat (slide + (base + (code_start + 4 * n)) # 64) ≡ first_byte + 4096 + 4 * n
+    unfolding BitVec.add BitVec.ofNat BitVec.toNat
+    at_is = omega (ready.low, short)
+
+    sets_up : ((t : Machine) → Stands at (n + 4) bytes t → Goes P t) → Goes P s
+    unfolding start_code
+    sets_up rest =
+        let lies = start_lies in
+        let l1 = lies_tail lies in
+        let l2 = lies_tail l1 in
+        let l3 = lies_tail l2 in
+        let b0 : Bare at n bytes s = record {
+          place = ready.place ∙ sym at_start;
+          loaded = is_code;
+          perms = refl;
+          has = λ a _. refl;
+        } in
+        let (v, runs, v_is) =
+          finds_image s first_byte n (omega ready.whole) (omega ready.low) (omega short)
+            (ap toNat ready.place ∙ at_is) in
+        put_any at 27 omega omega b0 (lies_head lies) runs λ t1 b1 v1 k1.
+          let (w, runs2, w_is) =
+            finds_limit t1 top ready.stack_low.0 (k1 31 omega omega omega ∙ ready.stack_is) in
+          put_any at 26 omega omega b1 (lies_head l1) runs2 λ t2 b2 v2 k2.
+            put_any at 28 omega omega b2 (lies_head l2)
+              (run_movz t2 (0 # 16) (28 # 5) (differs 28 31 omega omega omega))
+              λ t3 b3 v3 k3.
+                put_any at 29 omega omega b3 (lies_head l3)
+                  (run_movz t3 (0 # 16) (29 # 5) (differs 29 31 omega omega omega))
+                  λ t4 b4 v4 k4. rest t4 (record {
+                    place = b4.place ∙ ap (wordAt entry) omega;
+                    pointer = v4 ∙ zero_wide;
+                    thread = k4 28 omega omega omega ∙ v3 ∙ zero_wide;
+                    image =
+                        k4 27 omega omega omega
+                        ∙ k3 27 omega omega omega
+                        ∙ k2 27 omega omega omega
+                        ∙ v1
+                        ∙ v_is;
+                    loaded = b4.loaded;
+                    perms = b4.perms;
+                    has = b4.has;
+                    stack =
+                        k4 31 omega omega omega
+                        ∙ k3 31 omega omega omega
+                        ∙ k2 31 omega omega omega
+                        ∙ k1 31 omega omega omega
+                        ∙ ready.stack_is;
+                    others = λ q high low.
+                        let back = λ (other : q ≢ 26) (free : q ≢ 27).
+                          k2 q omega other omega ∙ k1 q omega free omega in
+                        elim (ℕ_discrete q 28) [
+                          | yes is ↦
+                              subst (λ q. register t4 q ≡ kept q) (sym is)
+                                (k4 28 omega omega omega ∙ v3 ∙ zero_wide)
+                          | no not28 ↦
+                              k4 q omega omega omega
+                              ∙ k3 q omega not28 omega
+                              ∙ elim (ℕ_discrete q 27) [
+                                | yes is ↦
+                                    subst (λ q. register t2 q ≡ kept q) (sym is)
+                                      (k2 27 omega omega omega ∙ v1 ∙ v_is)
+                                | no not27 ↦ elim (ℕ_discrete q 26) [
+                                  | yes is ↦
+                                      subst (λ q. register t2 q ≡ kept q) (sym is) (v2 ∙ w_is)
+                                  | no not26 ↦ back not26 not27 ∙ kept_other q not26 not27 not28
+                                ]
+                              ]
+                        ];
+                    link = λ m is. absurd (none-ne-some m is);
+                  })
+
+-- ---- The theorem
+
+no_arguments : (f : Function) → f.parameters ≡ 0 → (q : ℕ) → q < spilled_count f.parameters → ⊥
+unfolding spilled_count
+no_arguments f none_given q less = go (subst (λ n. q < spilled_count n) none_given less)
+  where
+    go : q < 0 → ⊥
+    go h = omega
+
+low_byte : (x : BitVec 64) (n : ℕ) → toNat x ≡ n → Bits.zext 8 x ≡ n # 8
+unfolding Bits.zext BitVec.setWidth BitVec.ofNat BitVec.toNat
+low_byte x n is = BitVec.ext _ _ (omega is)
+
+one : toNat (Bits.zext 64 (1 # 16)) ≡ 1
+unfolding Bits.zext BitVec.setWidth BitVec.ofNat BitVec.toNat
+one = refl
+
+mod _ (program : Program) (post : Post) (signature : ℕ → BitVec 8) (l : Linked program)
+    (means : Means program post) (slide : Addr) (s : Machine) (top : ℕ)
+    (ready : Ready program signature slide s top) where
+  from_start : Goes (Ends post []) s
+  unfolding start_code
+  from_start =
+      let this = placed program signature l slide s top ready in
+      let entry = this.entry in
+      let n = length (functions_code program) in
+      let lies = start_lies program signature l slide s top ready {P = Ends post []} in
+      let l4 = lies_tail (lies_tail (lies_tail (lies_tail lies))) in
+      let l5 = lies_tail l4 in
+      let zero : 0 < 2 ^ 47 = omega in
+      let f = l.first in
+      let link = toNat (wordAt entry (suc (n + 4))) in
+      let called =
+        means (toNat slide + base) top _ f (begins program signature l slide s top ready)
+          l.is_first in
+      sets_up program signature l slide s top ready λ t1 it1.
+        runs_bl this 0 top zero 0 {i = n + 4} omega omega it1
+          (ap (get? (program_code program)) omega ∙ lies_head l4)
+          λ t2 it2 _.
+            runs_function this {Q = Ends post} 0 f 0 top link zero (λ _. 0)
+              (λ result out _. post (Status.exited (result # 8)) out)
+              (λ none_left t it. trapped_ends post [] t (called.0 none_left) it) l.is_first omega
+              omega (λ q less. absurd (no_arguments f l.none_given q less))
+              (stands_at (setting_at this 0 top (some link) zero)
+                (zero_first (places_of program) program.functions) it2)
+              (λ sits room t i it lies ok ends_there leave.
+                runs_statement this {P = Ends post} (trapped_ends post) (λ _. writes post)
+                  (called.1 room link (toNat_lt (wordAt entry (suc (n + 4))))) sits [] 0 _ ok
+                  (this.ends 0 f l.is_first) (omega ends_there) it lies
+                  (record {
+                    onward = λ _ _ _ never _. absurd never;
+                    leaving = λ _ _ _ _ _ _ never _. absurd never;
+                    returning = λ result out last u n wants is_result it5 lies5.
+                        leave result out last u n wants is_result it5 lies5;
+                  }))
+              λ result out last t wants left.
+                put_any (at program signature l slide s top ready {P = Ends post []}) 16 omega omega
+                  (record {
+                    place = BitVec.ext _ _ (left.place ∙ ap (λ k. toNat (wordAt entry k)) omega);
+                    loaded = left.loaded;
+                    perms = left.perms;
+                    has = left.has;
+                  })
+                  (lies_head l5) (run_movz t (1 # 16) (16 # 5) (differs 16 31 omega omega omega))
+                  λ t3 b3 v3 k3. Goes.here (1,
+                    Safe-exit post 0 t3 out
+                      (step_bare (at program signature l slide s top ready {P = Ends post []}) b3
+                          (lies_head (lies_tail l5))
+                        ∙ run_svc t3)
+                      (sym (number_address (t3.regs.x (16 # 5))) ∙ ap (◌# 64) (v3 ∙ one))
+                      (subst (λ b. post (Status.exited b) out)
+                        (sym (low_byte _ result (k3 0 omega omega omega ∙ left.value))) wants))
+
+-- The executable file of a program is correct if the program means what `post` says. It holds of every
+-- signature, so nothing depends on who signs the file, or how.
+pub programs_correct : (program : Program) (post : Post)
+    → links program ≡ true
+    → Means program post
+    → (signature : ℕ → BitVec 8) → Correct (file program signature) post
+unfolding image
+programs_correct program post ok means signature =
+    let l = linked program ok in
+    let read = file_read program signature l.sizes in
+    correct_of_each (file program signature) post (ap Option.isSome read) λ found slide p start.
+      let same : found ≡ image program = some-injective _ _ (sym start.parsed ∙ read) in
+      let s = p.machine in
+      let ready : Ready program signature slide s (register s 31) = record {
+        there = subst (λ i. In i (file program signature) slide s.mem) same start.loaded;
+        whole = start.slideAligned;
+        low = start.slideLow;
+        place = start.pc ∙ ap (λ i. slide + i.entry # 64) same;
+        stack_is = refl;
+        stack_whole = start.stackAligned;
+        stack_low = start.stackLow;
+        stack_perm = start.stack;
+        stack_apart = λ i a less there.
+            start.apart i a less (ap (λ i. Option.isSome (segmentAt i a)) same ∙ there);
+      } in
+      subst (λ status. (n : ℕ) × Safe post n (record { machine = s; status = status }) [])
+        (sym start.running)
+        (ends post (from_start program post signature l means slide s (register s 31) ready))

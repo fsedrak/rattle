@@ -1,0 +1,326 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the loader reads in the file of a program.
+
+from Arm64.MacOS.MachO use
+    Commands, File, Segment, ascending, build, guard, low, pageBytes, parse, parseCommand,
+    parseCommands, parseSegment, testBit, u32, u64
+from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌*◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+use RattleArm64.Program as Program
+from RattleArm64.Program use Program, base, data_start, file, header, image, page, paged
+from X86.Init use BitVec, addNat, eqNat, !◌, if◌then◌else◌, ◌#◌, ◌+◌, ◌==◌
+use X86.Std.BitVec
+from X86.Std.BitVec use toNat
+use X86.Std.List
+from X86.Std.List use length
+use X86.Std.Nat
+use X86.Std.Option
+from std.Bool use Bool, false, true, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, ◌∙◌, ◌≡◌
+
+-- Four and eight bytes make their number again.
+four_bytes : (n : ℕ)
+    → n < 2 ^ 32
+    → toNat (n # 8)
+        + 256
+          * (toNat ((n / 256) # 8)
+              + 256
+                * (toNat ((n / 256 / 256) # 8)
+                    + 256 * (toNat ((n / 256 / 256 / 256) # 8) + 256 * 0)))
+      ≡ n
+unfolding BitVec.ofNat BitVec.toNat
+four_bytes n small = omega small
+
+eight_bytes : (n : ℕ)
+    → n < 2 ^ 64
+    → toNat (n # 8)
+        + 256
+          * (toNat ((n / 256) # 8)
+              + 256
+                * (toNat ((n / 256 / 256) # 8)
+                    + 256
+                      * (toNat ((n / 256 / 256 / 256) # 8)
+                          + 256
+                            * (toNat ((n / 256 / 256 / 256 / 256) # 8)
+                                + 256
+                                  * (toNat ((n / 256 / 256 / 256 / 256 / 256) # 8)
+                                      + 256
+                                        * (toNat ((n / 256 / 256 / 256 / 256 / 256 / 256) # 8)
+                                            + 256
+                                              * (toNat (
+                                                    (n / 256 / 256 / 256 / 256 / 256 / 256 / 256)
+                                                    # 8)
+                                                  + 256 * 0)))))))
+      ≡ n
+unfolding BitVec.ofNat BitVec.toNat
+eight_bytes n small = omega small
+
+guard_true : {α : Type 0} (b : Bool) {x y : Option α} → b ≡ true → x ≡ y → guard b x ≡ y
+unfolding guard
+guard_true b {x} is_so same = (λ j. if is_so j then x else none) ∙ same
+
+if_true : {A : Type 0} (b : Bool) {x y : A} → b ≡ true → (if b then x else y) ≡ x
+if_true b {x} {y} is_so = λ j. if is_so j then x else y
+
+and_true : (a b : Bool) → a ≡ true → b ≡ true → (a && b) ≡ true
+and_true a b one two = grind
+
+is_zero : (n : ℕ) → n ≡ 0 → (n == 0) ≡ true
+is_zero n none_left = ap (◌== 0) none_left
+
+-- `parseSegment`, given the numbers that it reads
+segment_from :
+    File → (at start size file_start file_size rights sections flags : ℕ) → Option Segment
+unfolding Arm64.Unfold.all
+segment_from f at start size file_start file_size rights sections flags =
+    let s : Segment = record {
+      start = start;
+      size = size;
+      fileStart = file_start;
+      fileSize = file_size;
+      perm = record {
+        read = testBit rights 0;
+        write = testBit rights 1 && ! (testBit flags 4);
+        exec = testBit rights 2;
+      };
+    } in
+    guard (72 == 72 + 80 * sections) (
+      guard (start % pageBytes == 0 && size % pageBytes == 0 && file_start % pageBytes == 0) (
+        guard (Nat.ble file_size size && Nat.ble (file_start + file_size) f.size) (
+          guard
+            (List.all (List.range sections)
+              λ i. List.contains [ 0, 1, 2, 3, 4, 14 ] (u32 f (at + 72 + 80 * i + 64) % 256))
+            (some s))))
+
+-- LC_SEGMENT_64
+segment_read : (f : File) (at start size file_start file_size rights : ℕ)
+    → u64 f (at + 24) ≡ start
+    → u64 f (at + 32) ≡ size
+    → u64 f (at + 40) ≡ file_start
+    → u64 f (at + 48) ≡ file_size
+    → u32 f (at + 60) ≡ rights
+    → u32 f (at + 64) ≡ 0
+    → u32 f (at + 68) ≡ 0
+    → start % page ≡ 0
+    → size % page ≡ 0
+    → file_start % page ≡ 0
+    → file_size ≤ size
+    → file_start + file_size ≤ f.size
+    → parseSegment f at 72
+      ≡ some (record {
+        start = start;
+        size = size;
+        fileStart = file_start;
+        fileSize = file_size;
+        perm = record {
+          read = testBit rights 0;
+          write = testBit rights 1 && ! false;
+          exec = testBit rights 2;
+        };
+      })
+unfolding Arm64.Unfold.all segment_from
+segment_read f at start size file_start file_size rights e1 e2 e3 e4 e5 e6 e7 a1 a2 a3 less inside =
+    (λ j. segment_from f at (e1 j) (e2 j) (e3 j) (e4 j) (e5 j) (e6 j) (e7 j))
+    ∙ guard_true (start % page == 0 && size % page == 0 && file_start % page == 0)
+        (and_true _ _ (and_true _ _ (is_zero (start % page) a1) (is_zero (size % page) a2))
+          (is_zero (file_start % page) a3))
+        (guard_true _ (and_true _ _ (Nat.ble_of_le _ _ less) (Nat.ble_of_le _ _ inside)) refl)
+
+-- One load command after the other
+command_read : (f : File) (count at last : ℕ) (c c' : Commands) {rest : Option Commands}
+    → (Nat.ble 8 (u32 f (at + 4)) && Nat.ble (at + u32 f (at + 4)) last) ≡ true
+    → parseCommand f at (u32 f (at + 4)) c ≡ some c'
+    → parseCommands f count (at + u32 f (at + 4)) last c' ≡ rest
+    → parseCommands f (suc count) at last c ≡ rest
+unfolding parseCommands
+command_read f count at last c c' fits this_one others = guard_true _ fits (
+    ap (λ o. Option.bind o λ c. parseCommands f count (at + u32 f (at + 4)) last c) this_one
+    ∙ others)
+
+with_segment : (f : File) (at : ℕ) (c : Commands) {s : Segment}
+    → u32 f at ≡ 0x19
+    → parseSegment f at 72 ≡ some s
+    → parseCommand f at 72 c ≡ some (record c { segments = c.segments ++ [ s ] })
+unfolding Arm64.Unfold.all
+with_segment f at c kind is =
+    if_true (u32 f at == 0x19) (ap (◌== 0x19) kind)
+    ∙ ap (Option.map λ s. record c { segments = c.segments ++ [ s ] }) is
+
+-- ---- What `links` checks, as far as it is about sizes
+pub record Sizes (program : Program) : Type 0 where
+  pub code_fits : 4096 + 4 * length (Program.program_code program) + 16384 ≤ data_start
+  pub functions_fit :
+      length (Program.functions_code program) + 7 ≡ length (Program.program_code program)
+  pub data_fits : length program.initial ≤ program.size
+  pub small : program.size ≤ 2 ^ 30
+
+pub record Measures (program : Program) : Type 0 where
+  pub text_whole : Program.text_size program % page ≡ 0
+  pub text_holds : 4096 + 4 * length (Program.program_code program) ≤ Program.text_size program
+  pub text_small : Program.text_size program ≤ data_start
+  pub data_whole : Program.data_size program % page ≡ 0
+  pub data_holds : program.size ≤ Program.data_size program
+  pub data_small : Program.data_size program ≤ 1073758208
+  pub file_whole : Program.data_in_file program % page ≡ 0
+  pub file_holds : length program.initial ≤ Program.data_in_file program
+  pub file_small : Program.data_in_file program ≤ Program.data_size program
+  pub signature_small : Program.signature_size program < 2 ^ 30
+
+pub measures : (program : Program) → Sizes program → Measures program
+unfolding Program.text_size Program.data_size Program.data_in_file Program.signature_size
+    Program.signature_start paged
+measures program sizes =
+    let one = sizes.code_fits in
+    let two = sizes.data_fits in
+    let three = sizes.small in
+    record {
+      text_whole = omega;
+      text_holds = omega;
+      text_small = omega one;
+      data_whole = omega;
+      data_holds = omega;
+      data_small = omega three;
+      file_whole = omega;
+      file_holds = omega;
+      file_small = omega two;
+      signature_small = omega (one, two, three);
+    }
+
+mod _ (program : Program) (signature : ℕ → BitVec 8) (sizes : Sizes program) where
+  abbrev f : File
+  f = file program signature
+
+  m : Measures program
+  m = measures program sizes
+
+  abbrev zeros : Segment
+  zeros = record {
+    start = 0;
+    size = base;
+    fileStart = 0;
+    fileSize = 0;
+    perm = record { read = false; write = false; exec = false };
+  }
+
+  zeros_read : parseSegment f 32 72 ≡ some zeros
+  unfolding Arm64.Unfold.all file Program.byte_at header Program.numbers Program.bytes_of
+      Program.segment_command Program.text_of
+  zeros_read =
+      segment_read f 32 0 base 0 0 0 refl refl refl refl refl refl refl refl refl refl omega omega
+
+  text_read : parseSegment f 104 72 ≡ some (Program.text_segment program)
+  unfolding Arm64.Unfold.all file Program.byte_at header Program.numbers Program.bytes_of
+      Program.segment_command Program.text_of Program.text_segment Program.data_segment
+      Program.last_segment Program.signature_start
+  text_read =
+      segment_read f 104 base (Program.text_size program) 0 (Program.text_size program) 5 refl
+        (eight_bytes _ (omega m.text_small)) refl (eight_bytes _ (omega m.text_small)) refl refl
+        refl refl m.text_whole refl omega omega
+
+  data_read : parseSegment f 176 72 ≡ some (Program.data_segment program)
+  unfolding Arm64.Unfold.all file Program.byte_at header Program.numbers Program.bytes_of
+      Program.segment_command Program.text_of Program.text_segment Program.data_segment
+      Program.last_segment Program.signature_start
+  data_read =
+      segment_read f 176 (base + data_start) (Program.data_size program) (Program.text_size program)
+        (Program.data_in_file program) 3 refl (eight_bytes _ (omega m.data_small))
+        (eight_bytes _ (omega m.text_small)) (eight_bytes _ (omega (m.data_small, m.file_small)))
+        refl refl refl refl m.data_whole m.text_whole m.file_small omega
+
+  last_read : parseSegment f 248 72 ≡ some (Program.last_segment program)
+  unfolding Arm64.Unfold.all file Program.byte_at header Program.numbers Program.bytes_of
+      Program.segment_command Program.text_of Program.text_segment Program.data_segment
+      Program.last_segment Program.signature_start paged
+  last_read =
+      segment_read f 248 (base + (data_start + Program.data_size program))
+        (paged (Program.signature_size program)) (Program.signature_start program)
+        (Program.signature_size program) 1 (eight_bytes _ (omega m.data_small))
+        (eight_bytes _ (omega m.signature_small))
+        (eight_bytes _ (omega (m.text_small, m.data_small, m.file_small)))
+        (eight_bytes _ (omega m.signature_small)) refl refl refl (omega m.data_whole) omega
+        (omega (m.text_whole, m.file_whole)) omega omega
+
+  abbrev all_segments : List Segment
+  all_segments = [ zeros, Program.text_segment program, Program.data_segment program,
+      Program.last_segment program ]
+
+  abbrev main_offset : ℕ
+  main_offset = Program.code_start + 4 * length (Program.functions_code program)
+
+  main_read : u64 f (400 + 8) ≡ main_offset
+  unfolding Arm64.Unfold.all file Program.byte_at header Program.numbers Program.bytes_of
+      Program.segment_command Program.text_of
+  main_read = eight_bytes _ (omega (sizes.functions_fit, sizes.code_fits))
+
+  commands_read :
+      parseCommands f 10 32 496 (record { segments = []; main = none })
+      ≡ some (record { segments = all_segments; main = some main_offset })
+  unfolding Arm64.Unfold.all file Program.byte_at header Program.numbers Program.bytes_of
+      Program.segment_command Program.text_of
+  commands_read =
+      let some_of : List Segment → Commands = λ l. record { segments = l; main = none } in
+      command_read f 9 32 496 (some_of []) (some_of [ zeros ]) refl
+        (with_segment f 32 (some_of []) refl zeros_read)
+        (command_read f 8 104 496 (some_of [ zeros ])
+          (some_of [ zeros, Program.text_segment program ]) refl
+          (with_segment f 104 (some_of [ zeros ]) refl text_read)
+          (command_read f 7 176 496 (some_of [ zeros, Program.text_segment program ])
+            (some_of [ zeros, Program.text_segment program, Program.data_segment program ]) refl
+            (with_segment f 176 (some_of [ zeros, Program.text_segment program ]) refl data_read)
+            (command_read f 6 248 496
+              (some_of [ zeros, Program.text_segment program, Program.data_segment program ])
+              (some_of all_segments) refl
+              (with_segment f 248
+                (some_of [ zeros, Program.text_segment program, Program.data_segment program ]) refl
+                last_read)
+              (command_read f 5 320 496 (some_of all_segments) (some_of all_segments) refl refl (
+                command_read f 4 352 496 (some_of all_segments) (some_of all_segments) refl refl (
+                  command_read f 3 376 496 (some_of all_segments) (some_of all_segments) refl refl (
+                    command_read f 2 400 496 (some_of all_segments)
+                      (record { segments = all_segments; main = some main_offset }) refl
+                      (ap (λ n. some (record { segments = all_segments; main = some n })) main_read)
+                      (command_read f 1 424 496 _ _ refl refl
+                        (command_read f 0 480 496 _ _ refl refl refl)))))))))
+
+  in_order : ascending all_segments ≡ true
+  unfolding ascending Program.text_segment Program.data_segment Program.last_segment
+  in_order = and_true (Nat.ble (0 + base) base) _ refl (
+      and_true (Nat.ble (base + Program.text_size program) (base + data_start)) _
+        (Nat.ble_of_le _ _ (omega m.text_small))
+        (and_true
+          (Nat.ble (base + data_start + Program.data_size program)
+            (base + (data_start + Program.data_size program)))
+          _ (Nat.ble_of_le _ _ omega) refl))
+
+  all_low : low (image program).segments ≡ true
+  unfolding low List.all image Program.text_segment Program.data_segment Program.last_segment paged
+  all_low =
+      and_true (Nat.ble (base + Program.text_size program) (2 ^ 40)) _
+        (Nat.ble_of_le _ _ (omega m.text_small))
+        (and_true (Nat.ble (base + data_start + Program.data_size program) (2 ^ 40)) _
+          (Nat.ble_of_le _ _ (omega m.data_small))
+          (and_true
+            (Nat.ble
+              (base
+                + (data_start + Program.data_size program)
+                + paged (Program.signature_size program))
+              (2 ^ 40))
+            _ (Nat.ble_of_le _ _ (omega (m.data_small, m.signature_small))) refl))
+
+  build_read :
+      build 496 (record { segments = all_segments; main = some main_offset }) ≡ some (image program)
+  unfolding Arm64.Unfold.all image Program.text_segment Program.data_segment Program.last_segment
+  build_read = guard_true (ascending all_segments) in_order (
+      guard_true (Nat.ble 496 (Program.text_size program) && true)
+        (and_true _ _ (Nat.ble_of_le _ _ (omega m.text_holds)) refl)
+        (guard_true (low (image program).segments) all_low refl))
+
+  pub file_read : parse f ≡ some (image program)
+  unfolding Arm64.Unfold.all file Program.byte_at header Program.numbers Program.bytes_of
+      Program.segment_command Program.text_of Program.signature_start
+  file_read =
+      guard_true (Nat.ble 496 (Program.signature_start program + Program.signature_size program))
+        (Nat.ble_of_le _ _ (omega m.text_holds))
+        (ap (λ c. Option.bind c (build 496)) commands_read ∙ build_read)

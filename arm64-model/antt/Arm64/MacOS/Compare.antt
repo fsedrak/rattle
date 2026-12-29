@@ -54,6 +54,7 @@ unfoldable pub Status-toNat : Status → Nat
 Status-toNat Status.running = 0
 Status-toNat Status.killed = 1
 Status-toNat (Status.exited b) = 2 + Bits.toNat b
+Status-toNat Status.trapped = 258
 
 unfoldable pub Event-numbers : Event → List Nat
 Event-numbers e = Bits.toNat e.fd ∷ List.length e.bytes ∷ List.map Bits.toNat e.bytes

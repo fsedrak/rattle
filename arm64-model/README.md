@@ -16,7 +16,7 @@ A formal model of arm64 (AArch64) user code in Lean and in AnTT, for proofs abou
 
 `Machine.step` fetches the word at PC, decodes it and runs it. It gives the next state, or the reason why there is none: a system call, a breakpoint, a fault, or something that the model leaves out. An instruction is a tree of requests to memory (`Prog`), as in `x86-model`, so that a memory shared by several processors can be put under the same instructions later.
 
-`Process.step` adds macOS: the system calls `write` and `exit`. `parse` reads an executable, and `Started` is the state in which `main` begins, wherever the file is loaded. `Correct file post` says that however macOS loads the file and answers its calls, the program never faults or leaves the model, ends after a bounded number of steps, and `post` holds of its status and output. A write may take any number of the bytes, fail, or end the process with SIGPIPE, in each case after some bytes are out.
+`Process.step` adds macOS: the system calls `write` and `exit`. `parse` reads an executable, and `Started` is the state in which `main` begins, wherever the file is loaded. `Correct file post` says that however macOS loads the file and answers its calls, the program never faults or leaves the model, ends after a bounded number of steps, and `post` holds of its status and output. BRK #1 ends a program with SIGTRAP (`trapped`), as compilers expect of it. A write may take any number of the bytes, fail, or end the process with SIGPIPE, in each case after some bytes are out.
 
 **Covered:** the integer instructions of Armv8.0, and pairs, literals, prefetches and all addressing modes of loads and stores, for general and vector registers. Also LDAR, STLR, LDAPR, LDAPUR and STLUR, the atomic instructions of LSE but CASP, the minimum, maximum and bit counts of CSSC, barriers, and the moves, copies, logic, bit counts and sums across lanes of vectors.
 
@@ -26,7 +26,7 @@ A formal model of arm64 (AArch64) user code in Lean and in AnTT, for proofs abou
 - Other processors and threads. The machine runs one by itself. Loads and stores carry their ordering, but nothing gives it a meaning yet.
 - All system calls but `write` and `exit`, so also reading, allocating and mapping memory.
 - Files for which dyld has more to do than map them: `parse` refuses pointers to fix up, calls into libraries, initializers, thread-local variables, universal files and arm64e. `clang -fno-stack-protector` avoids the most common call into libSystem.
-- Signals, but for the SIGPIPE of a write.
+- Signals, but for the SIGPIPE of a write and the SIGTRAP of BRK #1. The model stops at any other breakpoint.
 - Addresses with a nonzero top byte, where the model is stuck.
 - What a data abort leaves behind in memory and in the registers of the load. Processors may have done a part of the instruction.
 - Code that changes, timing, caches and speculation.
@@ -61,7 +61,7 @@ The tests ran on one chip, an Apple M5 Pro under macOS, in user mode, one instru
 
 `test/syscalls.c` calls `write` with random registers, on files, full and broken pipes and bad descriptors. In 600,000 calls only X0, X1 and X18 changed. (The model lets the flags N, Z and V change too.)
 
-`test/programs.sh` runs `example/hello.c` and `example/numbers.c`, which uses the stack, data and recursion, on the Mac and on the model, at five levels of optimization. Output and status were the same.
+`test/programs.sh` runs `example/hello.c`, `example/numbers.c`, which uses the stack, data and recursion, and `example/trap.c`, which ends at a BRK #1, on the Mac and on the model, at five levels of optimization. Output and status were the same.
 
 `arm64-check cover` counts how many words of a file of code the model decodes. In the 245,221 words of the Rattle test program for arm64 (`../rattle/bootstrap/apple`), 319 were not modelled, nearly all of them floating-point or vector arithmetic.
 
@@ -85,6 +85,6 @@ To prove a function, copy its words from `xcrun llvm-objdump -d` and follow `lea
 
 ## What uses it in Rattle
 
-[The start of a proved arm64 backend](../rattle/bootstrap/arm64/README.md) is based on the AnTT version. It compiles the small language under Rattle's bootstrap backend, except for 128-bit division, and functions made of it that call each other. It can't compile a Rattle program yet.
+[The start of a proved arm64 backend](../rattle/bootstrap/arm64/README.md) is based on the AnTT version. It compiles the small language under Rattle's bootstrap backend, except for 128-bit division, functions made of it that call each other, and whole macOS programs of these that write and exit, each with `Correct` proved of its executable. It can't compile a Rattle program yet.
 
-Rattle's compiler still makes x86-64 programs, and proves them in AnTT against `../x86-model`. [The path to arm64 for whole programs](../rattle/bootstrap/apple/README.md) goes through C and clang and proves nothing.
+Rattle's compiler still makes x86-64 programs, and proves them in AnTT against `../x86-model`. [The path to arm64 for Rattle programs](../rattle/bootstrap/apple/README.md) goes through C and clang and proves nothing.

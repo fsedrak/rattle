@@ -1,0 +1,243 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Whole programs, and the executable file of macOS (Mach-O) that each one becomes.
+
+from Arm64.Instr use Instr
+from Arm64.Instr.Instr use addSubImm, adr, moveWide, svc
+from Arm64.MacOS.MachO use File, Image, Segment, dyld, libSystem
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌-◌, ◌/◌, ◌^◌
+from RattleArm64.Assembly use survives, words
+from RattleArm64.Code use Code
+from RattleArm64.Functions use Function, are_laid, call_code, lay, start_of
+from RattleMini.Item use Item, Places
+use X86.Base.Bits
+from X86.Init use BitVec, addNat, eqBool, eqNat, ◌#◌, ◌+◌
+from X86.Std.BitVec use toNat
+use X86.Std.List
+from X86.Std.List use get?, length
+from native.Bool use eqb, leb, ltb
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Option use none, some
+
+pub record Program : Type 0 where
+  -- The first one runs when the program starts. It has no parameters, and the program exits with the low
+  -- byte of its result.
+  pub functions : List Function
+  -- The program's own memory: these bytes, and then zeros, `size` in all
+  pub initial : List (BitVec 8)
+  pub size : ℕ
+  -- Where each static is in it
+  pub statics : List ℕ
+
+-- ---- Where things are, from the executable's first byte
+
+abbrev pub page : ℕ
+page = 16384
+
+abbrev pub code_start : ℕ
+code_start = 4096
+
+-- The data is as far from the start as the code may be long, so that code doesn't depend on its own length.
+abbrev pub data_start : ℕ
+data_start = 33554432
+
+abbrev pub places_of : Program → Places
+places_of program (Item.static_item i) = elim (get? program.statics i) [
+  | some offset ↦ some (data_start + offset)
+  | none ↦ none
+]
+places_of program _ = none
+
+-- ---- The code
+
+-- How much of the stack a program uses at most. macOS surely gives it that.
+abbrev pub stack_size : ℕ
+stack_size = 65536
+
+-- X27 is the executable's first byte, which is `pages` before this instruction's page.
+abbrev pub find_image : (pages : ℕ) → Instr
+find_image pages = adr (1 # 1) (((2 ^ 21 - pages) % 4) # 2) (((2 ^ 21 - pages) / 4) # 19) (27 # 5)
+
+-- Runs the first function and exits, at instruction `n`.
+unfoldable pub start_code : (n : ℕ) → Code
+start_code n = [ find_image (n / 1024 + 1),
+    addSubImm (1 # 1) (1 # 1) (0 # 1) (1 # 1) (16 # 12) (31 # 5) (26 # 5),
+    moveWide (1 # 1) (2 # 2) (0 # 2) (0 # 16) (28 # 5),
+    moveWide (1 # 1) (2 # 2) (0 # 2) (0 # 16) (29 # 5), call_code (n + 4) 0,
+    moveWide (1 # 1) (2 # 2) (0 # 2) (1 # 16) (16 # 5), svc (0x80 # 16) ]
+
+unfoldable pub functions_code : Program → Code
+functions_code program =
+    let places = places_of program in
+    lay places (start_of places program.functions) (length program.functions) program.functions 0
+
+unfoldable pub program_code : Program → Code
+program_code program =
+    let functions = functions_code program in functions ++ start_code (length functions)
+
+-- ---- The file
+
+-- So many bytes, in whole pages, and never none
+unfoldable pub paged : ℕ → ℕ
+paged n = (n / page + 1) * page
+
+unfoldable pub text_size : Program → ℕ
+text_size program = paged (code_start + 4 * length (program_code program))
+
+unfoldable pub data_in_file : Program → ℕ
+data_in_file program = paged (length program.initial)
+
+unfoldable pub data_size : Program → ℕ
+data_size program = paged program.size
+
+-- The signature is after all else. macOS runs nothing without one.
+unfoldable pub signature_start : Program → ℕ
+signature_start program = text_size program + data_in_file program
+
+-- Of one that has a hash of each 4096 bytes, and names the program with 8 bytes
+unfoldable pub signature_size : Program → ℕ
+signature_size program =
+    (20 + 88 + 8 + 32 * ((signature_start program + 4095) / 4096) + 15) / 16 * 16
+
+-- A number as so many bytes, lowest first
+unfoldable pub bytes_of : (count n : ℕ) → List (BitVec 8)
+bytes_of zero n = []
+bytes_of (suc count) n = n # 8 ∷ bytes_of count (n / 256)
+
+-- A text as so many bytes, with zeros after it
+unfoldable pub text_of : (count : ℕ) → List ℕ → List (BitVec 8)
+text_of zero _ = []
+text_of (suc count) [] = 0 # 8 ∷ text_of count []
+text_of (suc count) (c ∷ rest) = c # 8 ∷ text_of count rest
+
+unfoldable pub numbers : List ℕ → List (BitVec 8)
+numbers [] = []
+numbers (n ∷ rest) = bytes_of 4 n ++ numbers rest
+
+unfoldable pub segment_command :
+    (name : List ℕ) (start size file_start file_size rights : ℕ) → List (BitVec 8)
+segment_command name start size file_start file_size rights =
+    numbers [ 0x19, 72 ]
+    ++ (text_of 16 name
+        ++ (bytes_of 8 start
+            ++ (bytes_of 8 size
+                ++ (bytes_of 8 file_start
+                    ++ (bytes_of 8 file_size ++ numbers [ rights, rights, 0, 0 ])))))
+
+abbrev pub base : ℕ
+base = 0x100000000
+
+unfoldable pub header : Program → List (BitVec 8)
+header program =
+    let text = text_size program in
+    let link = signature_start program in
+    let signature = signature_size program in
+    numbers [ 0xFEEDFACF, 0x0100000C, 0, 2, 10, 464, 0x200085, 0 ]
+    -- __PAGEZERO, __TEXT, __DATA and __LINKEDIT
+    ++ (segment_command [ 95, 95, 80, 65, 71, 69, 90, 69, 82, 79 ] 0 base 0 0 0
+        ++ (segment_command [ 95, 95, 84, 69, 88, 84 ] base text 0 text 5
+            ++ (segment_command [ 95, 95, 68, 65, 84, 65 ] (base + data_start) (data_size program)
+                  text (data_in_file program) 3
+                ++ (segment_command [ 95, 95, 76, 73, 78, 75, 69, 68, 73, 84 ]
+                      (base + (data_start + data_size program)) (paged signature) link signature 1
+                    -- The dynamic linker
+                    ++ (numbers [ 0x0E, 32, 12 ]
+                        ++ (text_of 20 dyld
+                            -- The program's identifier, which can be anything
+                            ++ (numbers [ 0x1B, 24, 0x74746152, 0x4120656C, 0x34364D52, 0x31 ]
+                                -- For macOS 14 or later
+                                ++ (numbers [ 0x32, 24, 1, 0x0E0000, 0x0E0000, 0 ]
+                                    -- Where `main` is, in the file
+                                    ++ (numbers [ 0x80000028, 24 ]
+                                        ++ (bytes_of 8
+                                              (code_start + 4 * length (functions_code program))
+                                            ++ (bytes_of 8 0
+                                                -- libSystem, which every program must load
+                                                ++ (numbers [ 0x0C, 56, 24, 2, 0x10000, 0x10000 ]
+                                                    ++ (text_of 32 libSystem
+                                                        ++ numbers [ 0x1D, 16, link,
+                                                            signature ])))))))))))))
+
+-- The byte at an offset
+unfoldable pub byte_at : Program → (signature : ℕ → BitVec 8) → ℕ → BitVec 8
+byte_at program signature i = cond (ltb i code_start) (List.getD (header program) i (0 # 8)) (
+    cond (ltb i (text_size program))
+      (Bits.slice (List.getD (words (program_code program)) ((i - code_start) / 4) (0 # 32))
+        (8 * ((i - code_start) % 4)) 8)
+      (cond (ltb i (signature_start program))
+        (List.getD program.initial (i - text_size program) (0 # 8))
+        (signature (i - signature_start program))))
+
+-- The executable. What is proved of it holds whatever the signature is.
+unfoldable pub file : Program → (signature : ℕ → BitVec 8) → File
+file program signature = record {
+  size = signature_start program + signature_size program;
+  byte = byte_at program signature;
+}
+
+-- What the loader makes of it: the headers and the code, the data, and the signature
+unfoldable pub text_segment : Program → Segment
+text_segment program = record {
+  start = base;
+  size = text_size program;
+  fileStart = 0;
+  fileSize = text_size program;
+  perm = record { read = true; write = false; exec = true };
+}
+
+unfoldable pub data_segment : Program → Segment
+data_segment program = record {
+  start = base + data_start;
+  size = data_size program;
+  fileStart = text_size program;
+  fileSize = data_in_file program;
+  perm = record { read = true; write = true; exec = false };
+}
+
+unfoldable pub last_segment : Program → Segment
+last_segment program = record {
+  start = base + (data_start + data_size program);
+  size = paged (signature_size program);
+  fileStart = signature_start program;
+  fileSize = signature_size program;
+  perm = record { read = true; write = false; exec = false };
+}
+
+unfoldable pub image : Program → Image
+image program = record {
+  segments = [ text_segment program, data_segment program, last_segment program ];
+  entry = base + (code_start + 4 * length (functions_code program));
+}
+
+-- ---- Whether it all fits
+
+unfoldable pub starts_well : List Function → Bool
+starts_well [] = false
+starts_well (f ∷ _) = eqb f.parameters 0
+
+unfoldable pub links : Program → Bool
+links program =
+    let places = places_of program in
+    let starts = start_of places program.functions in
+    starts_well program.functions
+    && (are_laid places starts (length program.functions) program.functions 0
+        && (List.all (program_code program) survives
+            && (leb (code_start + 4 * length (program_code program) + page) data_start
+                && (leb (length program.initial) program.size
+                    && (leb program.size (2 ^ 30)
+                        && List.all program.statics λ offset. ltb offset (2 ^ 30))))))
+
+-- What `build.py` makes the file of: whether it links, the sizes, and then the headers, the code and the
+-- data, with how long the first two are.
+unfoldable pub pieces : Program → List ℕ
+pieces program =
+    let numbers_of : List (BitVec 8) → List ℕ = map toNat in
+    let code : List ℕ = map toNat (words (program_code program)) in
+    cond (links program) 1 0
+    ∷ (text_size program
+        ∷ (signature_start program
+            ∷ (signature_size program
+                ∷ (length (header program)
+                    ∷ (length code
+                        ∷ (numbers_of (header program) ++ (code ++ numbers_of program.initial)))))))

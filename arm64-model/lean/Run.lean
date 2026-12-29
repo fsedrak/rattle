@@ -36,6 +36,7 @@ partial def go (flat : Memory → Memory) (p : Process) (steps : Nat) (count : B
     if count then IO.eprintln s!"{steps} steps"
     return .ofNat status.toNat
   | .killed => return 141
+  | .trapped => return 133
   | .running =>
     match p.step { sent := size } with
     | some ([], q) => go flat q (steps + 1) count
@@ -92,6 +93,7 @@ def statusNumber : Status → Nat
   | .running => 0
   | .killed => 1
   | .exited b => 2 + b.toNat
+  | .trapped => 258
 
 /-- Up to `fuel` steps. Returns the choices, the last also if it was not possible, the bytes written,
 and the end. Most choices for a system call are possible. -/

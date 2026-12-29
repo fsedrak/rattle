@@ -51,6 +51,7 @@ Beginning out = (rest : List (BitVec 8)) × out ++ rest ≡ text
 abbrev pub Ended : Status → List (BitVec 8) → Type 0
 Ended (Status.exited code) out = ((code ≡ 0 # 8) × (out ≡ text)) ⊎ ((code ≡ 1 # 8) × Beginning out)
 Ended Status.killed out = Beginning out
+Ended Status.trapped out = ⊥
 Ended Status.running out = ⊥
 
 abbrev pub helloPost : Status → List Event → Type 0
@@ -547,7 +548,7 @@ loop slide (suc k) left i s es bound total more low h loaded pc x8 x2 past =
                                                       rest now)
                                                     (omega (positive, q))
                                         ],
-                        λ c errno.
+                        λ c errno _ _.
                           let s4 : Machine = returned (s3 u v w) c errno true in
                           Safe-at helloPost _ s4 (wrote s4 (0 # 5) (Bits.allOnes 64)) out l main 7 _
                             (condSelect (1 # 1) (1 # 1) (31 # 5) (3 # 4) (0 # 1) (0 # 5) (0 # 5))
