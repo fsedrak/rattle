@@ -1,0 +1,550 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- What one thread knows of shared memory: the bytes that it may use now, its view. If a step works on
+-- the view, it does the same on the whole of memory, uses nothing outside the view, and changes only what
+-- the view may write.
+from Arm64.Decode use decode
+use Arm64.Exec
+from Arm64.Instr use Instr
+from Arm64.MacOS.Threads use Access, Prog-accesses, ofInstr
+use Arm64.Machine
+from Arm64.Machine use Machine, Prog-run, Result, Result-map, Stop, run, runWord, step
+from Arm64.Prog use Exit, Prog, Req
+from Arm64.Proofs.Memory use after, perm_write, plus_zero
+use Arm64.State
+from Arm64.State use Addr, Memory, Perm, Regs, allows, put, read, setByte, write
+from Prim.Native.Nat use ◌<◌
+use X86.Base.Bits
+from X86.Init use
+    BitVec, Bool, List, Nat, Option, [], addBits, addNat, eqBits, false, mulNat, none, refl, some,
+    suc, true, zero, !◌, if◌then◌else◌, ◌!=◌, ◌#◌, ◌&&◌, ◌*◌, ◌+++◌, ◌+◌, ◌==◌, ◌>>>◌, ◌||◌, ◌∈◌,
+    ◌∷◌, ◌≡◌
+from X86.Proofs.Basics use and_left, and_right
+use X86.Std.BitVec
+use X86.Std.List
+from std.Bool use false≢true
+from std.Path use ap, ap₂, subst, sym, ◌∙◌
+
+-- `v` has some of the rights of `m`, and its bytes where it may read or run them.
+pub record Sees (v m : Memory) : Type 0 where
+  pub reads : (a : Addr) → (v.perm a).read ≡ true → (m.perm a).read ≡ true
+  pub writes : (a : Addr) → (v.perm a).write ≡ true → (m.perm a).write ≡ true
+  pub runs : (a : Addr) → (v.perm a).exec ≡ true → (m.perm a).exec ≡ true
+  pub known : (a : Addr) → (v.perm a).read ≡ true → v.byte a ≡ m.byte a
+  pub code : (a : Addr) → (v.perm a).exec ≡ true → v.byte a ≡ m.byte a
+
+-- `m'` differs from `m` only where `v` may write.
+pub record Within (v m m' : Memory) : Type 0 where
+  pub perms : m'.perm ≡ m.perm
+  pub others : (a : Addr) → (v.perm a).write ≡ false → m'.byte a ≡ m.byte a
+
+-- ## Reads and writes
+
+pub allows_each : (m : Memory) (p : Perm → Bool) (a : Addr) (n : Nat)
+    → allows m p a n ≡ true
+    → (k : Nat) → k < n
+    → p (m.perm (a + k # 64)) ≡ true
+unfolding allows
+allows_each m p a zero h k less = absurd omega
+allows_each m p a (suc n) h zero less = ap (λ b. p (m.perm b)) (plus_zero a) ∙ and_left _ _ h
+allows_each m p a (suc n) h (suc k) less =
+    ap (λ b. p (m.perm b)) (sym (after a k))
+    ∙ allows_each m p (a + 1 # 64) n (and_right _ _ h) k omega
+
+pub allows_more : (v m : Memory) (p : Perm → Bool)
+    → ((a : Addr) → p (v.perm a) ≡ true → p (m.perm a) ≡ true)
+    → (a : Addr) (n : Nat) → allows v p a n ≡ true
+    → allows m p a n ≡ true
+unfolding allows
+allows_more v m p more a zero h = refl
+allows_more v m p more a (suc n) h =
+    ap₂ (λ x y. x && y) (more a (and_left _ _ h))
+      (allows_more v m p more (a + 1 # 64) n (and_right _ _ h))
+
+pub read_more : (v m : Memory) (p : Perm → Bool)
+    → ((a : Addr) → p (v.perm a) ≡ true → v.byte a ≡ m.byte a)
+    → (a : Addr) (n : Nat) → allows v p a n ≡ true
+    → read v a n ≡ read m a n
+unfolding allows read
+read_more v m p same a zero h = refl
+read_more v m p same a (suc n) h =
+    ap₂ (λ x y. BitVec.setWidth (8 * suc n) (x +++ y))
+      (read_more v m p same (a + 1 # 64) n (and_right _ _ h)) (same a (and_left _ _ h))
+
+put_both : (f g : Addr → BitVec 8) (a : Addr) (b : BitVec 8) (c : Addr)
+    → f c ≡ g c
+    → put f a b c ≡ put g a b c
+unfolding put
+put_both f g a b c same = ap (λ x. if c == a then b else x) same
+
+pub sees_byte :
+    (v m : Memory) (a : Addr) (b : BitVec 8) → Sees v m → Sees (setByte v a b) (setByte m a b)
+unfolding setByte
+sees_byte v m a b sees = record {
+  reads = sees.reads;
+  writes = sees.writes;
+  runs = sees.runs;
+  known = λ c may. put_both v.byte m.byte a b c (sees.known c may);
+  code = λ c may. put_both v.byte m.byte a b c (sees.code c may);
+}
+
+pub sees_write : (n : Nat) (v m : Memory) (a : Addr) (x : BitVec (8 * n))
+    → Sees v m
+    → Sees (write v a n x) (write m a n x)
+unfolding write
+sees_write zero v m a x sees = sees
+sees_write (suc n) v m a x sees = sees_write n _ _ _ _ (sees_byte v m a _ sees)
+
+put_other : (f : Addr → BitVec 8) (a : Addr) (b : BitVec 8) (c : Addr) (t : Bool)
+    → (c == a) ≡ t
+    → t ≡ false
+    → put f a b c ≡ f c
+unfolding put
+put_other f a b c t is not = ap (λ t. if t then b else f c) (is ∙ not)
+
+-- A byte that `v` may not write isn't one that it may.
+elsewhere : (v : Memory) (a c : Addr) (t : Bool)
+    → (c == a) ≡ t
+    → (v.perm a).write ≡ true
+    → (v.perm c).write ≡ false
+    → t ≡ false
+elsewhere v a c false is may not = refl
+elsewhere v a c true is may not =
+    absurd (false≢true (sym not ∙ ap (λ b. (v.perm b).write) (eq_of_beq c a is) ∙ may))
+
+pub within_write : (n : Nat) (v v' m : Memory) (a : Addr) (x : BitVec (8 * n))
+    → v'.perm ≡ v.perm
+    → allows v' (λ p. p.write) a n ≡ true
+    → Within v m (write m a n x)
+within_write n v v' m a x same may = record {
+  perms = perm_write n m a x;
+  others = λ c not. go n m a x may c (ap (λ f. (f c).write) same ∙ not);
+}
+  where
+    go : (n : Nat) (m : Memory) (a : Addr) (x : BitVec (8 * n))
+        → allows v' (λ p. p.write) a n ≡ true
+        → (c : Addr) → (v'.perm c).write ≡ false
+        → (write m a n x).byte c ≡ m.byte c
+    go zero m a x may c not = unfold write in refl
+    go (suc n) m a x may c not =
+        unfold write allows setByte in
+        go n _ (a + 1 # 64) _ (and_right _ _ may) c not
+        ∙ put_other m.byte a (BitVec.setWidth 8 x) c (c == a) refl
+            (elsewhere v' a c (c == a) refl (and_left _ _ may) not)
+
+pub within_self : (v m : Memory) → Within v m m
+within_self v m = record { perms = refl; others = λ _ _. refl }
+
+pub within_more :
+    (v v' m m' m'' : Memory) → v'.perm ≡ v.perm → Within v m m' → Within v' m' m'' → Within v m m''
+within_more v v' m m' m'' same one two = record {
+  perms = two.perms ∙ one.perms;
+  others = λ a not. two.others a (ap (λ f. (f a).write) same ∙ not) ∙ one.others a not;
+}
+
+-- ## One instruction
+
+-- The view may do this.
+pub Allowed : Memory → Access → Type 0
+Allowed v it =
+    (k : Nat)
+    → k < it.bytes
+    → (if it.writes
+        then (v.perm (it.address + k # 64)).write
+        else (v.perm (it.address + k # 64)).read)
+      ≡ true
+
+abbrev pub AllAllowed : Memory → List Access → Type 0
+AllAllowed v all = (it : Access) → it ∈ all → Allowed v it
+
+none_allowed : (v : Memory) → AllAllowed v []
+none_allowed v it there = elim there [ ]
+
+more_allowed :
+    (v : Memory) (it : Access) (all : List Access)
+    → Allowed v it
+    → AllAllowed v all
+    → AllAllowed v (it ∷ all)
+more_allowed v it all one rest _ ◌∈◌.head = one
+more_allowed v it all one rest _ (◌∈◌.tail there) = rest _ there
+
+same_allowed :
+    (v v' : Memory) (all : List Access) → v'.perm ≡ v.perm → AllAllowed v' all → AllAllowed v all
+same_allowed v v' all same allowed it there =
+    subst
+      (λ (f : Addr → Perm).
+        (k : Nat)
+        → k < it.bytes
+        → (if it.writes
+            then (f (it.address + k # 64)).write
+            else (f (it.address + k # 64)).read)
+          ≡ true)
+      same (allowed it there)
+
+-- What is known where an instruction ends in this way: nothing if the model makes no claim.
+unfoldable pub Ends : Exit → (A B : Type 0) → Type 0
+Ends Exit.stuck A B = Unit {0}
+Ends _ A B = A × B
+
+ends_map : {A A' B B' : Type 0} (x : Exit) → (A → A') → (B → B') → Ends x A B → Ends x A' B'
+unfolding Ends
+ends_map Exit.stuck f g _ = tt
+ends_map (Exit.svc _) f g it = (f it.0, g it.1)
+ends_map (Exit.brk _) f g it = (f it.0, g it.1)
+ends_map Exit.spAlignment f g it = (f it.0, g it.1)
+ends_map (Exit.alignment _) f g it = (f it.0, g it.1)
+
+ends_all : {A B : Type 0} (x : Exit) → A → B → Ends x A B
+unfolding Ends
+ends_all Exit.stuck a b = tt
+ends_all (Exit.svc _) a b = (a, b)
+ends_all (Exit.brk _) a b = (a, b)
+ends_all Exit.spAlignment a b = (a, b)
+ends_all (Exit.alignment _) a b = (a, b)
+
+-- The outcome `R` on `m`, whose accesses are `all`, is that on `v`.
+unfoldable pub Follows :
+    {α : Type 0} → (v m : Memory) → Result (α × Memory) → (R : Result (α × Memory))
+    → (all : List Access) → Type 0
+Follows v m (Result.ok r) R all =
+    (m' : Memory) × (R ≡ Result.ok (r.0, m')) × Sees r.1 m' × (r.1.perm ≡ v.perm) × Within v m m'
+    × AllAllowed v all
+Follows v m (Result.error (Stop.exit x)) R all =
+    Ends x (R ≡ Result.error (Stop.exit x)) (AllAllowed v all)
+Follows v m (Result.error _) R all = Unit {0}
+
+-- After an access that the view allows
+follows_on :
+    {α : Type 0} (v v' m m' : Memory) (it : Access) (r R : Result (α × Memory)) (all : List Access)
+    → v'.perm ≡ v.perm
+    → Within v m m'
+    → Allowed v it
+    → Follows v' m' r R all
+    → Follows v m r R (it ∷ all)
+unfolding Follows
+follows_on v v' m m' it (Result.ok r) R all same one may (m'', is, sees, perms, two, rest) =
+    (m'', is, sees, perms ∙ same, within_more v v' m m' m'' same one two,
+      more_allowed v it all may (same_allowed v v' all same rest))
+follows_on v v' m m' it (Result.error (Stop.exit x)) R all same one may ends =
+    ends_map x (λ is. is) (λ rest. more_allowed v it all may (same_allowed v v' all same rest)) ends
+follows_on v v' m m' it (Result.error (Stop.unmodelled _)) R all same one may _ = tt
+follows_on v v' m m' it (Result.error (Stop.dataAbort _ _)) R all same one may _ = tt
+follows_on v v' m m' it (Result.error Stop.fetchAbort) R all same one may _ = tt
+follows_on v v' m m' it (Result.error Stop.pcAlignment) R all same one may _ = tt
+
+pub prog_follows : {α : Type 0} (p : Prog α) (v m : Memory)
+    → Sees v m
+    → Follows v m (Prog-run v p) (Prog-run m p) (Prog-accesses m p)
+unfolding Prog-run Prog-accesses Follows
+prog_follows (Prog.ret a) v m sees =
+    (m, refl, sees, refl, within_self v m, none_allowed v)
+prog_follows (Prog.exit x) v m sees = ends_all x refl (none_allowed v)
+prog_follows (Prog.ask (Req.load a n o) k) v m sees =
+    go (allows v (λ p. p.read) a n) refl (prog_follows (k (read v a n)) v m sees)
+  where
+    R : Bool → BitVec (8 * n) → _
+    R b x = if b then Prog-run m (k x) else Result.error (Stop.dataAbort a n)
+
+    it : Access
+    it = record { address = a; bytes = n; writes = false; ordered = o.acquire && ! o.weak }
+
+    go : (b : Bool)
+        → allows v (λ p. p.read) a n ≡ b
+        → Follows v m (Prog-run v (k (read v a n))) (Prog-run m (k (read v a n)))
+            (Prog-accesses m (k (read v a n)))
+        → Follows v m
+            (if b then Prog-run v (k (read v a n)) else Result.error (Stop.dataAbort a n))
+            (R (allows m (λ p. p.read) a n) (read m a n))
+            (it ∷ Prog-accesses m (k (read m a n)))
+    go false _ _ = tt
+    go true may rest =
+        subst
+          (λ (x : Bool × BitVec (8 * n)).
+            Follows v m (Prog-run v (k (read v a n))) (R x.0 x.1)
+              (it ∷ Prog-accesses m (k x.1)))
+          (λ j.
+            (sym (allows_more v m (λ p. p.read) sees.reads a n may) j,
+              read_more v m (λ p. p.read) sees.known a n may j))
+          (follows_on v v m m it (Prog-run v (k (read v a n))) _ _ refl (within_self v m)
+            (allows_each v (λ p. p.read) a n may) rest)
+prog_follows (Prog.ask (Req.store a n x o) k) v m sees =
+    go (allows v (λ p. p.write) a n) refl
+      (prog_follows (k tt) (write v a n x) (write m a n x) (sees_write n v m a x sees))
+  where
+    it : Access
+    it = record { address = a; bytes = n; writes = true; ordered = o.release }
+
+    go : (b : Bool)
+        → allows v (λ p. p.write) a n ≡ b
+        → Follows (write v a n x) (write m a n x) (Prog-run (write v a n x) (k tt))
+            (Prog-run (write m a n x) (k tt))
+            (Prog-accesses (write m a n x) (k tt))
+        → Follows v m
+            (if b then Prog-run (write v a n x) (k tt) else Result.error (Stop.dataAbort a n))
+            (if allows m (λ p. p.write) a n
+              then Prog-run (write m a n x) (k tt)
+              else Result.error (Stop.dataAbort a n))
+            (it ∷ Prog-accesses (write m a n x) (k tt))
+    go false _ _ = tt
+    go true may rest =
+        subst
+          (λ b.
+            Follows v m (Prog-run (write v a n x) (k tt))
+              (if b then Prog-run (write m a n x) (k tt) else Result.error (Stop.dataAbort a n))
+              (it ∷ Prog-accesses (write m a n x) (k tt)))
+          (sym (allows_more v m (λ p. p.write) sees.writes a n may))
+          (follows_on v (write v a n x) m (write m a n x) it (Prog-run (write v a n x) (k tt)) _ _
+            (perm_write n v a x) (within_write n v v m a x refl may)
+            (allows_each v (λ p. p.write) a n may) rest)
+prog_follows (Prog.ask (Req.modify a n f o) k) v m sees =
+    go (allows v (λ p. p.read) a n) (allows v (λ p. p.write) a n) refl refl
+      (prog_follows (k (read v a n)) (write v a n (f (read v a n))) (write m a n (f (read v a n)))
+        (sees_write n v m a (f (read v a n)) sees))
+  where
+    it : Access
+    it = record { address = a; bytes = n; writes = true; ordered = o.acquire && o.release }
+
+    x : BitVec (8 * n)
+    x = read v a n
+
+    R : Bool → BitVec (8 * n) → _
+    R b x = if b then Prog-run (write m a n (f x)) (k x) else Result.error (Stop.dataAbort a n)
+
+    go : (b c : Bool)
+        → allows v (λ p. p.read) a n ≡ b
+        → allows v (λ p. p.write) a n ≡ c
+        → Follows (write v a n (f x)) (write m a n (f x)) (Prog-run (write v a n (f x)) (k x))
+            (Prog-run (write m a n (f x)) (k x))
+            (Prog-accesses (write m a n (f x)) (k x))
+        → Follows v m
+            (if b && c
+              then Prog-run (write v a n (f x)) (k x)
+              else Result.error (Stop.dataAbort a n))
+            (R (allows m (λ p. p.read) a n && allows m (λ p. p.write) a n) (read m a n))
+            (it ∷ Prog-accesses (write m a n (f (read m a n))) (k (read m a n)))
+    go false _ _ _ _ = tt
+    go true false _ _ _ = tt
+    go true true may may' rest =
+        subst
+          (λ (y : Bool × BitVec (8 * n)).
+            Follows v m (Prog-run (write v a n (f x)) (k x)) (R y.0 y.1)
+              (it ∷ Prog-accesses (write m a n (f y.1)) (k y.1)))
+          (λ j.
+            (sym (allows_more v m (λ p. p.read) sees.reads a n may) j
+                && sym (allows_more v m (λ p. p.write) sees.writes a n may') j,
+              read_more v m (λ p. p.read) sees.known a n may j))
+          (follows_on v (write v a n (f x)) m (write m a n (f x)) it
+            (Prog-run (write v a n (f x)) (k x)) _ _ (perm_write n v a (f x))
+            (within_write n v v m a (f x) refl may') (allows_each v (λ p. p.write) a n may') rest)
+prog_follows (Prog.ask (Req.barrier _ _) k) v m sees = prog_follows (k tt) v m sees
+
+-- ## One step
+
+-- The same for a machine
+unfoldable pub Leads :
+    (v m : Memory) → Result Machine → (R : Result Machine) → (all : List Access) → Type 0
+Leads v m (Result.ok t) R all =
+    (m' : Memory) × (R ≡ Result.ok (record { regs = t.regs; mem = m' })) × Sees t.mem m'
+    × (t.mem.perm ≡ v.perm)
+    × Within v m m'
+    × AllAllowed v all
+Leads v m (Result.error (Stop.exit x)) R all =
+    Ends x (R ≡ Result.error (Stop.exit x)) (AllAllowed v all)
+Leads v m (Result.error _) R all = Unit {0}
+
+leads_map : (v m : Memory) (r R : Result ((Unit {0} × Regs) × Memory)) (all : List Access)
+    → Follows v m r R all
+    → Leads v m (Result-map (λ r. record { regs = r.0.1; mem = r.1 }) r)
+        (Result-map (λ r. record { regs = r.0.1; mem = r.1 }) R)
+        all
+unfolding Follows Leads Result-map
+leads_map v m (Result.ok r) R all (m', is, rest) =
+    (m', ap (Result-map (λ r. record { regs = r.0.1; mem = r.1 })) is, rest)
+leads_map v m (Result.error (Stop.exit x)) R all ends =
+    ends_map x (ap (Result-map (λ r. record { regs = r.0.1; mem = r.1 }))) (λ rest. rest) ends
+leads_map v m (Result.error (Stop.unmodelled _)) R all _ = tt
+leads_map v m (Result.error (Stop.dataAbort _ _)) R all _ = tt
+leads_map v m (Result.error Stop.fetchAbort) R all _ = tt
+leads_map v m (Result.error Stop.pcAlignment) R all _ = tt
+
+pub run_leads : (r : Regs) (v m : Memory) (i : Instr)
+    → Sees v m
+    → Leads v m (run (record { regs = r; mem = v }) i) (run (record { regs = r; mem = m }) i)
+        (Prog-accesses m (Exec.exec i r))
+unfolding run
+run_leads r v m i sees = leads_map v m _ _ _ (prog_follows (Exec.exec i r) v m sees)
+
+word_leads : (r : Regs) (v m : Memory) (w : BitVec 32) (i : Option Instr)
+    → Sees v m
+    → Leads v m (runWord (record { regs = r; mem = v }) w i)
+        (runWord (record { regs = r; mem = m }) w i)
+        (ofInstr (record { regs = r; mem = m }) i)
+unfolding runWord Leads ofInstr
+word_leads r v m w none sees = tt
+word_leads r v m w (some i) sees = run_leads r v m i sees
+
+pub step_leads : (r : Regs) (v m : Memory)
+    → Sees v m
+    → Leads v m (step (record { regs = r; mem = v })) (step (record { regs = r; mem = m }))
+        (ofInstr (record { regs = r; mem = m }) (decode (read m r.pc 4)))
+unfolding step Leads Ends
+step_leads r v m sees =
+    go (Bits.slice r.pc 0 2 != 0 # 2) (Bits.slice r.pc 56 8 != 0 # 8)
+      (allows v (λ p. p.exec) r.pc 4) refl
+  where
+    all : List Access
+    all = ofInstr (record { regs = r; mem = m }) (decode (read m r.pc 4))
+
+    to : (x : Memory) (a b c : Bool) (w : BitVec 32) → Result Machine
+    to x a b c w =
+        if a then Result.error Stop.pcAlignment
+        else if b then Result.error (Stop.exit Exit.stuck)
+        else if ! c then Result.error Stop.fetchAbort
+        else runWord (record { regs = r; mem = x }) w (decode w)
+
+    go : (a b c : Bool)
+        → allows v (λ p. p.exec) r.pc 4 ≡ c
+        → Leads v m (to v a b c (read v r.pc 4))
+            (to m a b (allows m (λ p. p.exec) r.pc 4) (read m r.pc 4))
+            all
+    go true _ _ _ = tt
+    go false true _ _ = tt
+    go false false false _ = tt
+    go false false true may =
+        let same = read_more v m (λ p. p.exec) sees.code r.pc 4 may in
+        subst
+          (λ (y : Bool × BitVec 32).
+            Leads v m (to v false false true y.1) (to m false false y.0 (read m r.pc 4)) all)
+          (λ j. (sym (allows_more v m (λ p. p.exec) sees.runs r.pc 4 may) j, sym same j))
+          (word_leads r v m (read m r.pc 4) (decode (read m r.pc 4)) sees)
+
+-- ## One step of a process
+
+-- `q'` is what `q` shows of it, after a step that began with the view `v` of `m`.
+pub record Shows (v m : Memory) (q q' : Process) : Type 0 where
+  pub regs : q'.machine.regs ≡ q.machine.regs
+  pub status : q'.status ≡ q.status
+  pub sees : Sees q.machine.mem q'.machine.mem
+  pub perms : q.machine.mem.perm ≡ v.perm
+  pub within : Within v m q'.machine.mem
+
+-- The same can happen in both.
+unfoldable pub Alike : (v m : Memory) (o o' : Option (List Event × Process)) → Type 0
+Alike v m none none = Unit {0}
+Alike v m (some (e, q)) (some (e', q')) = (e ≡ e') × Shows v m q q'
+Alike v m _ _ = ⊥
+
+on : Regs → Memory → Machine
+on r m = record { regs = r; mem = m }
+
+unfoldable pub live : Regs → Memory → Process
+live r m = record { machine = record { regs = r; mem = m }; status = Status.running }
+
+shows_same : (v m : Memory) (r : Regs) (st : Status) → Sees v m
+    → Shows v m (record { machine = record { regs = r; mem = v }; status = st })
+        (record { machine = record { regs = r; mem = m }; status = st })
+shows_same v m r st sees = record {
+  regs = refl;
+  status = refl;
+  sees = sees;
+  perms = refl;
+  within = within_self v m;
+}
+
+alike_guard :
+    (v m : Memory) (a b : Bool) (o o' : Option (List Event × Process))
+    → a ≡ b
+    → (a ≡ true → Alike v m o o')
+    → Alike v m (guard a o) (guard b o')
+unfolding guard Alike
+alike_guard v m a b o o' same h =
+    subst (λ b. Alike v m (guard a o) (guard b o')) same (go a refl)
+  where
+    go : (c : Bool) → a ≡ c → Alike v m (guard c o) (guard c o')
+    go false _ = tt
+    go true is = h is
+
+-- Something was possible, so what guards it holds.
+guard_held : {A : Type 0} (b : Bool) (o : Option A) → Option.isSome (guard b o) ≡ true → b ≡ true
+unfolding guard
+guard_held true o h = refl
+guard_held false o h = absurd (false≢true h)
+
+guard_then : {A : Type 0} (b : Bool) (o : Option A)
+    → Option.isSome (guard b o) ≡ true
+    → Option.isSome o ≡ true
+unfolding guard
+guard_then true o h = h
+guard_then false o h = absurd (false≢true h)
+
+-- ### Bytes for macOS
+
+pub bytes_more : (v m : Memory) (a : Addr) (n k : Nat)
+    → Sees v m
+    → allows v (λ p. p.read) a n ≡ true
+    → k ≤ n
+    → bytesAt v a k ≡ bytesAt m a k
+unfolding bytesAt
+bytes_more v m a n k sees may less = map_congr_left _ _ (List.range k) λ i there.
+    sees.known _ (allows_each v (λ p. p.read) a n may i (lt_of_lt_of_le (range_lt k i there) less))
+
+usable_more : (v m : Memory) (right : Perm → Bool) (a : Addr) (n : Nat)
+    → ((a : Addr) → right (v.perm a) ≡ true → right (m.perm a) ≡ true)
+    → usable v right a n ≡ true
+    → usable m right a n ≡ true
+unfolding usable
+usable_more v m right a n more h =
+    ap₂ (λ x y. x && y) (and_left _ _ h) (allows_more v m right more a n (and_right _ _ h))
+
+path_more : (v m : Memory) (a : Addr) (most : Nat)
+    → Sees v m
+    → allows v (λ p. p.read) a (pathBytes v a most) ≡ true
+    → pathBytes v a most ≡ pathBytes m a most
+unfolding pathBytes
+path_more v m a zero sees may = refl
+path_more v m a (suc most) sees may = go (v.byte a == 0 # 8) refl may
+  where
+    first : (n : Nat) → allows v (λ p. p.read) a (suc n) ≡ true → v.byte a ≡ m.byte a
+    first n h = sees.known a (unfold allows in and_left _ _ h)
+
+    go : (b : Bool)
+        → (v.byte a == 0 # 8) ≡ b
+        → allows v (λ p. p.read) a (if b then 1 else suc (pathBytes v (a + 1 # 64) most)) ≡ true
+        → (if b then 1 else suc (pathBytes v (a + 1 # 64) most))
+          ≡ (if m.byte a == 0 # 8 then 1 else suc (pathBytes m (a + 1 # 64) most))
+    go true is h =
+        ap (λ b. if b then 1 else suc (pathBytes m (a + 1 # 64) most))
+          (sym is ∙ ap (◌== 0 # 8) (first 0 h))
+    go false is h =
+        ap suc (path_more v m (a + 1 # 64) most sees (unfold allows in and_right _ _ h))
+        ∙ ap (λ b. if b then 1 else suc (pathBytes m (a + 1 # 64) most))
+            (sym is ∙ ap (◌== 0 # 8) (first _ h))
+
+mod _ (r : Regs) (v m : Memory) (sees : Sees v m) where
+  size_more : (it : Passed)
+      → usable v (λ p. p.read) (argument (on r v) it.index) (sizeOf (on r v) it) ≡ true
+      → sizeOf (on r v) it ≡ sizeOf (on r m) it
+  unfolding sizeOf Extent-size usable on
+  size_more it h = go it.extent h
+    where
+      go : (extent : Extent)
+          → usable v (λ p. p.read) (argument (on r v) it.index)
+              (Extent-size v (argument (on r v)) (argument (on r v) it.index) extent)
+            ≡ true
+          → Extent-size v (argument (on r v)) (argument (on r v) it.index) extent
+            ≡ Extent-size m (argument (on r m)) (argument (on r m) it.index) extent
+      go Extent.path h = path_more v m (argument (on r v) it.index) 1024 sees (and_right _ _ h)
+      go (Extent.argument i) h = refl
+      go (Extent.exactly n) h = refl
+
+  -- What macOS puts somewhere has a size that isn't found by looking.
+  size_same : (it : Passed) → sized it ≡ true → sizeOf (on r v) it ≡ sizeOf (on r m) it
+  unfolding sizeOf Extent-size sized on
+  size_same it h = go it.extent h
+    where
+      go : (extent : Extent)
+          → elim extent [ Extent.path ↦ false | _ ↦ true ] ≡ true
+          → Extent-size v (argument (on r v)) (argument (on r v) it.index) extent
+            ≡ Extent-size m (argument (on r m)) (argument (on r m) it.index) extent
+      go Extent.path h = absurd (false≢true h)
+      go (Extent.argument i) h = refl
+      go (Extent.exactly n) h = refl
