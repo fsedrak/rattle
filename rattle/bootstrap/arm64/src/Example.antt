@@ -2,6 +2,7 @@
 
 -- A function that calls itself, and a proof about it by `Meaning`: 1 + 2 + … + n.
 
+pub mod Counter
 pub mod Echo
 pub mod Hello
 from Arm64.MacOS.Process use Event, Status
@@ -16,7 +17,7 @@ from RattleArm64.Code use frame_register, stack_register
 from RattleArm64.Functions use
     Function, Statement, after_registers, leave_on_stack, parameter, registered, spilled_count
 from RattleArm64.Meaning use
-    Bytes, CanPass, Runs, World, entered, finishing, frame_at, given_by, spilled
+    Bytes, CanPass, Runs, World, alone, entered, finishing, frame_at, given_by, spilled
 from RattleArm64.Proofs.Arguments use
     first_parameters, load_apart, load_same, load_stored, spilled_above, stored_apart
 from RattleArm64.Proofs.Frames use Trapped
@@ -61,6 +62,7 @@ mod _ (limit thread image : ℕ) where
     thread = thread;
     limit = limit;
     rights = λ _. record { may_read = λ _. true; may_write = λ _. true };
+    cells = alone λ _. record { may_read = λ _. true; may_write = λ _. true };
     may_ask = false;
   }
 

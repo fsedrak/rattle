@@ -18,7 +18,9 @@ from Arm64.Instr use Instr
 from Arm64.Instr.Instr use branch, branchReg, brk, condSelect, moveWide, svc
 from Arm64.MacOS.Calls use callOf
 from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌-◌, ◌^◌
-from Rattle.assembler.specs.Instructions use Bits64
+from Rattle.assembler.specs.Instructions use Bits64, Width
+use RattleArm64.Atomics
+from RattleArm64.Atomics use Atomic, atomic_code
 from RattleArm64.Code use
     Code, add_number, binary_code, command_code, command_compiles, compiles, either, frame_register,
     in_reach, jump, jump_back, jump_if_zero, limit_register, link_register, load_code, put_number,
@@ -53,6 +55,8 @@ pub data Statement : Type 0 where
   quit : Word → Statement
   -- Computes with floating-point numbers, and stores the result at `to`, which is computed after.
   compute : Operation → (arguments : List Word) (to : Word) → Statement
+  -- Uses memory that threads share, and stores what this gives at `to`, which is computed after.
+  share : Atomic → Width → (arguments : List Word) (to : Word) → Statement
 
 pub record Function : Type 0 where
   pub parameters : ℕ
@@ -198,6 +202,8 @@ mod _ (places : Places) (starts : ℕ → ℕ) (count size stop : ℕ) where
   statement_code (Statement.quit a) exits later = word_code places a 0 ++ quit_code
   statement_code (Statement.compute op arguments to) exits later =
       pass arguments 0 ++ (float_code op ++ keep_code to)
+  statement_code (Statement.share op w arguments to) exits later =
+      pass arguments 0 ++ (atomic_code op w ∷ keep_code to)
 
   unfoldable pub can_pass : List Word → (d : ℕ) → Bool
   can_pass [] d = true
@@ -237,6 +243,8 @@ mod _ (places : Places) (starts : ℕ → ℕ) (count size stop : ℕ) where
   statement_compiles (Statement.quit a) exits later = compiles places a 0
   statement_compiles (Statement.compute op arguments to) exits later =
       eqb (length arguments) (arity op) && (can_pass arguments 0 && compiles places to 1)
+  statement_compiles (Statement.share op w arguments to) exits later =
+      eqb (length arguments) (Atomics.arity op) && (can_pass arguments 0 && compiles places to 1)
 
 -- ---- Programs
 

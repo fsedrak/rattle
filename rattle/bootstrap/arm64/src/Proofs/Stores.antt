@@ -83,7 +83,7 @@ mod _ (at : Setting) where
   stands_with {i} {s = s} same it = subst (λ f. Stands at i f s) same it
 
   -- Code is where nothing may be written.
-  keeps_code : (m : Memory) (a n : ℕ) (v : BitVec (8 * n))
+  pub keeps_code : (m : Memory) (a n : ℕ) (v : BitVec (8 * n))
       → AllIn at.rights.may_write a n
       → CodeAt m at.entry (words at.code)
       → CodeAt (write m (a # 64) n v) at.entry (words at.code)

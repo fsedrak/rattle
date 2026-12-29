@@ -14,11 +14,12 @@ from Rattle.assembler.specs.Machine use load
 from RattleArm64.Assembly use both, survives, survives_decodes, words
 from RattleArm64.Code use Code
 from RattleArm64.Functions use Function, are_laid, spilled_count, start_of
-from RattleArm64.Meaning use Bytes, Called, World
+from RattleArm64.Meaning use Bytes, Called, World, alone
 use RattleArm64.Program as Program
 from RattleArm64.Program use
     Program, base, code_start, data_start, file, functions_code, image, links, page, places_of,
     program_code, stack_size, start_code
+from RattleArm64.Proofs.Alone use alone_shares
 from RattleArm64.Proofs.Asking use byte_of, run_svc
 from RattleArm64.Proofs.Calls use low_byte
 use RattleArm64.Proofs.File as File
@@ -74,6 +75,7 @@ world_of program image top room =
       thread = 0;
       limit = top - stack_size;
       rights = λ _. record { may_read = mine; may_write = mine };
+      cells = alone λ _. record { may_read = mine; may_write = mine };
       may_ask = true;
     }
 
@@ -685,6 +687,7 @@ mod _ (program : Program) (posts : Inputs → Post) (signature : ℕ → BitVec 
                 (zero_first (places_of program) program.functions) it2)
               (λ sits room t i it lies ok ends_there leave.
                 runs_statement this {P = Ends post} (trapped_ends post) (λ _. answers_all post)
+                  (alone_shares this refl)
                   (called.1 room link (toNat_lt (wordAt entry (suc (n + 4))))) sits [] 0 _ ok
                   (this.ends 0 f l.is_first) (omega ends_there) it lies
                   (record {

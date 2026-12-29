@@ -214,7 +214,7 @@ mod _ (S : Sharing) (post : Status → List Event → Type 0) where
   weaker (suc n) me log r v g = λ p logs trace here.
       weaker_step (Good (suc n)) (Good n) (weaker n) me log r v p logs trace (g p logs trace here)
 
-  put_here : (logs : Logs) (i : Nat) (x : List Event) → put logs i x i ≡ x
+  pub put_here : (logs : Logs) (i : Nat) (x : List Event) → put logs i x i ≡ x
   unfolding put
   put_here logs i x = ap (λ b. if b then x else logs i) (beq_self i)
 

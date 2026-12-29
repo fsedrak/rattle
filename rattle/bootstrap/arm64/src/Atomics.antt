@@ -1,0 +1,63 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Operations on memory that threads share, their code, and what they give. Each is one instruction, which
+-- uses its bytes whole and in order: all threads see all of these operations happen in the same order.
+--
+-- The last argument is the address. The others are words, of which an operation uses the low bytes.
+
+from Arm64.Instr use Instr
+from Arm64.Instr.Instr use atomic, compareSwap, ordered
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌-◌, ◌^◌
+from Rattle.assembler.specs.Instructions use Width
+from Rattle.assembler.specs.Machine use byte_count
+from RattleArm64.Code use size_of
+from X86.Init use addNat, ◌#◌, ◌+◌
+from native.Bool use eqb
+from std.Bool use cond
+from std.Option use Option, none, some
+
+pub data Atomic : Type 0 where
+  load : Atomic
+  store : Atomic
+  swap : Atomic
+  add : Atomic
+  -- Compares what is there with the first argument, and stores the second one if it is the same.
+  exchange : Atomic
+
+unfoldable pub arity : Atomic → ℕ
+arity Atomic.load = 1
+arity Atomic.store = 2
+arity Atomic.swap = 2
+arity Atomic.add = 2
+arity Atomic.exchange = 3
+
+-- The argument that is the address
+abbrev pub address_of : Atomic → (given : ℕ → ℕ) → ℕ
+address_of op given = given (arity op - 1)
+
+-- The low bytes of a word
+abbrev pub low : Width → ℕ → ℕ
+low w word = word % 2 ^ (8 * byte_count w)
+
+-- What it leaves there if it finds `old`. `none` is for one that only reads.
+unfoldable pub leaves : Atomic → Width → (given : ℕ → ℕ) (old : ℕ) → Option ℕ
+leaves Atomic.load w given old = none
+leaves Atomic.store w given old = some (low w (given 0))
+leaves Atomic.swap w given old = some (low w (given 0))
+leaves Atomic.add w given old = some (low w (old + given 0))
+leaves Atomic.exchange w given old = some (cond (eqb old (low w (given 0))) (low w (given 1)) old)
+
+-- What it gives: what it found, but a store gives back its argument.
+unfoldable pub gives : Atomic → (given : ℕ → ℕ) (old : ℕ) → ℕ
+gives Atomic.store given old = given 0
+gives _ given old = old
+
+-- LDAR, STLR, SWPAL, LDADDAL, CASAL, from the arguments in X0 on. X0 is then what it gives.
+unfoldable pub atomic_code : Atomic → Width → Instr
+atomic_code Atomic.load w = ordered (size_of w # 2) (1 # 1) (0 # 5) (0 # 5)
+atomic_code Atomic.store w = ordered (size_of w # 2) (0 # 1) (1 # 5) (0 # 5)
+atomic_code Atomic.swap w =
+    atomic (size_of w # 2) (1 # 1) (1 # 1) (0 # 5) (1 # 1) (0 # 3) (1 # 5) (0 # 5)
+atomic_code Atomic.add w =
+    atomic (size_of w # 2) (1 # 1) (1 # 1) (0 # 5) (0 # 1) (0 # 3) (1 # 5) (0 # 5)
+atomic_code Atomic.exchange w = compareSwap (size_of w # 2) (1 # 1) (0 # 5) (1 # 1) (2 # 5) (1 # 5)

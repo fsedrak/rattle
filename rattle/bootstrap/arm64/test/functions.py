@@ -123,6 +123,18 @@ class Maker:
         op, kinds = floating(self.r)
         return f"(Statement.compute {op} [ {', '.join(self.number(k) for k in kinds)} ] {self.target()})"
 
+    def share(self):
+        """An atomic operation on the data, at a multiple of its size"""
+        r = self.r
+        op, others = r.choice((("load", 0), ("store", 1), ("swap", 1), ("add", 1), ("exchange", 2)))
+        bits = r.choice((8, 16, 32, 64))
+        size = bits // 8
+        at = r.randrange(SIZE // size) * size
+        # An exchange often finds what it wants.
+        same = f"(Word.load Bits{bits} {self.at(at)})"
+        given = [same if op == "exchange" and k == 0 and r.random() < 0.6 else self.word(1) for k in range(others)]
+        return f"(Statement.share Atomic.{op} Bits{bits} [ {', '.join(given + [self.at(at)])} ] {self.target()})"
+
     def target(self):
         return self.slot(self.r.randrange(2)) if self.r.random() < 0.6 else self.data()
 
@@ -145,7 +157,8 @@ class Maker:
             leave = f"(Statement.exit {r.randrange(around)})" if r.random() < 0.8 else f"(Statement.return {self.word(2)})"
             return f"(Statement.branch {self.word(1)} {leave} {self.statement(0, around, loops)})"
         if kind < 2:
-            return self.compute() if r.random() < 0.4 else self.store(self.target(), self.word(3))
+            chance = r.random()
+            return self.compute() if chance < 0.3 else self.share() if chance < 0.6 else self.store(self.target(), self.word(3))
         if kind == 2:
             n = r.randrange(40)
             return f"(Statement.run (Command.fill_bytes {self.at(r.randrange(SIZE - n))} {self.word(1)} (Word.number {n})))"
@@ -207,13 +220,14 @@ def known():
 HEADER = f"""from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌
 from Rattle.assembler.specs.Instructions use Bits16, Bits32, Bits64, Bits8
 from RattleArm64.Assembly use compile_program
+from RattleArm64.Atomics use Atomic
 from RattleArm64.Evaluate use Outcome, evaluate, simple_host
 from RattleArm64.Floats use Arithmetic, Comparison, Operation
 from RattleArm64.Functions use Function, Statement, spilled_count
 from RattleIeee.Arithmetic use
     ties_away, ties_even, toward_negative, toward_positive, toward_zero
 from RattleIeee.Float use binary32, binary64
-from RattleArm64.Meaning use Bytes, World, entered
+from RattleArm64.Meaning use Bytes, World, alone, entered
 use RattleMini.Item
 from RattleMini.Item use Item
 use RattleMini.Words
@@ -243,6 +257,7 @@ world functions room = record {{
   thread = {THREAD};
   limit = {TOP} - room;
   rights = λ _. record {{ may_read = λ _. true; may_write = λ _. true }};
+  cells = alone λ _. record {{ may_read = λ _. true; may_write = λ _. true }};
   may_ask = false;
 }}
 

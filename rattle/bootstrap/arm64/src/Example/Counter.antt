@@ -1,0 +1,65 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The rules of `Proofs.Among` can be met: threads that share one counter, and code below `limit`. A thread
+-- may use nothing else here.
+
+from Arm64.MacOS.Share use Sharing
+from Arm64.Proofs.Memory use allows_congr
+from Arm64.State use Addr, Perm, allows
+from Prim.Native.Nat use ℕ, ◌<◌, ◌^◌, ◌≤◌
+from RattleArm64.Proofs.Among use Settled
+from X86.Init use addBits, addNat, ◌#◌, ◌+◌
+use X86.Std.BitVec
+from X86.Std.BitVec use toNat
+from native.Bool use ltb
+from std.Bool use false, false≢true, true
+from std.Path use ap, ap₂, refl, sym, ◌∙◌, ◌≡◌
+
+mod _ (limit counter : ℕ) (apart : limit ≤ counter) (low : counter + 8 ≤ 2 ^ 47) where
+  pub runs_code : Addr → Perm
+  runs_code a = record { read = false; write = false; exec = ltb (toNat a) limit }
+
+  pub counts : Sharing
+  unfolding runs_code BitVec.add BitVec.ofNat BitVec.toNat
+  counts = record {
+    perm = λ _ _. runs_code;
+    Cell = λ a n. (a ≡ counter # 64) × (n ≡ 8);
+    Fine = λ _ _ _ m.
+        (allows m (λ p. p.read) (counter # 64) 8 ≡ true)
+        × (allows m (λ p. p.write) (counter # 64) 8 ≡ true)
+        × ((a : Addr) → ltb (toNat a) limit ≡ true → (m.perm a).exec ≡ true);
+    apart = λ _ _ _ _ _ _ a never. absurd (false≢true never);
+    hidden = λ _ _ _ a n is k less. record {
+      read = refl;
+      write = refl;
+      exec = ap (λ a. ltb (toNat (a + k # 64)) limit) is.0 ∙ above k (omega (less, is.1));
+    };
+    cells = λ a b n l one other i j _ _ _. (one.0 ∙ sym other.0, one.1 ∙ sym other.1);
+  }
+    where
+      above : (k : ℕ) → k < 8 → ltb (toNat (counter # 64 + k # 64)) limit ≡ false
+      above k small =
+          let is : toNat (counter # 64 + k # 64) ≡ counter + k = omega in not_below _ (omega is)
+        where
+          not_below : (a : ℕ) → limit ≤ a → ltb a limit ≡ false
+          not_below a more = grind
+
+  pub counts_settled : Settled counts
+  unfolding counts runs_code
+  counts_settled = record {
+    quiet = λ {count} {logs} {trace} {m} fine _ _ m' same _.
+        (sym (allows_congr m m' (λ p. p.read) (counter # 64) 8 (sym same)) ∙ fine.0,
+          sym (allows_congr m m' (λ p. p.write) (counter # 64) 8 (sym same)) ∙ fine.1,
+          λ a code. ap (λ f. (f a).exec) same ∙ fine.2 a code);
+    covers = λ {count} {logs} {trace} {m} fine _ _. record {
+      reads = λ _ never. absurd (false≢true never);
+      writes = λ _ never. absurd (false≢true never);
+      runs = fine.2;
+      known = λ _ _. refl;
+      code = λ _ _. refl;
+    };
+    open_ = λ {count} {logs} {trace} {m} fine a n is.
+        (ap₂ (λ a n. allows m (λ p. p.read) a n) is.0 is.1 ∙ fine.0,
+          ap₂ (λ a n. allows m (λ p. p.write) a n) is.0 is.1 ∙ fine.1);
+    runs = λ _ _ _ _. refl;
+  }

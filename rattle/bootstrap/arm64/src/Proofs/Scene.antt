@@ -96,7 +96,7 @@ pub record Setting : Type 0 where
   pub kept : ℕ → ℕ  -- X19 to X28
   pub link : Option ℕ  -- X30, where it is known
 
-word_of :
+pub word_of :
     (code : Code) (i : ℕ) (x : Instr) → get? code i ≡ some x → get? (words code) i ≡ some (encode x)
 word_of [] i x h = absurd (none-ne-some x h)
 word_of (y ∷ code) zero x h = λ j. Option-map (h j)

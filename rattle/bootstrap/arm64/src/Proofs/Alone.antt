@@ -1,0 +1,99 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The operations on shared memory in a program that has only one thread, whose own memory will do for them.
+
+from Arm64.Encode use encode
+from Arm64.MacOS.Atomics use leaves
+from Arm64.MacOS.Process use Event, withX18
+from Arm64.MacOS.Safe use append_nil
+from Arm64.Machine use Machine
+from Arm64.Proofs.Memory use perm_write
+from Arm64.Proofs.Run use CodeAt, step_code, wrote
+from Arm64.State use allows, read
+from Prim.Native.Nat use ℕ, ◌*◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Machine use stored
+from RattleArm64.Assembly use words
+from RattleArm64.Meaning use Bytes, World, alone
+from RattleArm64.Proofs.Functions use Placed, setting_at
+from RattleArm64.Proofs.Memory use Has, allows_all, read_load, write_stored
+from RattleArm64.Proofs.Scene use Goes, word_of
+from RattleArm64.Proofs.Sharing use Shares, left_of
+from RattleArm64.Proofs.Stores use keeps_code
+from RattleMiniProof.Machine.Meaning use AllIn
+from X86.Init use BitVec, addNat, ◌#◌, ◌+◌
+from X86.Std.BitVec use toNat, toNat_lt
+from native.Nat use mod-eq_of_lt
+from std.Bool use true
+from std.List use List, [], ◌++◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+mod _ {world : World} (this : Placed world) {P : List Event → Machine → Type 0} where
+  -- Memory afterwards
+  mod _ (out : List Event) (s : Machine) (bytes : Bytes) (address n : ℕ)
+      (loaded : CodeAt s.mem this.entry (words this.code)) (perms : s.mem.perm ≡ this.perm out)
+      (has : Has s.mem bytes) (under : address + n ≤ 2 ^ 47)
+      (may : AllIn (world.rights out).may_write address n) where
+    abbrev old : BitVec (8 * n)
+    old = read s.mem (address # 64) n
+
+    code_stays : (change : Option (BitVec (8 * n) → BitVec (8 * n)))
+        → CodeAt (leaves s.mem (address # 64) n change) this.entry (words this.code)
+    unfolding leaves
+    code_stays none = loaded
+    code_stays (some f) =
+        keeps_code (setting_at this out 0 0 none omega) s.mem address n (f old) may loaded
+
+    rights_stay : (change : Option (BitVec (8 * n) → BitVec (8 * n)))
+        → (leaves s.mem (address # 64) n change).perm ≡ this.perm out
+    unfolding leaves
+    rights_stay none = perms
+    rights_stay (some f) = perm_write n s.mem (address # 64) (f old) ∙ perms
+
+    has_then : (change : Option (BitVec (8 * n) → BitVec (8 * n)))
+        → Has
+            (leaves s.mem (address # 64) n change)
+            (elim (left_of change old) [ some new ↦ stored n address new bytes | none ↦ bytes ])
+    unfolding leaves left_of
+    has_then none = has
+    has_then (some f) = λ b small.
+        write_stored n address b (toNat (f old)) s.mem bytes (f old)
+          (sym (mod-eq_of_lt (toNat_lt (f old)))) omega small (has b small)
+
+  core : Shares (alone world.rights) this.perm this.entry this.code P
+  unfolding wrote withX18
+  core out s bytes i x address n change value loaded place found decodes perms has meets under cell
+        rest =
+      let old = read s.mem (address # 64) n in
+      let may_read : allows s.mem (λ p. p.read) (address # 64) n ≡ true =
+        allows_all s.mem (λ p. p.read) address n
+          λ k less.
+            ap (λ f. (f ((address + k) # 64)).read) perms
+            ∙ (this.reads out (address + k) (cell.0 (address + k) omega omega)).1 in
+      let may_write : allows s.mem (λ p. p.write) (address # 64) n ≡ true =
+        allows_all s.mem (λ p. p.write) address n
+          λ k less.
+            ap (λ f. (f ((address + k) # 64)).write) perms
+            ∙ (this.writes out (address + k) (cell.1 (address + k) omega omega)).1 in
+      Goes.next
+        (step_code s this.entry (words this.code) i (encode x) x loaded place
+            (word_of this.code i x found) decodes
+          ∙ meets.runs s.mem may_read may_write)
+        λ u.
+          let t : Machine =
+            withX18
+              (record {
+                regs = (wrote s (0 # 5) (value old)).regs;
+                mem = leaves s.mem (address # 64) n change;
+              })
+              u in
+          subst (λ o. Goes (P o) t) (append_nil out)
+            ((rest old (read_load n address s.mem bytes has omega)).1 (out ++ []) _ t u refl refl
+              refl (code_stays out s bytes address n loaded perms has under cell.1 change)
+              (rights_stay out s bytes address n loaded perms has under cell.1 change
+                ∙ ap this.perm (sym (append_nil out)))
+              (has_then out s bytes address n loaded perms has under cell.1 change))
+
+  pub alone_shares :
+      world.cells ≡ alone world.rights → Shares world.cells this.perm this.entry this.code P
+  alone_shares is = subst (λ c. Shares c this.perm this.entry this.code P) (sym is) core

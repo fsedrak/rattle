@@ -5,8 +5,10 @@
 
 from Arm64.MacOS.Calls use Call, Extent, Passed, callOf
 from Arm64.MacOS.Process use Event, Status
-from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
-from Rattle.assembler.specs.Machine use load, stored
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Instructions use Width
+from Rattle.assembler.specs.Machine use byte_count, load, stored
+from RattleArm64.Atomics use Atomic, address_of, gives, leaves
 from RattleArm64.Floats use Operation, result
 from RattleArm64.Functions use
     Function, Statement, after_registers, leave_on_stack, register_arguments, registered,
@@ -24,8 +26,38 @@ from std.List use List, [], ◌++◌, ◌∷◌
 from std.Option use Option, none, some
 from std.Path use ◌≡◌
 
+abbrev pub Bytes : Type 0
+Bytes = ℕ → ℕ
+
+-- What a thread knows of the memory that threads share. Each cell there is some bytes that are used only
+-- whole, by the operations of `Atomics`. `out` is what has happened so far, `old` is what an operation finds
+-- in a cell, and `left` what it leaves there, or `none` if it only reads.
+pub record Cells : Type 1 where
+  pub is_cell : (out : List Event) (address size : ℕ) → Type 0
+  -- What it may find
+  pub finds : (out : List Event) → Bytes → (address size old : ℕ) → Type 0
+  -- That it may do this. The others count on it.
+  pub may : (out : List Event) → Bytes → (address size old : ℕ) (left : Option ℕ) → Type 0
+  -- What the thread notes of it. This can give it rights to memory, or take them.
+  pub notes : (address size old : ℕ) (left : Option ℕ) → List Event
+  -- What the thread's memory may be then
+  pub then :
+      (out : List Event) → Bytes → (address size old : ℕ) (left : Option ℕ) (now : Bytes) → Type 0
+
+-- Where there is only one thread, its own memory will do.
+abbrev pub alone : (rights : List Event → Rights) → Cells
+alone rights = record {
+  is_cell = λ out address size.
+      AllIn (rights out).may_read address size × AllIn (rights out).may_write address size;
+  finds = λ _ bytes address size old. old ≡ load size address bytes;
+  may = λ _ _ _ _ _ _. Unit;
+  notes = λ _ _ _ _. [];
+  then = λ _ bytes address size _ left now.
+      now ≡ elim left [ some new ↦ stored size address new bytes | none ↦ bytes ];
+}
+
 -- What stays the same while a program runs
-pub record World : Type 0 where
+pub record World : Type 1 where
   pub functions : List Function
   pub places : Places
   pub image : ℕ  -- the address of the executable's first byte
@@ -34,6 +66,7 @@ pub record World : Type 0 where
   -- What a program may touch once this has happened. Only threads hand memory to each other, so for other
   -- programs it is always the same.
   pub rights : List Event → Rights
+  pub cells : Cells
   -- Whether functions may ask macOS for something. Else `write`, `ask` and `quit` have no meaning.
   pub may_ask : Bool
 
@@ -47,9 +80,6 @@ outside (Event.asked number _ _ _ _ _) = ltb number (2 ^ 16)
 pub record Activation : Type 0 where
   pub pointer : ℕ
   pub size : ℕ
-
-abbrev pub Bytes : Type 0
-Bytes = ℕ → ℕ
 
 -- What is wanted for each way that a statement can end, of what has been written to files since the
 -- program began, and of memory
@@ -335,6 +365,31 @@ mod _ (world : World) where
                 (result op (given_by here.pointer bytes arguments))
                 bytes)
           → Runs here (Statement.compute op arguments to) out bytes wanted
+      share :
+          {here : Activation} {op : Atomic} {w : Width} {arguments : List Word} {to : Word}
+          {out : List Event} {bytes : Bytes} {wanted : Wanted} (given : ℕ → ℕ) (address : ℕ)
+          → given ≡ given_by here.pointer bytes arguments
+          → address ≡ address_of op given
+          → CanPass out here.pointer bytes arguments
+          → address % byte_count w ≡ 0
+          → address + byte_count w ≤ 2 ^ 47
+          → world.cells.is_cell out address (byte_count w)
+          → ((old : ℕ) (left : Option ℕ)
+              → old < 2 ^ (8 * byte_count w)
+              → left ≡ leaves op w given old
+              → world.cells.finds out bytes address (byte_count w) old
+              → world.cells.may out bytes address (byte_count w) old left
+                × ((out' : List Event) (now : Bytes)
+                    → out' ≡ out ++ world.cells.notes address (byte_count w) old left
+                    → world.cells.then out bytes address (byte_count w) old left now
+                    → CanCompute (frame_at here.pointer) (world.rights out') now to
+                      × AllIn (world.rights out').may_write (value (frame_at here.pointer) now to) 8
+                      × wanted.onward out' (
+                          stored 8
+                            (value (frame_at here.pointer) now to)
+                            (gives op given old)
+                            now)))
+          → Runs here (Statement.share op w arguments to) out bytes wanted
 
     -- The same for a function that is called from outside, where the caller's SP and X29 are these.
     abbrev pub Called :

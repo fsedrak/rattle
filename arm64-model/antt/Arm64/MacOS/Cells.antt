@@ -40,7 +40,7 @@ next_is p t r running mine =
     λ j. elim (running j) [ Status.running ↦ going p t (mine j) | _ ↦ none ]
 
 -- A log to which nothing is added
-same_logs :
+pub same_logs :
     (logs : Logs) (me : Nat) (log : List Event) → logs me ≡ log → put logs me (log ++ []) ≡ logs
 unfolding put
 same_logs logs me log is = λ i j. at j i

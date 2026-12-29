@@ -6,8 +6,11 @@ pub mod Commands
 pub mod File
 pub mod Compare
 pub mod Counts
+pub mod Alone
+pub mod Among
 pub mod Arguments
 pub mod Asking
+pub mod Sharing
 pub mod Floats
 pub mod Frames
 pub mod Functions

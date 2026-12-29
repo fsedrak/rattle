@@ -29,7 +29,7 @@ Floating point is as FPCR = 0 makes it, which is how macOS starts a program: res
 **Left out:**
 
 - Arithmetic on vectors, floating-point numbers of 16 bits, conversions with fixed-point numbers, FPCR and FPSR (so the flags for inexact results and the like are not kept), CRC32, cryptography, pointer authentication, exclusive loads and stores (LDXR, STXR), SVE and SME. `decode` gives `none` for these.
-- Other processors and threads. The machine runs one by itself. Loads and stores carry their ordering, but nothing gives it a meaning yet.
+- Other processors and threads, in `Correct`. It is about one thread. There is a start of threads in `MacOS/Threads`: they take turns, one instruction at a time, and `CorrectThreads` asks for a proof that no two of them race with plain loads and stores. The rules for such proofs are only in the AnTT version (`MacOS/Share`, `Own`, `Cells`, `Views` and `Atomics`). That ordered instructions behave so on a processor is assumed. Fetching instructions does not count as a race.
 - All other system calls, so also listing folders, clocks, sockets, and allocating and mapping memory. So too a call with an address that the program may not use in that way, or with a size that macOS refuses. A path is what comes before the first zero, of at most 1024 bytes with it.
 - Files for which dyld has more to do than map them: `parse` refuses pointers to fix up, calls into libraries, initializers, thread-local variables, universal files and arm64e. `clang -fno-stack-protector` avoids the most common call into libSystem.
 - Signals, but for the SIGPIPE of a write and the SIGTRAP of BRK #1. The model stops at any other breakpoint.
@@ -67,6 +67,8 @@ That processors do what the model says is tested, not proved. `test/run.sh` make
 The tests ran on one chip, an Apple M5 Pro under macOS, in user mode, one instruction at a time. Other processors may differ where the manual lets them. The first runs found one mistake in the model, now fixed: a prefetch from a misaligned SP does not fault.
 
 `test/syscalls.c` calls `write` with random registers, on files, full and broken pipes and bad descriptors. In 600,000 calls only X0, X1 and X18 changed. (The model lets the flags N, Z and V change too.) It also makes 300,000 random calls of the other ten, of which two thirds fail, and compares each answer and the memory with what the model lets happen.
+
+`test/litmus.c` looks for outcomes on the Mac that threads which take turns cannot have, for STLR, SWPAL, LDADDAL and CASAL with LDAR: in 5,120,000 tries each of three tests there were none. Plain loads and stores, for which the manual allows them, had them in all three tests.
 
 `test/programs.sh` runs `example/hello.c`, `example/numbers.c`, which uses the stack, data and recursion, and `example/trap.c`, which ends at a BRK #1, on the Mac and on the model, at five levels of optimization. Output and status were the same. `example/files.c` uses all of the calls, its arguments and its variables. For that, `test/kernel.c` runs the program on the model and has macOS answer the calls.
 

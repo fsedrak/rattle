@@ -1,0 +1,303 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The operations on shared memory: their instructions do what `Atomics` says, on the numbers that memory and
+-- registers have.
+
+from Arm64.Decode use decode
+from Arm64.Encode use encode
+from Arm64.Exec use atomicResult
+from Arm64.Instr use Instr
+from Arm64.MacOS.Atomics use Meets, Together, meets_atomic, meets_compare, meets_load, meets_store
+from Arm64.MacOS.Process use Event, withX18
+from Arm64.Machine use Machine
+from Arm64.Proofs.Run use CodeAt, wordAt, wordAt_next, wrote
+from Arm64.State use Addr, Perm, Regs
+from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌*◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Instructions use Bits16, Bits32, Bits64, Bits8, Width
+from Rattle.assembler.specs.Machine use byte_count
+from RattleArm64.Assembly use words
+from RattleArm64.Atomics use Atomic, address_of, arity, atomic_code, gives, leaves, low
+from RattleArm64.Code use Code, size_of
+from RattleArm64.Meaning use Bytes, Cells
+from RattleArm64.Proofs.Memory use Has, number_address, untagged_address
+from RattleArm64.Proofs.Pieces use bytes_of
+from RattleArm64.Proofs.Scene use Goes, differs, register, wrote_it, wrote_other
+use X86.Base.Bits
+from X86.Init use BitVec, addBits, addNat, eqBits, if◌then◌else◌, ◌#◌, ◌+◌, ◌==◌
+from X86.Proofs.Basics use beq_self, eq_of_beq
+use X86.Std.BitVec
+from X86.Std.BitVec use toNat, toNat_lt
+from X86.Std.List use get?
+use X86.Std.Nat
+from native.Bool use eqb
+from native.Nat use add-mod, mod-mod
+from std.Bool use Bool, cond, false, false≢true, true
+from std.List use List, ◌++◌
+from std.Logic use ◌≢◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- What an instruction leaves, as a number
+unfoldable pub left_of : {n : ℕ} → Option (BitVec n → BitVec n) → BitVec n → Option ℕ
+left_of none old = none
+left_of (some change) old = some (toNat (change old))
+
+-- The instruction of an operation, whose arguments are in X0 and so on
+pub record Does (op : Atomic) (w : Width) (r : Regs) (address : ℕ) (given : ℕ → ℕ) : Type 0 where
+  pub change :
+      Option (BitVec (8 * 2 ^ toNat (size_of w # 2)) → BitVec (8 * 2 ^ toNat (size_of w # 2)))
+  pub value : BitVec (8 * 2 ^ toNat (size_of w # 2)) → BitVec 64
+  pub meets :
+      Meets r (atomic_code op w) (0 # 5) (address # 64) (2 ^ toNat (size_of w # 2)) change value
+  pub leaves_it : (old : BitVec (8 * 2 ^ toNat (size_of w # 2)))
+      → left_of change old ≡ leaves op w given (toNat old)
+  pub gives_it : (old : BitVec (8 * 2 ^ toNat (size_of w # 2)))
+      → toNat (value old) ≡ gives op given (toNat old)
+
+is_small : (a b : ℕ) → a ≤ b → Nat.ble a b ≡ true
+is_small a b h = Nat.ble_of_le a b h
+
+-- An address that is a multiple of the size
+together : (w : Width) (a : ℕ)
+    → a % byte_count w ≡ 0
+    → a + byte_count w ≤ 2 ^ 47
+    → Together (a # 64) (2 ^ toNat (size_of w # 2))
+unfolding Bits.field Bits.slice Bits.zext BitVec.setWidth BitVec.◌>>>◌ BitVec.ofNat BitVec.toNat
+together Bits8 a whole low = is_small _ _ omega
+together Bits16 a whole low = is_small _ _ (omega (whole, low))
+together Bits32 a whole low = is_small _ _ (omega (whole, low))
+together Bits64 a whole low = is_small _ _ (omega (whole, low))
+
+narrowed : (n : ℕ) (x : BitVec 64) → toNat (Bits.zext n x) ≡ toNat x % 2 ^ n
+unfolding Bits.zext BitVec.setWidth BitVec.ofNat BitVec.toNat
+narrowed n x = refl
+
+widened : (w : Width) (old : BitVec (8 * 2 ^ toNat (size_of w # 2)))
+    → toNat (Bits.zext 64 old) ≡ toNat old
+unfolding Bits.zext BitVec.setWidth BitVec.ofNat BitVec.toNat
+widened Bits8 old = omega (toNat_lt old)
+widened Bits16 old = omega (toNat_lt old)
+widened Bits32 old = omega (toNat_lt old)
+widened Bits64 old = omega (toNat_lt old)
+
+mod _ (w : Width) (r : Regs) (address : ℕ) (given : ℕ → ℕ) (whole : address % byte_count w ≡ 0)
+    (under : address + byte_count w ≤ 2 ^ 47) where
+  abbrev size : BitVec 2
+  size = size_of w # 2
+
+  abbrev n : ℕ
+  n = 2 ^ toNat size
+
+  -- The low bytes of a register
+  low_is : (k x : ℕ) → toNat (r.x (k # 5)) ≡ x → toNat (Bits.zext (8 * n) (r.x (k # 5))) ≡ low w x
+  low_is k x is = narrowed (8 * n) (r.x (k # 5)) ∙ λ j. is j % 2 ^ (8 * bytes_of w j)
+
+  added : (old x : BitVec (8 * n)) (g : ℕ)
+      → toNat x ≡ low w g
+      → toNat (atomicResult (0 # 1) (0 # 3) x old) ≡ low w (toNat old + g)
+  unfolding atomicResult BitVec.add BitVec.ofNat BitVec.toNat
+  added old x g is =
+      ap (λ k. (toNat old + k) % 2 ^ (8 * n)) (is ∙ λ j. g % 2 ^ (8 * sym (bytes_of w) j))
+      ∙ add-mod (toNat old) (g % 2 ^ (8 * n)) (2 ^ (8 * n))
+      ∙ ap (λ k. (toNat old % 2 ^ (8 * n) + k) % 2 ^ (8 * n)) (mod-mod g (2 ^ (8 * n)))
+      ∙ sym (add-mod (toNat old) g (2 ^ (8 * n)))
+      ∙ λ j. (toNat old + g) % 2 ^ (8 * bytes_of w j)
+
+  chosen : (old x y : BitVec (8 * n)) (g h : ℕ)
+      → toNat x ≡ g
+      → toNat y ≡ h
+      → toNat (if old == x then y else old) ≡ cond (eqb (toNat old) g) h (toNat old)
+  chosen old x y g h is_x is_y = go (old == x) refl
+    where
+      go : (b : Bool)
+          → (old == x) ≡ b
+          → toNat (if b then y else old) ≡ cond (eqb (toNat old) g) h (toNat old)
+      go true same = is_y ∙ yes (toNat old) g h (ap toNat (eq_of_beq old x same) ∙ is_x)
+        where
+          yes : (a b c : ℕ) → a ≡ b → c ≡ cond (eqb a b) c a
+          yes a b c e = grind
+      go false other = no (toNat old) g h λ e.
+          false≢true (sym other ∙ ap (old ==◌) (BitVec.ext x old (is_x ∙ sym e)) ∙ beq_self old)
+        where
+          no : (a b c : ℕ) → (a ≡ b → ⊥) → a ≡ cond (eqb a b) c a
+          no a b c e = grind
+
+  -- A register that has the address
+  mod _ (rn : ℕ) (small : rn < 31) (is : toNat (r.x (rn # 5)) ≡ address) where
+    here : r.x (rn # 5) ≡ address # 64
+    here = sym (number_address (r.x (rn # 5))) ∙ ap (◌# 64) is
+
+    no_tag : Bits.slice (r.x (rn # 5)) 56 8 ≡ 0 # 8
+    no_tag = ap (λ a. Bits.slice a 56 8) here ∙ untagged_address address omega
+
+    in_16 : Together (r.x (rn # 5)) n
+    in_16 = subst (λ a. Together a n) (sym here) (together w address whole under)
+
+    not_zero : (rn # 5 == 31 # 5) ≡ false
+    not_zero = differs rn 31 omega omega omega
+
+    moved :
+        {x : Instr} {c : Option (BitVec (8 * n) → BitVec (8 * n))} {v : BitVec (8 * n) → BitVec 64}
+        → Meets r x (0 # 5) (r.x (rn # 5)) n c v
+        → Meets r x (0 # 5) (address # 64) n c v
+    moved {x} {c} {v} it = subst (λ a. Meets r x (0 # 5) a n c v) here it
+
+  d_ok : (0 # 5 == 31 # 5) ≡ false
+  d_ok = differs 0 31 omega omega omega
+
+  pub does : (op : Atomic)
+      → ((k : ℕ) → k < arity op → toNat (r.x (k # 5)) ≡ given k)
+      → address ≡ address_of op given
+      → Does op w r address given
+  unfolding atomic_code leaves gives arity left_of atomicResult BitVec.ofNat BitVec.toNat
+  does Atomic.load are is =
+      let at = are 0 omega ∙ sym is in
+      record {
+        change = none;
+        value = Bits.zext 64;
+        meets = moved 0 omega at (
+            meets_load r size (0 # 5) (0 # 5) (not_zero 0 omega at) d_ok (no_tag 0 omega at)
+              (in_16 0 omega at));
+        leaves_it = λ old. refl;
+        gives_it = widened w;
+      }
+  does Atomic.store are is =
+      let at = are 1 omega ∙ sym is in
+      record {
+        change = some λ _. Bits.zext (8 * n) (r.x (0 # 5));
+        value = λ _. r.x (0 # 5);
+        meets = moved 1 omega at (
+            meets_store r size (1 # 5) (0 # 5) (not_zero 1 omega at) d_ok (no_tag 1 omega at)
+              (in_16 1 omega at));
+        leaves_it = λ old. ap some (low_is 0 (given 0) (are 0 omega));
+        gives_it = λ old. are 0 omega;
+      }
+  does Atomic.swap are is =
+      let at = are 1 omega ∙ sym is in
+      record {
+        change = some (atomicResult (1 # 1) (0 # 3) (Bits.zext (8 * n) (r.x (0 # 5))));
+        value = Bits.zext 64;
+        meets = moved 1 omega at (
+            meets_atomic r size (1 # 5) (0 # 5) (not_zero 1 omega at) d_ok (no_tag 1 omega at)
+              (in_16 1 omega at) (0 # 5) (1 # 1) (0 # 3) d_ok);
+        leaves_it = λ old. ap some (low_is 0 (given 0) (are 0 omega));
+        gives_it = widened w;
+      }
+  does Atomic.add are is =
+      let at = are 1 omega ∙ sym is in
+      record {
+        change = some (atomicResult (0 # 1) (0 # 3) (Bits.zext (8 * n) (r.x (0 # 5))));
+        value = Bits.zext 64;
+        meets = moved 1 omega at (
+            meets_atomic r size (1 # 5) (0 # 5) (not_zero 1 omega at) d_ok (no_tag 1 omega at)
+              (in_16 1 omega at) (0 # 5) (0 # 1) (0 # 3) d_ok);
+        leaves_it = λ old. ap some (added old _ (given 0) (low_is 0 (given 0) (are 0 omega)));
+        gives_it = widened w;
+      }
+  does Atomic.exchange are is =
+      let at = are 2 omega ∙ sym is in
+      record {
+        change = some λ old.
+            if old == Bits.zext (8 * n) (r.x (0 # 5)) then Bits.zext (8 * n) (r.x (1 # 5)) else old;
+        value = Bits.zext 64;
+        meets = moved 2 omega at (
+            meets_compare r size (2 # 5) (0 # 5) (not_zero 2 omega at) d_ok (no_tag 2 omega at)
+              (in_16 2 omega at) (1 # 5) (differs 1 31 omega omega omega));
+        leaves_it = λ old. ap some (
+            chosen old (Bits.zext (8 * n) (r.x (0 # 5))) (Bits.zext (8 * n) (r.x (1 # 5))) _ _
+              (low_is 0 (given 0) (are 0 omega)) (low_is 1 (given 1) (are 1 omega)));
+        gives_it = widened w;
+      }
+
+-- ---- One operation
+
+-- What the program around it has to say about an operation on a cell. `x` is the instruction, and is
+-- instruction `i` of the code.
+abbrev pub Shares :
+    (cells : Cells) (perm : List Event → Addr → Perm) (entry : Addr) (code : Code)
+    (P : List Event → Machine → Type 0)
+    → Type 0
+Shares cells perm entry code P =
+    (out : List Event) (s : Machine) (bytes : Bytes) (i : ℕ) (x : Instr) (address n : ℕ)
+    (change : Option (BitVec (8 * n) → BitVec (8 * n))) (value : BitVec (8 * n) → BitVec 64)
+    → CodeAt s.mem entry (words code)
+    → s.regs.pc ≡ wordAt entry i
+    → get? code i ≡ some x
+    → decode (encode x) ≡ some x
+    → s.mem.perm ≡ perm out
+    → Has s.mem bytes
+    → Meets s.regs x (0 # 5) (address # 64) n change value
+    → address + n ≤ 2 ^ 47
+    → cells.is_cell out address n
+    → ((old : BitVec (8 * n))
+        → cells.finds out bytes address n (toNat old)
+        → cells.may out bytes address n (toNat old) (left_of change old)
+          × ((out' : List Event) (now : Bytes) (t : Machine) (u : BitVec 64)
+              → out' ≡ out ++ cells.notes address n (toNat old) (left_of change old)
+              → cells.then out bytes address n (toNat old) (left_of change old) now
+              → t.regs ≡ (withX18 (wrote s (0 # 5) (value old)) u).regs
+              → CodeAt t.mem entry (words code)
+              → t.mem.perm ≡ perm out'
+              → Has t.mem now
+              → Goes (P out') t))
+    → Goes (P out) s
+
+mod _ {cells : Cells} {perm : List Event → Addr → Perm} {entry : Addr} {code : Code}
+    {P : List Event → Machine → Type 0} (shares : Shares cells perm entry code P) where
+  pub runs_share :
+      {out : List Event} {s : Machine} {bytes : Bytes} {i : ℕ} (op : Atomic) (w : Width)
+      (given : ℕ → ℕ) (address : ℕ)
+      → CodeAt s.mem entry (words code)
+      → s.regs.pc ≡ wordAt entry i
+      → get? code i ≡ some (atomic_code op w)
+      → decode (encode (atomic_code op w)) ≡ some (atomic_code op w)
+      → s.mem.perm ≡ perm out
+      → Has s.mem bytes
+      → ((k : ℕ) → k < arity op → register s k ≡ given k)
+      → address ≡ address_of op given
+      → address % byte_count w ≡ 0
+      → address + byte_count w ≤ 2 ^ 47
+      → cells.is_cell out address (byte_count w)
+      → ((old : ℕ) (left : Option ℕ)
+          → old < 2 ^ (8 * byte_count w)
+          → left ≡ leaves op w given old
+          → cells.finds out bytes address (byte_count w) old
+          → cells.may out bytes address (byte_count w) old left
+            × ((out' : List Event) (now : Bytes) (t : Machine)
+                → out' ≡ out ++ cells.notes address (byte_count w) old left
+                → cells.then out bytes address (byte_count w) old left now
+                → t.regs.pc ≡ wordAt entry (suc i)
+                → ((q : ℕ) → q < 32 → q ≢ 0 → q ≢ 18 → register t q ≡ register s q)
+                → register t 0 ≡ gives op given old
+                → CodeAt t.mem entry (words code)
+                → t.mem.perm ≡ perm out'
+                → Has t.mem now
+                → Goes (P out') t))
+      → Goes (P out) s
+  unfolding wrote withX18
+  runs_share {out} {s} {bytes} {i} op w given address loaded place found decodes perms has are is
+        whole under cell rest =
+      let it = does w s.regs address given whole under op are is in
+      let same = bytes_of w in
+      shares out s bytes i (atomic_code op w) address (2 ^ toNat (size_of w # 2)) it.change it.value
+        loaded place found decodes perms has it.meets (omega (same, under))
+        (subst (cells.is_cell out address) (sym same) cell)
+        λ old finds.
+          let next =
+            rest (toNat old) (left_of it.change old)
+              (subst (λ n. toNat old < 2 ^ (8 * n)) same (toNat_lt old)) (it.leaves_it old)
+              (subst (λ n. cells.finds out bytes address n (toNat old)) same finds) in
+          (subst (λ n. cells.may out bytes address n (toNat old) (left_of it.change old)) (sym same)
+              next.0,
+            λ out' now t u noted then_ regs loaded' perms' has'.
+              let reg = λ (q : ℕ). ap (λ (r : Regs). toNat (r.x (q # 5))) regs in
+              next.1 out' now t
+                (noted ∙ λ j.
+                  out ++ cells.notes address (same j) (toNat old) (left_of it.change old))
+                (subst (λ n. cells.then out bytes address n (toNat old) (left_of it.change old) now)
+                  same then_)
+                (ap (λ (r : Regs). r.pc) regs ∙ wordAt_next entry i s.regs.pc place)
+                (λ q small other apart.
+                  reg q ∙ wrote_other s (it.value old) u 0 q omega small other apart)
+                (reg 0 ∙ wrote_it s (it.value old) u 0 omega omega ∙ it.gives_it old) loaded' perms'
+                has')

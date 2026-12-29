@@ -14,7 +14,8 @@ from RattleArm64.Code use
     thread_register
 from RattleArm64.Functions use
     Function, are_laid, far, function_code, function_compiles, lay, spilled_count, start_of, sum_of
-from RattleArm64.Meaning use Bytes, Called, World, frame_at
+from RattleArm64.Meaning use Bytes, Called, World, alone, frame_at
+from RattleArm64.Proofs.Alone use alone_shares
 from RattleArm64.Proofs.Frames use Trapped
 from RattleArm64.Proofs.Functions use Placed, runs_function, runs_statement, setting_at
 from RattleArm64.Proofs.Memory use Has
@@ -174,8 +175,10 @@ checks places functions code is =
 -- The machine is about to run function `k` of a program, whose code is at `entry`: a call has just jumped
 -- there.
 pub record Calls (world : World) (code : List (BitVec 32)) (entry : Addr) (k : ℕ) (f : Function)
-    (given : ℕ → ℕ) (bytes : Bytes) (s : Machine) : Type 0 where
+    (given : ℕ → ℕ) (bytes : Bytes) (s : Machine) : Type 1 where
   pub is_function : get? world.functions k ≡ some f
+  -- There is only one thread.
+  pub one_thread : world.cells ≡ alone world.rights
   pub loaded : CodeAt s.mem entry code
   pub place : s.regs.pc ≡ wordAt entry (start_of world.places world.functions k)
   pub has : Has s.mem bytes
@@ -287,7 +290,7 @@ mod _ (world : World) (code : List (BitVec 32)) (entry : Addr) (k : ℕ) (f : Fu
         (λ _ t it. Goes.here (inr it)) calls.is_function calls.above omega calls.arguments stands
         (λ sits room t i it lies ok ends_there leave.
           runs_statement this {P = After} (λ _ t _ it. Goes.here (inr it))
-            (λ may. absurd (false≢true (sym silent ∙ may)))
+            (λ may. absurd (false≢true (sym silent ∙ may))) (alone_shares this calls.one_thread)
             (means.1 room link (toNat_lt (s.regs.x (link_register # 5)))) sits [] 0 (starts (suc k))
             ok (this.ends k f calls.is_function) (omega ends_there) it lies
             (record {

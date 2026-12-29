@@ -11,5 +11,7 @@ work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 clang -O1 -Wall -o "$work/syscalls" syscalls.c
 "$work/syscalls" 300000
+clang -O2 -Wall -o "$work/litmus" litmus.c
+"$work/litmus"
 ./run.sh
 echo "All checks passed."

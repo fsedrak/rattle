@@ -9,4 +9,5 @@ pub mod Threads
 pub mod Views
 pub mod Share
 pub mod Own
+pub mod Atomics
 pub mod Cells

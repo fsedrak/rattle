@@ -1,0 +1,261 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- The instructions by which threads meet: LDAR, STLR, CASAL, and SWPAL and its like. Each uses its bytes
+-- once, whole and in order.
+use Arm64.Exec
+from Arm64.Exec use Act, atomicResult
+from Arm64.Instr use Instr
+from Arm64.Instr.Instr use atomic, compareSwap, ordered
+from Arm64.MacOS.Threads use ofInstr
+use Arm64.Machine
+from Arm64.Machine use Machine, Result, run
+use Arm64.Prog
+from Arm64.Prog use Order, Prog, Req, plain, pure, request, ◌>>=◌, ◌>>◌
+from Arm64.Proofs.Run use base_ok, get_of, self, untagged_ok
+use Arm64.State
+from Arm64.State use Addr, Memory, Reg, Regs, allows, put, read, write
+use X86.Base.Bits
+from X86.Init use
+    BitVec, Bool, Nat, Option, [], addBits, addNat, eqBits, false, mulNat, none, refl, some, true,
+    !◌, if◌then◌else◌, ◌#◌, ◌&&◌, ◌*◌, ◌+◌, ◌==◌, ◌^◌, ◌∷◌, ◌≡◌
+from X86.Proofs.Basics use eq_of_beq
+use X86.Std.BitVec
+use X86.Std.Nat
+from std.Path use ap, ◌∙◌
+
+-- What the instruction leaves in memory. `none` is for one that only reads.
+unfoldable pub leaves :
+    (m : Memory) (a : Addr) (n : Nat) → Option (BitVec (8 * n) → BitVec (8 * n)) → Memory
+leaves m a n none = m
+leaves m a n (some change) = write m a n (change (read m a n))
+
+unfoldable pub does_write : {A : Type 0} → Option A → Bool
+does_write none = false
+does_write (some _) = true
+
+-- With the registers `r`, the instruction `x` uses the `n` bytes at `a`, and register `d` gets `value` of
+-- what was there.
+pub record Meets (r : Regs) (x : Instr) (d : Reg) (a : Addr) (n : Nat)
+    (change : Option (BitVec (8 * n) → BitVec (8 * n))) (value : BitVec (8 * n) → BitVec 64)
+    : Type 0 where
+  pub runs : (m : Memory)
+      → allows m (λ p. p.read) a n ≡ true
+      → allows m (λ p. p.write) a n ≡ true
+      → run (record { regs = r; mem = m }) x
+        ≡ Result.ok (record {
+          regs = record r { x = put r.x d (value (read m a n)); pc = r.pc + 4 # 64 };
+          mem = leaves m a n change;
+        })
+  pub uses : (m : Memory)
+      → ofInstr (record { regs = r; mem = m }) (some x)
+        ≡ [ record { address = a; bytes = n; writes = does_write change; ordered = true } ]
+
+-- The bytes lie in 16 aligned ones.
+abbrev pub Together : (a : Addr) (n : Nat) → Type 0
+Together a n = Nat.ble (Bits.field a 0 4 + n) 16 ≡ true
+
+together_ok : (a : Addr) (n : Nat) → Together a n → Exec.together a n ≡ pure tt
+unfolding Exec.together
+together_ok a n h j = if h j then pure tt else Prog.leave (Prog.Exit.alignment a)
+
+abbrev build : Result ((Unit {0} × Regs) × Memory) → Result Machine
+build = Machine.Result-map λ r. record { regs = r.0.1; mem = r.1 }
+
+abbrev finish : Memory → Prog (Unit {0} × Regs) → Result Machine
+finish m p = build (Machine.Prog-run m p)
+
+mod _ (r : Regs) (size : BitVec 2) (rn d : Reg) (nz : (rn == 31 # 5) ≡ false)
+    (dz : (d == 31 # 5) ≡ false) (tag : Bits.slice (r.x rn) 56 8 ≡ 0 # 8)
+    (whole : Together (r.x rn) (2 ^ BitVec.toNat size)) where
+  abbrev n : Nat
+  n = 2 ^ BitVec.toNat size
+
+  abbrev a : Addr
+  a = r.x rn
+
+  -- The registers when it is done
+  abbrev then_ : BitVec 64 → Regs
+  then_ v = record r { x = put r.x d v; pc = r.pc + 4 # 64 }
+
+  set_ok :
+      (v : BitVec 64) → record (State.set r d v) { pc = (State.set r d v).pc + 4 # 64 } ≡ then_ v
+  unfolding State.set
+  set_ok v j =
+      let q = if dz j then r else record r { x = put r.x d v } in record q { pc = q.pc + 4 # 64 }
+
+  -- Nothing changes in a register that is set to what it has.
+  kept : (v : BitVec 64) → r.x d ≡ v → record r { pc = r.pc + 4 # 64 } ≡ then_ v
+  unfolding put
+  kept v is j = record r { x = λ q. go q (q == d) refl j; pc = r.pc + 4 # 64 }
+    where
+      go : (q : Reg) (b : Bool) → (q == d) ≡ b → r.x q ≡ (if b then v else r.x q)
+      go q true same = ap r.x (eq_of_beq q d same) ∙ is
+      go q false same = refl
+
+  zext_get : Bits.zext (8 * n) (State.get r d) ≡ Bits.zext (8 * n) (r.x d)
+  zext_get = ap (Bits.zext (8 * n)) (get_of r d dz)
+
+  -- ## What it asks of memory
+
+  modifies : (x : Instr) (f : BitVec (8 * n) → BitVec (8 * n)) (o : Order)
+      → Exec.exec x r
+        ≡ Prog.ask (Req.modify a n f o) (λ old. Prog.ret (tt, then_ (Bits.zext 64 old)))
+      → (o.acquire && o.release) ≡ true
+      → Meets r x d a n (some f) (Bits.zext 64)
+  unfolding run Machine.Prog-run Machine.Result-map leaves does_write ofInstr
+      Arm64.MacOS.Threads.Prog-accesses
+  modifies x f o is both = record {
+    runs = λ m may_read may_write. ap (finish m) is ∙ λ j. build (
+        if may_read j && may_write j
+        then Result.ok ((tt, then_ (Bits.zext 64 (read m a n))), write m a n (f (read m a n)))
+        else Result.error (Machine.Stop.dataAbort a n));
+    uses = λ m. ap (Arm64.MacOS.Threads.Prog-accesses m) is ∙ λ j.
+        [ record { address = a; bytes = n; writes = true; ordered = both j } ];
+  }
+
+  -- What an instruction does with its address, which is in the register `rn`, after its checks
+  after_checks : (act : Addr → Act)
+      → (do (do b ← Exec.base rn false; Exec.untagged b; Exec.together b n; act b); Exec.next) r
+        ≡ (do act a; Exec.next) r
+  unfolding Prog.Prog-bind ◌>>=◌ pure
+  after_checks act =
+      ap (λ b. (do (do b ← b; Exec.untagged b; Exec.together b n; act b); Exec.next) r)
+        (base_ok rn nz)
+      ∙ ap (λ b. (do (do Exec.untagged b; Exec.together b n; act b); Exec.next) r) (self (r.x rn))
+      ∙ λ j. (do (do untagged_ok a tag j; together_ok a n whole j; act a); Exec.next) r
+
+  -- The same where the last check is not there yet
+  after_check : (act : Addr → Act)
+      → (do (do b ← Exec.base rn false; Exec.together b n; act b); Exec.next) r
+        ≡ (do act a; Exec.next) r
+  unfolding Prog.Prog-bind ◌>>=◌ pure
+  after_check act =
+      ap (λ b. (do (do b ← b; Exec.together b n; act b); Exec.next) r) (base_ok rn nz)
+      ∙ ap (λ b. (do (do Exec.together b n; act b); Exec.next) r) (self (r.x rn))
+      ∙ λ j. (do (do together_ok a n whole j; act a); Exec.next) r
+
+  -- `f` in register `s`, for SWPAL and the like
+  pub meets_atomic : (s : Reg) (o3 : BitVec 1) (opc : BitVec 3)
+      → (s == 31 # 5) ≡ false
+      → Meets r
+          (atomic size (1 # 1) (1 # 1) s o3 opc rn d)
+          d a n
+          (some (atomicResult o3 opc (Bits.zext (8 * n) (r.x s))))
+          (Bits.zext 64)
+  unfolding Exec.exec Exec.execPlain Exec.reg Prog.regs Prog.Prog-bind ◌>>=◌ pure request
+      Exec.setReg Prog.modifyRegs Exec.next Exec.jumpBy BitVec.ofNat BitVec.toNat plain
+  meets_atomic s o3 opc sz =
+      modifies _ _ (record plain { acquire = true; release = true })
+        (after_checks (λ b. do
+          old ← request (
+              Req.modify b n (atomicResult o3 opc (Bits.zext (8 * n) (State.get r s)))
+                (record plain { acquire = ! (d == 31 # 5); release = true }))
+          Exec.setReg d old)
+          ∙ λ j.
+              Prog.ask
+                (Req.modify a n (atomicResult o3 opc (Bits.zext (8 * n) (get_of r s sz j)))
+                  (record plain { acquire = ! (dz j); release = true }))
+                λ old. Prog.ret (tt, set_ok (Bits.zext 64 old) j))
+        refl
+
+  -- CASAL. `t` has the new value.
+  pub meets_compare : (t : Reg)
+      → (t == 31 # 5) ≡ false
+      → Meets r
+          (compareSwap size (1 # 1) d (1 # 1) rn t)
+          d a n
+          (some λ old. if old == Bits.zext (8 * n) (r.x d) then Bits.zext (8 * n) (r.x t) else old)
+          (Bits.zext 64)
+  unfolding Exec.exec Exec.execPlain Exec.reg Prog.regs Prog.Prog-bind ◌>>=◌ pure request
+      Exec.setReg Prog.modifyRegs Exec.next Exec.jumpBy BitVec.ofNat BitVec.toNat plain
+  meets_compare t tz =
+      modifies _ _ (record plain { acquire = true; release = true })
+        (after_checks (λ b. do
+          old ← request (
+              Req.modify b n
+                (λ old.
+                  if old == Bits.zext (8 * n) (State.get r d)
+                  then Bits.zext (8 * n) (State.get r t)
+                  else old)
+                (record plain { acquire = true; release = true }))
+          Exec.setReg d old)
+          ∙ λ j.
+              Prog.ask
+                (Req.modify a n
+                  (λ old.
+                    if old == Bits.zext (8 * n) (get_of r d dz j)
+                    then Bits.zext (8 * n) (get_of r t tz j)
+                    else old)
+                  (record plain { acquire = true; release = true }))
+                λ old. Prog.ret (tt, set_ok (Bits.zext 64 old) j))
+        refl
+
+  -- LDAR
+  pub meets_load : Meets r (ordered size (1 # 1) rn d) d a n none (Bits.zext 64)
+  unfolding run Machine.Prog-run Machine.Result-map leaves does_write ofInstr
+      Arm64.MacOS.Threads.Prog-accesses Exec.exec Exec.execPlain Exec.reg Prog.regs Prog.Prog-bind
+      ◌>>=◌ pure request Exec.setReg Prog.modifyRegs Exec.next Exec.jumpBy BitVec.ofNat BitVec.toNat
+      plain Exec.transfer Exec.loadAt
+  meets_load = record {
+    runs = λ m may_read may_write. ap (finish m) is ∙ λ j. build (
+        if may_read j
+        then Result.ok ((tt, then_ (Bits.zext 64 (read m a n))), m)
+        else Result.error (Machine.Stop.dataAbort a n));
+    uses = λ m. ap (Arm64.MacOS.Threads.Prog-accesses m) is;
+  }
+    where
+      is :
+          Exec.exec (ordered size (1 # 1) rn d) r
+          ≡ Prog.ask
+              (Req.load a n (record plain { acquire = true }))
+              λ old. Prog.ret (tt, then_ (Bits.zext 64 old))
+      is =
+          after_check
+            (λ b. Exec.transfer Exec.Access.load (0 # 1) n b d (record plain { acquire = true }))
+          ∙ (λ j.
+              (do
+                (do
+                  x ← (do
+                    untagged_ok a tag j
+                    request (Req.load a n (record plain { acquire = true })))
+                  Exec.setReg d x)
+                Exec.next)
+                r)
+          ∙ λ j.
+              Prog.ask (Req.load a n (record plain { acquire = true }))
+                λ old. Prog.ret (tt, set_ok (Bits.zext 64 old) j)
+
+  -- STLR, which leaves its register as it was
+  pub meets_store :
+      Meets r (ordered size (0 # 1) rn d) d a n (some λ _. Bits.zext (8 * n) (r.x d)) λ _. r.x d
+  unfolding run Machine.Prog-run Machine.Result-map leaves does_write ofInstr
+      Arm64.MacOS.Threads.Prog-accesses Exec.exec Exec.execPlain Exec.reg Prog.regs Prog.Prog-bind
+      ◌>>=◌ pure request Exec.setReg Prog.modifyRegs Exec.next Exec.jumpBy BitVec.ofNat BitVec.toNat
+      plain Exec.transfer Exec.storeAt
+  meets_store = record {
+    runs = λ m may_read may_write. ap (finish m) is ∙ λ j. build (
+        if may_write j
+        then Result.ok ((tt, then_ (r.x d)), write m a n (Bits.zext (8 * n) (r.x d)))
+        else Result.error (Machine.Stop.dataAbort a n));
+    uses = λ m. ap (Arm64.MacOS.Threads.Prog-accesses m) is;
+  }
+    where
+      is :
+          Exec.exec (ordered size (0 # 1) rn d) r
+          ≡ Prog.ask
+              (Req.store a n (Bits.zext (8 * n) (r.x d)) (record plain { release = true }))
+              λ _. Prog.ret (tt, then_ (r.x d))
+      is =
+          after_check
+            (λ b. Exec.transfer Exec.Access.store (0 # 1) n b d (record plain { release = true }))
+          ∙ (λ j.
+              (do
+                (do
+                  untagged_ok a tag j
+                  request (
+                      Req.store a n (Bits.zext (8 * n) (State.get r d))
+                        (record plain { release = true })))
+                Exec.next)
+                r)
+          ∙ λ j.
+              Prog.ask (Req.store a n (zext_get j) (record plain { release = true }))
+                λ _. Prog.ret (tt, kept (r.x d) refl j)

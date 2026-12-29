@@ -28,8 +28,9 @@ The code of each word is also decoded again as it is made, and `compile` gives n
 |---|---|---|
 | Words | numbers, addresses in the frame and of items, the thread's pointer, loads, all unary and binary operators, `choose`, `compare_bytes` | 128-bit division, and operands nested too deep |
 | Commands | all: `skip`, `then`, `branch`, `store`, `store_long`, `copy`, `move_bytes`, `fill_bytes`, `spread` | |
-| Statements | commands, one after another, `branch`, `block`, `loop`, `exit` from any block or loop around it, `call`, `return`, `write`, `ask` for ten more system calls on files, `quit`, `compute` | calls through a pointer, results of more than one word, and all other system calls |
+| Statements | commands, one after another, `branch`, `block`, `loop`, `exit` from any block or loop around it, `call`, `return`, `write`, `ask` for ten more system calls on files, `quit`, `compute`, `share` | calls through a pointer, results of more than one word, and all other system calls |
 | Floating point (`compute`) | `+`, `-`, `*`, `/`, the least and the greatest, comparisons, fused multiply-add, square root, rounding to a whole number in five ways, conversions between 32 and 64 bits and to and from 64-bit integers | vectors, numbers of 16 bits |
+| Atomic operations (`share`) | load, store, swap, add, and compare and exchange, of 1, 2, 4 or 8 bytes, each in one order that all threads see (LDAR, STLR, SWPAL, LDADDAL, CASAL) | weaker orders, which get this one, waiting, and starting threads |
 | Functions | any number of parameters, each a word; they may call each other and themselves | a frame of 2^30 bytes or more, or whose size isn't a multiple of 16; a program of 2^23 instructions or more |
 | Programs | functions, and up to 2^30 bytes of data, with an address for each static. The first function may have up to three parameters: the number of arguments, and the addresses of the tables of arguments and variables | anything from a library |
 
@@ -37,9 +38,16 @@ Operands can be nested 16 deep. `compare_bytes` needs six registers of these.
 
 `call` stores the result, a word, at an address that is computed after the call. `write` does the same with macOS's answer: how many bytes it took, which may be less than all, or 2^64 less the error number. `ask` is the same for the calls of [the model](../../../arm64-model/README.md#what-it-says): `read`, `pread`, `pwrite`, `openat`, `close`, `lseek`, `fstat`, `fstatat`, `unlinkat` and `renameatx_np`. A program has a meaning only if it is right for every answer that macOS may give, as the model says nothing of what is in files. `quit` ends the program from inside any function.
 
-What a program may touch may depend on what has happened so far, for threads that hand memory to each other. `write` and `ask` never change it, and nothing else does yet: there are no operations for threads. In a whole program it is always the data, the stack and what the program is started with.
+What a program may touch may depend on what has happened so far, for threads that hand memory to each other. `write` and `ask` never change it, and `share` may. In a whole program it is always the data, the stack and what the program is started with.
 
-Threads and other system calls aren't covered. For those, [`../apple`](../apple/README.md) goes through C and clang, without a proof.
+What `share` finds, and what it means for the thread's own memory, is up to the `cells` of a `World`. There are two kinds:
+
+- `alone`, for programs with one thread: it finds what memory holds. All theorems about functions and whole programs are for these.
+- `among`, in [`Proofs/Among.antt`](src/Proofs/Among.antt), for one thread of several, by the [rules of the model](../../../arm64-model/antt/Arm64/MacOS/Share.antt) for what threads share: it finds anything that the rules allow, and must keep to them. `among_shares` proves that the code of a `share` does what it means then, whatever the other threads do. `Example/Counter.antt` shows that a program can have such rules. No theorem about whole programs uses this yet, as nothing starts a thread.
+
+A loop must end for a program to have a meaning, so one that waits for another thread has none yet.
+
+Starting and waiting for threads, and other system calls, aren't covered. For those, [`../apple`](../apple/README.md) goes through C and clang, without a proof.
 
 `trailing_zeros` and `count_ones` use CTZ and CNT, which need FEAT_CSSC. An M5 Pro has it. `sysctl hw.optional.arm.FEAT_CSSC` tells whether a Mac does.
 
@@ -68,7 +76,7 @@ Threads and other system calls aren't covered. For those, [`../apple`](../apple/
 - **Pages.** The program has 512 MiB of its own memory for them, which macOS gives it as it is used. Only the last pages taken can be given back.
 - **Divisions of 128 bits.** A function subtracts and shifts.
 - **Floating point that the processor has no instruction for.** Functions work on the bits, for the remainder of a division, and to go to and from integers of 128 bits.
-- **Atomic operations** are loads and stores, as there is one thread.
+- **Atomic operations** are still plain loads and stores and not `share`, as there is one thread.
 - **Pointers in data.** The start of the program stores them.
 - **Files.** The library asks what x86-64 Linux would answer, so [`Files.antt`](front/src/Files.antt) translates flags, folders, what is known of a file, and errors, as [`runtime.c`](../apple/runtime/runtime.c) does in C.
 - **Arguments and variables.** The start of the program copies them to where the library looks for them.
@@ -128,14 +136,15 @@ macOS runs only signed files. `file`, in [`Program.antt`](src/Program.antt), lea
 | `src/Code.antt` | The code of each word and command, as instructions of the model |
 | `src/Functions.antt` | Statements and functions, and their code |
 | `src/Floats.antt` | Operations on floating-point numbers, their code and what they give |
+| `src/Atomics.antt` | Atomic operations, their code and what they give |
 | `src/Meaning.antt` | What statements and functions mean |
 | `src/Program.antt` | Whole programs, and their executables |
 | `src/Evaluate.antt` | Runs a program by its meaning, for the test, with a proof that it agrees with `Meaning.antt` |
 | `src/Assembly.antt` | `compile` and `compile_program`: the instructions as machine words, each checked |
 | `src/Quick.antt` | Computes what `Program.antt` says without making any code twice, with a proof that it is the same |
 | `src/Theorem.antt`, `src/Theorem/` | What is proved |
-| `src/Example.antt`, `src/Example/` | A function that calls itself, a program that prints a line, and one that prints what it reads, with proofs about them |
-| `src/Proofs/` | The proof: numbers, memory, single instructions, operators, loops, words, commands, frames, calls, system calls, floating point, and what is where in the file and in memory |
+| `src/Example.antt`, `src/Example/` | A function that calls itself, a program that prints a line, and one that prints what it reads, with proofs about them, and rules for threads that share a counter |
+| `src/Proofs/` | The proof: numbers, memory, single instructions, operators, loops, words, commands, frames, calls, system calls, floating point, atomic operations with one thread and with several, and what is where in the file and in memory |
 | `src/Unfold.antt` | The definitions that `refl` needs to see that a program links |
 | `build.py` | Makes an executable of a program, and signs it |
 | `compile.py` | Compiles Rattle crates |
@@ -147,7 +156,7 @@ macOS runs only signed files. `file`, in [`Program.antt`](src/Program.antt), lea
 | `mount.py` | Lays out the arm64 model in `../../build` so that it shares Rattle's copy of the x86 model's library |
 | `test/all.sh` | Checks the proof without the cache, then runs the tests. It runs `test/rattle.py` only if its front end has been built |
 | `test/programs.py` | Compiles random commands, runs them on this Mac and compares all memory with what the commands mean |
-| `test/functions.py` | Does this for random programs of up to three functions, with recursion, loops, up to twelve arguments and stacks that are too small, and compares the result and the data. One program has an answer that is worked out without AnTT |
+| `test/functions.py` | Does this for random programs of up to three functions, with recursion, loops, atomic operations, up to twelve arguments and stacks that are too small, and compares the result and the data. One program has an answer that is worked out without AnTT |
 | `test/executables.py` | Makes executables of random programs that also read, write, open files, look at their arguments and variables, and exit anywhere, and compares output and status with what they mean, on macOS and for some also on the Lean version of the model. It closes files, breaks a pipe, and fills the stack to its last byte and beyond |
 | `test/floats.py` | Compiles each of MIR's operations on floating-point numbers, 96 with both formats and all integer types, and compares it with what clang makes of the same in C, on 200,000 operands each |
 | `test/files.py` | Makes random calls on files with `front/src/Files.antt` and with `../apple/runtime/runtime.c`, and compares the answers, the errors and the files after |

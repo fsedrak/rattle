@@ -16,6 +16,8 @@ from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌-◌, ◌<◌, ◌^◌, ◌
 from Rattle.assembler.specs.Instructions use Bits64
 from Rattle.assembler.specs.Machine use stored
 from RattleArm64.Assembly use both
+use RattleArm64.Atomics
+from RattleArm64.Atomics use atomic_code
 from RattleArm64.Code use
     Code, command_code, either, frame_register, image_register, jump, jump_back, limit_register,
     stack_register, store_code, thread_register, word_code
@@ -39,6 +41,7 @@ from RattleArm64.Proofs.Pieces use
 from RattleArm64.Proofs.Scene use
     Goes, Lies, Setting, Stands, go_to, length-append, lies_first, lies_head, lies_second,
     lies_tail, register, stands_at, take, wrote_it, wrote_other
+from RattleArm64.Proofs.Sharing use Shares, runs_share
 from RattleArm64.Proofs.Steps use back, backward
 from RattleArm64.Proofs.Stores use runs_store, stands_with
 from RattleArm64.Proofs.Words use runs_word
@@ -494,7 +497,8 @@ mod _ {world : World} (this : Placed world) where
         → stops Status.trapped out
         → Trapped t
         → Goes (P out) t)
-      (asked : world.may_ask ≡ true → Asked P stops) where
+      (asked : world.may_ask ≡ true → Asked P stops)
+      (shares : Shares world.cells this.perm this.entry this.code P) where
     pub runs_statement :
         {here : Activation} {a : Statement} {out : List Event} {bytes : Bytes} {wanted : Wanted}
         → Runs world stops here a out bytes wanted
@@ -820,3 +824,54 @@ mod _ {world : World} (this : Placed world) where
                       λ t4 it4 _. ways.onward _ _ t4 done (
                         stands_at at (omega (split, split2, split3))
                           (stands_with at (ap (λ r. stored 8 there r bytes) (k3 0 omega ∙ v2)) it4))
+    runs_statement {here = here} {out = out}
+          (Runs.share {op = op} {w = w} {arguments = arguments} {to = to} {bytes = bytes} given
+            address given_is address_is can whole under cell answered)
+          sits exits later stop {i} {s} ok inside_it place it lies ways =
+        let at = body_setting out here sits in
+        let frame = frame_at world here.pointer in
+        let passes = pass world.places this.starts this.count here.size stop arguments 0 in
+        let keeps = keep_code world.places this.starts this.count here.size stop to in
+        let split = length-append passes (atomic_code op w ∷ keeps) in
+        let split2 = length-append (word_code world.places to 1) [ store_code Bits64 0 1 0 ] in
+        let l2 = lies_second lies in
+        let ok2 = both (both ok).1 in
+        let enough = eqb_true (length arguments) (Atomics.arity op) (both ok).0 in
+        runs_pass out here sits this.starts this.count here.size stop arguments 0 ok2.0 it
+          (lies_first lies) can
+          λ t1 it1 v1 _.
+            runs_share {cells = world.cells} {P = P} shares op w given address it1.loaded it1.place
+              (lies_head l2) (this.decodes _ _ (lies_head l2)) it1.perms it1.has
+              (λ k less.
+                ap (register t1) {x = k} omega
+                ∙ v1 k (omega (less, enough))
+                ∙ ap (λ f. f k) (sym given_is))
+              address_is whole under cell
+              λ old left small left_is finds.
+                let next = answered old left small left_is finds in
+                (next.0,
+                  λ out' now t2 noted then_ pc others v2 loaded perms has.
+                    let wants = next.1 out' now noted then_ in
+                    let at' = body_setting out' here sits in
+                    let same = λ (q : ℕ) (high : 18 < q) (low : q < 32). others q low omega omega in
+                    let it2 : Stands at' (suc (i + length passes)) now t2 = record {
+                      place = pc;
+                      pointer = same frame_register omega omega ∙ it1.pointer;
+                      thread = same thread_register omega omega ∙ it1.thread;
+                      image = same image_register omega omega ∙ it1.image;
+                      loaded = loaded;
+                      perms = perms;
+                      has = has;
+                      stack = same stack_register omega omega ∙ it1.stack;
+                      others = λ q high low. same q high omega ∙ it1.others q high low;
+                      link = λ n never. absurd (none-ne-some n never);
+                    } in
+                    let there = value frame now to in
+                    let l3 = lies_tail l2 in
+                    runs_word at' to 1 ok2.1 it2 (lies_first l3) wants.0 λ t3 it3 v3 k3.
+                      runs_store at' Bits64 0 1 0 there omega omega omega it3
+                        (lies_head (lies_second l3)) (omega v3) wants.1
+                        λ t4 it4 _. ways.onward _ _ t4 wants.2 (
+                          stands_at at' (omega (split, split2)) (
+                            stands_with at' (ap (λ r. stored 8 there r now) (k3 0 omega ∙ v2))
+                              it4)))

@@ -4,16 +4,19 @@
 
 from Arm64.MacOS.Calls use Call, Extent, Passed, callOf
 from Arm64.MacOS.Process use Event, Status
-from Prim.Native.Nat use suc, zero, ℕ, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
-from Rattle.assembler.specs.Machine use stored
+from Arm64.MacOS.Safe use append_nil
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Machine use byte_count, load, stored
 from RattleArm64.Assembly use both
+use RattleArm64.Atomics
+from RattleArm64.Atomics use address_of
 from RattleArm64.Floats use result
 from RattleArm64.Functions use
     Function, Statement, after_registers, leave_on_stack, register_arguments, registered,
     spilled_count
 from RattleArm64.Meaning use
-    Activation, Answers, Bytes, Gives, Returns, Runs, Tells, Wanted, World, answer_of, asked_for,
-    entered, filled, frame_at, given_by, leaving_block, passed_size, written_to
+    Activation, Answers, Bytes, Cells, Gives, Returns, Runs, Tells, Wanted, World, alone, answer_of,
+    asked_for, entered, filled, frame_at, given_by, leaving_block, passed_size, written_to
 from RattleMiniProof.Machine.Meaning use after, value
 from X86.Init use BitVec, addNat, inl, inr, ◌#◌, ◌+◌
 from X86.Std.List use get?, length
@@ -21,7 +24,7 @@ from native.Bool use eqb, leb, ltb
 from std.Bool use Bool, cond, false, true, ◌&&◌
 from std.List use List, [], ◌++◌, ◌∷◌
 from std.Option use Option, none, some
-from std.Path use refl, subst, sym, ◌≡◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 
 -- With what has been written to files, and memory
 pub data Outcome : Type 0 where
@@ -188,6 +191,19 @@ mod _ (world : World) (host : Host) (link : ℕ) where
   evaluate (suc fuel) here (Statement.compute op arguments to) out bytes = Outcome.onward out (
       stored 8 (value (frame_at world here.pointer) bytes to)
         (result op (given_by world here.pointer bytes arguments)) bytes)
+  -- As if there were only one thread
+  evaluate (suc fuel) here (Statement.share op w arguments to) out bytes =
+      let given = given_by world here.pointer bytes arguments in
+      let address = address_of op given in
+      let old = load (byte_count w) address bytes in
+      let now : Bytes = elim (Atomics.leaves op w given old) [
+        | some new ↦ stored (byte_count w) address new bytes
+        | none ↦ bytes
+      ] in
+      cond (eqb (address % byte_count w) 0 && ltb old (2 ^ (8 * byte_count w)))
+        (Outcome.onward out
+          (stored 8 (value (frame_at world here.pointer) now to) (Atomics.gives op given old) now))
+        Outcome.unfinished
 
 -- ---- It agrees with `Meaning`
 
@@ -286,7 +302,8 @@ mod _ (stops : Status → List Event → Type 0) where
   check_meets wanted o true it = it refl
   check_meets wanted o false it = tt
 
-  mod _ (world : World) (host : Host) (link : ℕ) (small : link < 2 ^ 64) where
+  mod _ (world : World) (host : Host) (link : ℕ) (small : link < 2 ^ 64)
+      (one_thread : world.cells ≡ alone world.rights) where
     pub evaluates :
         (fuel : ℕ) {here : Activation} {a : Statement} {out : List Event} {bytes : Bytes}
         {wanted : Wanted}
@@ -318,6 +335,43 @@ mod _ (stops : Status → List Event → Type 0) where
     evaluates (suc fuel) (Runs.return can done) = done
     evaluates (suc fuel) (Runs.compute can can_store writable done) = done
     evaluates (suc fuel) (Runs.quit may can done) = done
+    evaluates (suc fuel) {here = here} {wanted = wanted}
+          (Runs.share {op = op} {w = w} {arguments = arguments} {to = to} {out = out}
+            {bytes = bytes} given address given_is address_is can whole under cell rest) =
+        let Result : (ℕ → ℕ) → ℕ → Outcome = λ given address.
+          let old = load (byte_count w) address bytes in
+          let now : Bytes = elim (Atomics.leaves op w given old) [
+            | some new ↦ stored (byte_count w) address new bytes
+            | none ↦ bytes
+          ] in
+          cond (eqb (address % byte_count w) 0 && ltb old (2 ^ (8 * byte_count w)))
+            (Outcome.onward out (
+              stored 8 (value (frame_at world here.pointer) now to) (Atomics.gives op given old)
+                now))
+            Outcome.unfinished in
+        let old = load (byte_count w) address bytes in
+        let left = Atomics.leaves op w given old in
+        let now : Bytes = elim left [
+          | some new ↦ stored (byte_count w) address new bytes
+          | none ↦ bytes
+        ] in
+        subst (λ given. Meets wanted (Result given (address_of op given))) given_is
+          (subst (λ address. Meets wanted (Result given address)) address_is
+            (check_meets wanted
+              (Outcome.onward out (
+                stored 8 (value (frame_at world here.pointer) now to) (Atomics.gives op given old)
+                  now))
+              (eqb (address % byte_count w) 0 && ltb old (2 ^ (8 * byte_count w)))
+              λ ok.
+                ((rest old left (ltb_true _ _ (both ok).1) refl (
+                    subst (λ (c : Cells). c.finds out bytes address (byte_count w) old)
+                      (sym one_thread) refl)).1
+                  out _
+                  (sym (
+                    ap (λ (c : Cells). out ++ c.notes address (byte_count w) old left) one_thread
+                    ∙ append_nil out))
+                  (subst (λ (c : Cells). c.then out bytes address (byte_count w) old left now)
+                    (sym one_thread) refl)).2))
     evaluates (suc fuel) {here = here} {wanted = wanted}
           (Runs.ask {number = number} {arguments = arguments} {to = to} {out = out} {bytes = bytes}
             kind given may found given_is can can_read can_fill rest) =

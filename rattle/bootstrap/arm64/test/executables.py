@@ -94,7 +94,8 @@ def program(r):
     functions = [m.function() for m in makers]
     size = 16 + 8 * max(0, counts[1] - 8)
     size += 24 + (size + 24) % 16
-    arguments = [bytes(r.randrange(1, 256) for _ in range(r.choice((0, 1, 9)))) for _ in range(r.randrange(4))]
+    most = r.choice((128, 256))
+    arguments = [bytes(r.randrange(1, most) for _ in range(r.choice((0, 1, 9)))) for _ in range(r.randrange(4))]
     variables = [b"%c=%d" % (65 + i, r.randrange(1000)) for i in range(r.randrange(3))]
     parameters = r.randrange(4)
     given = [r.randrange(4)] + [r.getrandbits(r.choice((4, 64))) for _ in range(counts[1] - 1)]
@@ -156,6 +157,7 @@ from RattleArm64.Functions use Function, Statement, spilled_count
 from RattleIeee.Arithmetic use
     ties_away, ties_even, toward_negative, toward_positive, toward_zero
 from RattleIeee.Float use binary32, binary64
+from RattleArm64.Atomics use Atomic
 from RattleArm64.Meaning use Bytes, World, entered
 from RattleArm64.Program use Program, data_start, file, pieces
 from RattleArm64.Theorem.Programs use world_of
@@ -302,6 +304,15 @@ def events(values):
     return out, writes, asked
 
 
+def is_text(argument):
+    """Lean gives a program its arguments as text, and puts other bytes where they aren't UTF-8."""
+    try:
+        argument.decode()
+        return True
+    except UnicodeDecodeError:
+        return False
+
+
 def run(command, is_open, folder=None, variables=(), **more):
     """How it ends, and what it writes to standard output and standard error. `folder` has its input, `in`."""
     def close():
@@ -358,7 +369,7 @@ def main():
             got = run([b"program", *arguments], is_open, folder, variables, executable=path)
             if got != meant:
                 problems.append((i, f"macOS: {got}, meaning: {meant}"))
-            if is_open == [1, 2] and model.exists() and on_model < 20:
+            if is_open == [1, 2] and model.exists() and on_model < 20 and all(map(is_text, arguments)):
                 on_model += 1
                 got = run([kernel, model, path, *arguments], is_open, folder, variables)
                 if got != ((133, *meant[1:]) if kind else meant):
