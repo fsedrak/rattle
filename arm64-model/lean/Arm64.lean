@@ -4,6 +4,7 @@ module
 public import Arm64.MacOS.Launch
 public import Arm64.MacOS.Process
 public import Arm64.MacOS.Safe
+public import Arm64.MacOS.Threads
 public import Arm64.Machine
 public import Arm64.Proofs.Decode
 public import Arm64.Proofs.Memory

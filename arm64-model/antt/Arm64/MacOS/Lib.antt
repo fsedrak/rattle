@@ -5,3 +5,5 @@ pub mod Process
 pub mod Safe
 pub mod Launch
 pub mod Compare
+pub mod Threads
+pub mod Views

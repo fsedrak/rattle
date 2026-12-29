@@ -5,7 +5,7 @@ public import Arm64.MacOS.Process
 
 /-! A process of macOS with threads that share its memory. One thread after another does a step, in
 any order, and each step is one instruction or system call of `Process.lean`, or a call that starts,
-ends, delays or wakes a thread.
+delays or wakes a thread. Threads end only with the process.
 
 A processor may reorder what threads do, so this is right only for programs without races: two threads
 must never be about to use the same bytes, one of them to write, unless both do so with one of the
@@ -16,7 +16,7 @@ can't tell the difference. `CorrectThreads` asks for a proof that there is no ra
 namespace Arm64
 
 /-- Bytes that a step uses -/
-structure Access where
+structure Use where
   address : Addr
   bytes : Nat
   writes : Bool
@@ -25,7 +25,7 @@ structure Access where
   deriving DecidableEq, Repr
 
 /-- What an instruction uses -/
-def Prog.accesses {α : Type} (m : Memory) : Prog α → List Access
+def Prog.accesses {α : Type} (m : Memory) : Prog α → List Use
   | .ret _ | .exit _ => []
   | .ask (.load a n o) k => ⟨a, n, false, o.acquire && !o.weak⟩ :: (k (m.read a n)).accesses m
   | .ask (.store a n v o) k => ⟨a, n, true, o.release⟩ :: (k ()).accesses (m.write a n v)
@@ -34,12 +34,12 @@ def Prog.accesses {α : Type} (m : Memory) : Prog α → List Access
   | .ask (.barrier ..) k => (k ()).accesses m
 
 /-- Whether they have a byte in common -/
-def Access.meets (a b : Access) : Bool :=
+def Use.meets (a b : Use) : Bool :=
   decide ((b.address - a.address).toNat < a.bytes ∧ 0 < b.bytes ∨
     (a.address - b.address).toNat < b.bytes ∧ 0 < a.bytes)
 
 /-- Whether they race if two threads are about to do them -/
-def Access.clashes (a b : Access) : Bool :=
+def Use.clashes (a b : Use) : Bool :=
   a.meets b && (a.writes || b.writes) &&
     !(a.ordered && b.ordered && a.address == b.address && a.bytes == b.bytes)
 
@@ -55,8 +55,6 @@ abbrev replyCall : BitVec 64 := -50#64
 abbrev messageCall : BitVec 64 := -47#64
 /-- `_kernelrpc_mach_port_deallocate_trap(task, name)`: forgets a name, here that of a new thread -/
 abbrev forgetCall : BitVec 64 := -18#64
-/-- `bsdthread_terminate(stack, size, thread, semaphore)`: ends the thread -/
-abbrev endCall : BitVec 64 := 361#64
 /-- `ulock_wait(kind, address, expected, microseconds)`: may delay the thread while the word at
 `address` is `expected`, until another one wakes it, and also ends for no reason -/
 abbrev waitCall : BitVec 64 := 515#64
@@ -89,7 +87,7 @@ def startState (m : Memory) (a : Addr) (v : Vector (BitVec 128) 32) (x18 : BitVe
 /-- A process. Thread 0 is the one that runs `main`. -/
 structure Threads where
   mem : Memory
-  /-- `none` if there is no thread of this number yet, or not any more -/
+  /-- `none` if there is no thread of this number yet -/
   regs : Nat → Option Regs
   /-- How many have been started -/
   count : Nat
@@ -125,14 +123,14 @@ def Threads.start (p : Threads) (t : Turn) (s : Machine) : Option Threads := do
   guard (usable s.mem (·.read) a startBytes && usable s.mem (·.write) a room)
   guard (startBytes ≤ room ∧ 4 ≤ t.choice.got.length ∧ t.choice.got.length ≤ room)
   let q := { p.answer t s t.choice.answer with mem := fill s.mem a t.choice.got }
-  if t.choice.answer = 0#64 ∧ (q.mem.read a 4).getLsbD 31 then
+  if t.choice.answer == 0#64 && (q.mem.read a 4).getLsbD 31 then
     return { q with
       regs := put q.regs p.count (some (startState s.mem a t.v t.choice.x1))
       count := p.count + 1 }
   else return q
 
 /-- Whether the thread is at a system call -/
-def Machine.calls (s : Machine) : Bool :=
+def _root_.Arm64.Machine.calls (s : Machine) : Bool :=
   match s.step with
   | .error (.exit (.svc 0x80#16)) => true
   | _ => false
@@ -144,8 +142,6 @@ def Threads.call (p : Threads) (t : Turn) (s : Machine) : Option Threads :=
   else if number = replyCall ∨ number = forgetCall ∨ number = waitCall ∨ number = wakeCall then
     some (p.answer t s t.choice.answer)
   else if number = messageCall then p.start t s
-  else if number = endCall ∧ s.regs.x[0] = 0#64 ∧ s.regs.x[1] = 0#64 ∧ s.regs.x[2] = 0#64 ∧
-      s.regs.x[3] = 0#64 then some (p.withRegs t.thread none)
   else none
 
 /-- One step of one thread. `none` if there is no such thread, the choice is not possible, or the model
@@ -163,9 +159,9 @@ def Threads.step (p : Threads) (t : Turn) : Option (List Event × Threads) :=
 /-! ## Races -/
 
 /-- What macOS uses for a call -/
-def callAccesses (s : Machine) : List Access :=
+def callAccesses (s : Machine) : List Use :=
   let number := s.regs.x[16]
-  let passed (writes : Bool) (it : Nat × Extent) : Access :=
+  let passed (writes : Bool) (it : Nat × Extent) : Use :=
     ⟨argument s it.1, it.2.size s.mem (argument s) (argument s it.1), writes, false⟩
   if number = 4#64 then [⟨s.regs.x[1], s.regs.x[2].toNat, false, false⟩]
   else if number = waitCall then [⟨s.regs.x[1], 4, false, true⟩]
@@ -175,7 +171,7 @@ def callAccesses (s : Machine) : List Access :=
     | none => []
 
 /-- What the next step of a thread uses -/
-def Machine.accesses (s : Machine) : List Access :=
+def _root_.Arm64.Machine.accesses (s : Machine) : List Use :=
   if s.calls then callAccesses s
   else match decode (s.mem.read s.regs.pc 4) with
     | some i => (exec i s.regs).accesses s.mem

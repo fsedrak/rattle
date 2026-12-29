@@ -1,7 +1,7 @@
 -- SPDX-License-Identifier: Apache-2.0
 -- A process of macOS with threads that share its memory. One thread after another does a step, in any
--- order, and each step is one instruction or system call of `Process.antt`, or a call that starts, ends,
--- delays or wakes a thread.
+-- order, and each step is one instruction or system call of `Process.antt`, or a call that starts,
+-- delays or wakes a thread. Threads end only with the process.
 --
 -- A processor may reorder what threads do, so this is right only for programs without races: two threads
 -- must never be about to use the same bytes, one of them to write, unless both do so with one of the
@@ -10,26 +10,26 @@
 from Arm64.Decode use decode
 use Arm64.Exec
 from Arm64.Instr use Instr
-from Arm64.MacOS.Calls use Call, Extent, Extent-size, Passed, callOf, fill
+from Arm64.MacOS.Calls use Call, Passed, callOf, fill
 from Arm64.MacOS.MachO use File, Image, guard, parse
 use Arm64.MacOS.Process as Process
 from Arm64.MacOS.Process use
     Choice, Event, Inputs, Process, Started, Status, argument, returned, sizeOf, usable
 from Arm64.Machine use Machine, Result, Stop, step
-from Arm64.Prog use Exit, Order, Prog, Req
-from Arm64.State use Addr, Flags, Memory, Regs, put, read, write
+from Arm64.Prog use Exit, Prog, Req
+from Arm64.State use Addr, Memory, Regs, put, read, write
 use X86.Base.Bits
 from X86.Init use
     BitVec, Bool, List, Nat, Option, [], addBits, addNat, eqBits, eqNat, false, mulNat, none, some,
-    subBits, suc, true, zero, !◌, if◌then◌else◌, ◌#◌, ◌&&◌, ◌*◌, ◌++◌, ◌+◌, ◌-◌, ◌==◌, ◌||◌, ◌∈◌,
-    ◌∷◌, ◌≡◌, ◌≢◌
+    subBits, suc, true, !◌, if◌then◌else◌, ◌#◌, ◌&&◌, ◌*◌, ◌++◌, ◌+◌, ◌-◌, ◌==◌, ◌||◌, ◌∈◌, ◌∷◌,
+    ◌≡◌, ◌≢◌
 use X86.Std.BitVec
 use X86.Std.List
 use X86.Std.Nat
 use X86.Std.Option
 
 -- Bytes that a step uses
-pub record Access : Type 0 where
+pub record Use : Type 0 where
   pub address : Addr
   pub bytes : Nat
   pub writes : Bool
@@ -37,7 +37,7 @@ pub record Access : Type 0 where
   pub ordered : Bool
 
 -- What an instruction uses
-unfoldable pub Prog-accesses : {α : Type 0} → Memory → Prog α → List Access
+unfoldable pub Prog-accesses : {α : Type 0} → Memory → Prog α → List Use
 Prog-accesses m (Prog.ret _) = []
 Prog-accesses m (Prog.exit _) = []
 Prog-accesses m (Prog.ask (Req.load a n o) k) =
@@ -52,13 +52,13 @@ Prog-accesses m (Prog.ask (Req.modify a n f o) k) =
 Prog-accesses m (Prog.ask (Req.barrier _ _) k) = Prog-accesses m (k tt)
 
 -- Whether they have a byte in common
-unfoldable pub meets : Access → Access → Bool
+unfoldable pub meets : Use → Use → Bool
 meets a b =
     Nat.blt (BitVec.toNat (b.address - a.address)) a.bytes && Nat.blt 0 b.bytes
     || Nat.blt (BitVec.toNat (a.address - b.address)) b.bytes && Nat.blt 0 a.bytes
 
 -- Whether they race if two threads are about to do them
-unfoldable pub clashes : Access → Access → Bool
+unfoldable pub clashes : Use → Use → Bool
 clashes a b =
     (meets a b && (a.writes || b.writes))
     && ! ((a.ordered && b.ordered) && (a.address == b.address && a.bytes == b.bytes))
@@ -81,10 +81,6 @@ messageCall = 0xFFFFFFFFFFFFFFD1 # 64
 abbrev pub forgetCall : BitVec 64
 forgetCall = 0xFFFFFFFFFFFFFFEE # 64
 
--- `bsdthread_terminate(stack, size, thread, semaphore)`: ends the thread
-abbrev pub endCall : BitVec 64
-endCall = 361 # 64
-
 -- `ulock_wait(kind, address, expected, microseconds)`: may delay the thread while the word at `address` is
 -- `expected`, until another one wakes it, and also ends for no reason
 abbrev pub waitCall : BitVec 64
@@ -105,8 +101,8 @@ asksStart task s =
     let reply : BitVec 32 = Bits.slice (s.regs.x (3 # 5)) 32 32 in
     (s.regs.x (1 # 5) == 0x200000003 # 64 && s.regs.x (2 # 5) == 0x13800001513 # 64)
     && ((Bits.zext 32 (s.regs.x (3 # 5)) == task && s.regs.x (4 # 5) == 0xD5400000000 # 64)
-      && (BitVec.toNat (s.regs.x (5 # 5)) == 0x100000000 * BitVec.toNat reply
-        && s.regs.x (7 # 5) == 0 # 64))
+        && (BitVec.toNat (s.regs.x (5 # 5)) == 0x100000000 * BitVec.toNat reply
+            && s.regs.x (7 # 5) == 0 # 64))
 
 -- Whether the message is one that starts a thread with these registers, and flags that are clear
 unfoldable pub startsWell : Memory → Addr → Bool
@@ -115,8 +111,7 @@ startsWell m a =
     && (read m (a + 32 # 64) 8 == 0x4400000006 # 64 && read m (a + 304 # 64) 8 == 0 # 64)
 
 -- The registers that the message at `a` gives a thread
-unfoldable pub startState :
-    Memory → Addr → (v : BitVec 5 → BitVec 128) (x18 : BitVec 64) → Regs
+unfoldable pub startState : Memory → Addr → (v : BitVec 5 → BitVec 128) (x18 : BitVec 64) → Regs
 startState m a v x18 = record {
   x = put (λ r. read m (a + (40 + 8 * BitVec.toNat r) # 64) 8) (18 # 5) x18;
   v = v;
@@ -127,7 +122,7 @@ startState m a v x18 = record {
 -- A process. Thread 0 is the one that runs `main`.
 pub record Threads : Type 0 where
   pub mem : Memory
-  -- `none` if there is no thread of this number yet, or not any more
+  -- `none` if there is no thread of this number yet
   pub regs : Nat → Option Regs
   -- How many have been started
   pub count : Nat
@@ -168,15 +163,14 @@ start p t s =
     guard
       ((asksStart p.task s && (Bits.slice (s.regs.x (6 # 5)) 32 32 == 0 # 32 && startsWell s.mem a))
         && ((usable s.mem (λ p. p.read) a startBytes && usable s.mem (λ p. p.write) a room)
-          && (Nat.ble startBytes room
-            && (Nat.ble 4 (List.length got) && Nat.ble (List.length got) room))))
+            && (Nat.ble startBytes room
+                && (Nat.ble 4 (List.length got) && Nat.ble (List.length got) room))))
       (some (
         if made after a t.choice.answer
-        then
-          record q {
-            regs = put q.regs p.count (some (startState s.mem a t.v t.choice.x1));
-            count = suc p.count;
-          }
+        then record q {
+          regs = put q.regs p.count (some (startState s.mem a t.v t.choice.x1));
+          count = suc p.count;
+        }
         else q))
 
 -- Whether this is how a step ends at a system call
@@ -188,26 +182,17 @@ isCall _ = false
 unfoldable pub call : Threads → Turn → Machine → Option Threads
 call p t s =
     let number : BitVec 64 = s.regs.x (16 # 5) in
-    if number == taskCall
-    then some (answer p t s (Bits.zext 64 p.task))
-    else if
-        (number == replyCall || number == forgetCall) || (number == waitCall || number == wakeCall)
+    if number == taskCall then some (answer p t s (Bits.zext 64 p.task))
+    else if (number == replyCall || number == forgetCall)
+        || (number == waitCall || number == wakeCall)
     then some (answer p t s t.choice.answer)
-    else if number == messageCall
-    then start p t s
-    else guard
-      (number == endCall
-        && ((s.regs.x (0 # 5) == 0 # 64 && s.regs.x (1 # 5) == 0 # 64)
-          && (s.regs.x (2 # 5) == 0 # 64 && s.regs.x (3 # 5) == 0 # 64)))
-      (some (withRegs p t.thread none))
+    else if number == messageCall then start p t s
+    else none
 
 -- What the step of one thread leaves of all
 unfoldable pub shared : Threads → Nat → List Event × Process → List Event × Threads
 shared p i r = (r.0,
-    record (withRegs p i (some r.1.machine.regs)) {
-      mem = r.1.machine.mem;
-      status = r.1.status;
-    })
+    record (withRegs p i (some r.1.machine.regs)) { mem = r.1.machine.mem; status = r.1.status })
 
 unfoldable pub going : Threads → Turn → Option Regs → Option (List Event × Threads)
 going p t none = none
@@ -227,7 +212,7 @@ next p t = elim p.status [ Status.running ↦ going p t (p.regs t.thread) | _ �
 
 -- ## Races
 
-unfoldable pub passed : Machine → (writes : Bool) → Passed → Access
+unfoldable pub passed : Machine → (writes : Bool) → Passed → Use
 passed s writes it = record {
   address = argument s it.index;
   bytes = sizeOf s it;
@@ -235,44 +220,47 @@ passed s writes it = record {
   ordered = false;
 }
 
-unfoldable pub filledBy : Machine → Option Passed → List Access
+unfoldable pub filledBy : Machine → Option Passed → List Use
 filledBy s none = []
 filledBy s (some it) = [ passed s true it ]
 
-unfoldable pub ofCall : Machine → Option Call → List Access
+unfoldable pub ofCall : Machine → Option Call → List Use
 ofCall s none = []
 ofCall s (some kind) = List.map (passed s false) kind.reads ++ filledBy s kind.fills
 
 -- What macOS uses for a call
-unfoldable pub callAccesses : Machine → List Access
+unfoldable pub callAccesses : Machine → List Use
 callAccesses s =
     let number : BitVec 64 = s.regs.x (16 # 5) in
     if number == 4 # 64
-    then [ record {
-            address = s.regs.x (1 # 5);
-            bytes = BitVec.toNat (s.regs.x (2 # 5));
-            writes = false;
-            ordered = false;
-          } ]
+    then [
+      record {
+        address = s.regs.x (1 # 5);
+        bytes = BitVec.toNat (s.regs.x (2 # 5));
+        writes = false;
+        ordered = false;
+      },
+    ]
     else if number == waitCall
     then [ record { address = s.regs.x (1 # 5); bytes = 4; writes = false; ordered = true } ]
     else if number == messageCall
-    then [ record {
-            address = s.regs.x (0 # 5);
-            bytes = BitVec.toNat (Bits.zext 32 (s.regs.x (6 # 5)));
-            writes = true;
-            ordered = false;
-          } ]
+    then [
+      record {
+        address = s.regs.x (0 # 5);
+        bytes = BitVec.toNat (Bits.zext 32 (s.regs.x (6 # 5)));
+        writes = true;
+        ordered = false;
+      },
+    ]
     else ofCall s (callOf (BitVec.toNat number))
 
-unfoldable pub ofInstr : Machine → Option Instr → List Access
+unfoldable pub ofInstr : Machine → Option Instr → List Use
 ofInstr s none = []
 ofInstr s (some i) = Prog-accesses s.mem (Exec.exec i s.regs)
 
 -- What the next step of a thread uses
-unfoldable pub accesses : Machine → List Access
-accesses s =
-    if isCall (step s) then callAccesses s else ofInstr s (decode (read s.mem s.regs.pc 4))
+unfoldable pub accesses : Machine → List Use
+accesses s = if isCall (step s) then callAccesses s else ofInstr s (decode (read s.mem s.regs.pc 4))
 
 -- Two threads are about to use the same bytes, and the order matters.
 pub record Races (p : Threads) : Type 0 where
@@ -283,8 +271,8 @@ pub record Races (p : Threads) : Type 0 where
   pub other : Regs
   pub is_one : p.regs i ≡ some one
   pub is_other : p.regs j ≡ some other
-  pub a : Access
-  pub b : Access
+  pub a : Use
+  pub b : Use
   pub by_one : a ∈ accesses (record { regs = one; mem = p.mem })
   pub by_other : b ∈ accesses (record { regs = other; mem = p.mem })
   pub clash : clashes a b ≡ true
