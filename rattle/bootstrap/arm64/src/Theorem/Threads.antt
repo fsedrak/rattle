@@ -1,0 +1,309 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What is proved of programs with several threads: the executable file of one does what the program means,
+-- whatever the order in which its threads take their steps, and no two threads ever race. It is not proved
+-- that such a program ends.
+
+from Arm64.MacOS.Process use Event, Inputs, Status
+from Arm64.MacOS.Safe use Post
+from Arm64.MacOS.Share use Plan, correct_of_plans
+from Arm64.MacOS.Threads use CorrectThreads
+from Arm64.Machine use Machine
+from Arm64.Proofs.Run use CodeAt, wordAt
+from Arm64.State use Addr, Memory, Perm
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from RattleArm64.Assembly use words
+from RattleArm64.Functions use Function, spilled_count, start_length, start_of
+from RattleArm64.Launch use park_code
+from RattleArm64.Meaning use Bytes, Called
+from RattleArm64.Program use
+    Program, file, functions_code, image, links, places_of, program_code, stack_size, start_code
+from RattleArm64.Proofs.Among use code_in, covers, numbers, perm_of, read_write, shared
+from RattleArm64.Proofs.File use file_read
+from RattleArm64.Proofs.Functions use Placed, runs_function, runs_statement, setting_at
+from RattleArm64.Proofs.Launch use Threaded
+from RattleArm64.Proofs.Memory use address_number
+from RattleArm64.Proofs.Others use Upto, asked_among, trapped_among, upto_goes
+from RattleArm64.Proofs.Parking use runs_park
+from RattleArm64.Proofs.Scene use Lies, Stands, in_second, lies_at, lies_tail, register
+from RattleArm64.Proofs.Threads use Newcomers, shares_among, threaded_among
+from RattleArm64.Rules use Laws, Rules, cells_of, stops_of, world_among
+from RattleArm64.Theorem.Programs use
+    Begins, Linked, Ready, Sight, begins, bytes, entry, first_byte, from_start, is_code, is_mine,
+    last_function, linked, may_touch, placed_with, ready_from
+from RattleMiniProof.Machine.Meaning use AllIn
+from X86.Init use BitVec, addBits, addNat, ◌#◌, ◌+◌
+use X86.Std.BitVec
+from X86.Std.BitVec use toNat, toNat_lt
+from X86.Std.List use get?, length
+use X86.Std.Option
+from std.Bool use Bool, true
+from std.List use List, []
+from std.Option use none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- What its threads agree on, where macOS has loaded and started it in some way, and that each function that
+-- a thread starts with means something to that thread. `given` has the parameters of the first function.
+pub record Agreed (program : Program) (image top room : ℕ) (post : Status → List Event → Type 0)
+    (given : ℕ → ℕ) (bytes : Bytes) (f : Function) : Type 1 where
+  pub rules : Rules
+  pub laws : Laws (is_mine image program.size top room) rules
+  pub at_start : rules.Fine 1 (λ _. []) [] bytes
+  -- The first thread always has its stack.
+  pub stack_reads : (log : List Event)
+      → AllIn (rules.rights 0 log).may_read (top - stack_size) (top - (top - stack_size))
+  pub stack_writes : (log : List Event)
+      → AllIn (rules.rights 0 log).may_write (top - stack_size) (top - (top - stack_size))
+  -- When it returns, the program exits, and so do all threads.
+  pub main :
+      Called
+        (world_among rules program.functions (places_of program) image 0 (top - stack_size) 0)
+        (stops_of rules post 0)
+        f top 0 given [] bytes
+        λ result log _. stops_of rules post 0 (Status.exited (result # 8)) log
+  pub others : (me function argument low high thread : ℕ) (now : Bytes) (g : Function)
+      → rules.Begun me function argument low high thread now
+      → get? program.functions function ≡ some g
+      → Called
+          (world_among rules program.functions (places_of program) image me low thread)
+          (stops_of rules post me)
+          g high 0
+          (λ _. argument)
+          [] now
+          λ _ _ _. Unit
+
+abbrev pub MeansThreads : Program → (Inputs → Post) → Type 1
+MeansThreads program post =
+    (image top : ℕ) (inputs : Inputs) (given : ℕ → ℕ) (bytes : Bytes) (f : Function)
+    → Begins program image top inputs given bytes
+    → get? program.functions 0 ≡ some f
+    → Agreed program image top inputs.room (post inputs) given bytes f
+
+one_register : (n : ℕ) → n ≤ 1 → spilled_count n ≤ 1
+unfolding spilled_count
+one_register n few = grind
+
+mod _ (program : Program) (signature : ℕ → BitVec 8) (l : Linked program) (slide : Addr)
+    (inputs : Inputs) (s : Machine) (top : ℕ) (ready : Ready program signature slide inputs s top)
+    (post : Post) (task : BitVec 32)
+    (agreed : Agreed program
+      (first_byte program signature l slide inputs s top ready)
+      top inputs.room post
+      (register s)
+      (bytes program signature l slide inputs s top ready)
+      l.first) where
+  abbrev image_at : ℕ
+  image_at = first_byte program signature l slide inputs s top ready
+
+  abbrev start : Addr
+  start = entry program signature l slide inputs s top ready
+
+  abbrev mine : ℕ → Bool
+  mine = is_mine image_at program.size top inputs.room
+
+  abbrev rules : Rules
+  rules = agreed.rules
+
+  abbrev owned : (a : ℕ) → mine a ≡ true → (a < 2 ^ 56) × (s.mem.perm (a # 64) ≡ read_write)
+  owned = may_touch program signature l slide inputs s top ready
+
+  abbrev code : Arm64.State.Memory → Type 0
+  code m = CodeAt m start (words (program_code program))
+
+  loaded : code s.mem
+  loaded = is_code program signature l slide inputs s top ready
+
+  abbrev perms : (me : ℕ) → List Event → Addr → Perm
+  perms = perm_of mine rules agreed.laws task s.mem owned
+
+  sight : (me limit high thread : ℕ)
+      → high < 2 ^ 47
+      → thread < 2 ^ 64
+      → ((log : List Event) → AllIn (rules.rights me log).may_read limit (high - limit))
+      → ((log : List Event) → AllIn (rules.rights me log).may_write limit (high - limit))
+      → Sight program signature l slide inputs s top ready
+          (rules.rights me)
+          (perms me)
+          limit high thread
+  sight me limit high thread low small reads writes = record {
+    steady = λ log e quiet.
+        ap
+          (λ r a. record {
+            read = r.may_read (toNat a);
+            write = r.may_write (toNat a);
+            exec = (s.mem.perm a).exec;
+          })
+          (agreed.laws.steady me log e quiet);
+    reads = λ log a may.
+        let is = agreed.laws.reads_mine me log a may in
+        (is, ap (rules.rights me log).may_read (address_number a (omega (owned a is).0)) ∙ may);
+    writes = λ log a may.
+        let is = agreed.laws.writes_mine me log a may in
+        (is, ap (rules.rights me log).may_write (address_number a (omega (owned a is).0)) ∙ may);
+    low = low;
+    thread_small = small;
+    stack_reads = reads;
+    stack_writes = writes;
+  }
+
+  abbrev starts : ℕ → ℕ
+  starts = start_of (places_of program) program.functions
+
+  abbrev park : ℕ
+  park = starts (length program.functions) + start_length
+
+  -- What a thread is wanted to do
+  abbrev Up : (me most k : ℕ) → List Event → Machine → Type 0
+  Up = Upto mine rules agreed.laws task s.mem owned post
+
+  abbrev Newer : ℕ → Type 0
+  Newer =
+      Newcomers mine rules agreed.laws task s.mem owned post start (program_code program) loaded
+        starts park image_at
+        λ function high.
+          (f : Function) × (get? program.functions function ≡ some f)
+          × (f.parameters ≤ 1)
+          × (high % 16 ≡ 0)
+
+  parked : Lies (program_code program) park park_code
+  unfolding program_code start_code
+  parked =
+      let n = length (functions_code program) in
+      let whole : Lies (program_code program) n (start_code n) = record {
+        each = λ k x h. in_second (functions_code program) (start_code n) k ∙ h;
+      } in
+      lies_at (omega (last_function program signature l slide inputs s top ready))
+        (lies_tail (lies_tail (lies_tail (lies_tail (lies_tail (lies_tail (lies_tail whole)))))))
+
+  -- A thread that has just started does so many steps well, if all threads do fewer.
+  newcomer : (i : ℕ) → ((j : ℕ) → j < i → Newer j) → Newer i
+  newcomer i earlier me function argument low high thread r v newborn fit begun same there =
+      let (f, found, few, whole) = fit in
+      let (room, below, both_rights) = agreed.laws.begun begun in
+      let look =
+        sight me low high thread below (omega (toNat_lt (r.x (28 # 5)), newborn.thread_is))
+          (λ log. (both_rights log).0) λ log. (both_rights log).1 in
+      let world = world_among rules program.functions (places_of program) image_at me low thread in
+      let this : Placed world =
+        placed_with program signature l slide inputs s top ready (rules.rights me)
+          (cells_of rules me) (perms me) low high thread look (λ q. toNat (r.x (q # 5)))
+          newborn.low_is newborn.thread_is newborn.image_is in
+      let threads : Threaded world starts park start (program_code program) (perms me) (Up me i) =
+        threaded_among mine rules agreed.laws task s.mem owned post start (program_code program)
+          loaded program.functions (places_of program) starts park image_at me low thread i
+          earlier in
+      let called = agreed.others me function argument low high thread (numbers v) f begun found in
+      let zero_ : 0 < 2 ^ 47 = omega in
+      let link = toNat (wordAt start park) in
+      let trapped = λ (n : ℕ). trapped_among mine rules agreed.laws task s.mem owned post me i n in
+      let u : Machine = record { regs = r; mem = v } in
+      let stands : Stands (setting_at this [] 0 high (some link) zero_) (starts function)
+          (numbers v) u =
+        record {
+          place = newborn.place;
+          pointer = newborn.pointer_is;
+          thread = newborn.thread_is;
+          image = newborn.image_is;
+          loaded = there;
+          perms = same;
+          has = λ _ _. refl;
+          stack = newborn.stack_is;
+          others = λ _ _ _. refl;
+          link = λ n is. newborn.link_is ∙ some-injective _ _ is;
+        } in
+      upto_goes mine rules agreed.laws task s.mem owned post me
+        (runs_function this {P = Up me i i []} {Q = Up me i i} [] function f 0 high link zero_
+          (λ _. argument) (λ _ _ _. Unit) (λ none_left t it. trapped i [] t (called.0 none_left) it)
+          found omega omega
+          (λ q less.
+            ap (λ q. toNat (r.x (q # 5))) (omega (less, one_register f.parameters few))
+            ∙ newborn.argument_is)
+          stands
+          (λ sits enough_room t at it lies ok ends_there leave.
+            runs_statement this {P = Up me i} trapped
+              (λ _ n. asked_among mine rules agreed.laws task s.mem owned post me i n)
+              (λ n.
+                shares_among mine rules agreed.laws task s.mem owned post start
+                  (program_code program) loaded me i n)
+              (λ _. threads) (called.1 enough_room link (toNat_lt (wordAt start park))) i sits [] 0
+              _ ok (this.ends function f found) (omega ends_there) it lies
+              (record {
+                onward = λ _ _ _ never _. absurd never;
+                leaving = λ _ _ _ _ _ _ never _. absurd never;
+                returning = λ result out last w n wants is_result it5 lies5.
+                    leave result out last w n wants is_result it5 lies5;
+              }))
+          λ result log later t _ left.
+            runs_park this {P = Up me i} park threads parked omega log high i later t (record {
+              place = BitVec.ext _ _ left.place;
+              pointer = left.pointer;
+              thread = left.others 28 omega omega ∙ newborn.thread_is;
+              image = left.others 27 omega omega ∙ newborn.image_is;
+              loaded = left.loaded;
+              perms = left.perms;
+              has = left.has;
+              stack = left.stack_is;
+              others = left.others;
+              link = λ m is. absurd (none-ne-some m is);
+            }))
+        i omega omega
+
+  all_new : (n i : ℕ) → i < n → Newer i
+  all_new zero i less = absurd omega
+  all_new (suc n) i less = newcomer i λ j fewer. all_new n j omega
+
+  pub plan : Plan post (record { machine = s; status = Status.running }) task
+  plan =
+      let look =
+        sight 0 (top - stack_size) top 0 ready.stack_low.1 omega agreed.stack_reads
+          agreed.stack_writes in
+      let view : Memory = record { byte = s.mem.byte; perm = perms 0 [] } in
+      let there : code view =
+        code_in mine rules agreed.laws task s.mem owned start (words (program_code program)) view
+          loaded (λ _. refl) λ _ _. refl in
+      record {
+        sharing = shared mine rules agreed.laws task s.mem owned;
+        is_task = refl;
+        fine = (refl, λ _ _. refl, agreed.at_start);
+        view = view;
+        sees = covers mine rules agreed.laws task s.mem owned 0 [] s.mem refl;
+        perms = refl;
+        good = λ n.
+            upto_goes mine rules agreed.laws task s.mem owned post 0
+              (from_start program signature l slide inputs s top ready (rules.rights 0)
+                (cells_of rules 0) (perms 0) look there {P = Up 0 n} {stops = stops_of rules post 0}
+                (λ k. trapped_among mine rules agreed.laws task s.mem owned post 0 n k)
+                (λ k. asked_among mine rules agreed.laws task s.mem owned post 0 n k)
+                (λ k.
+                  shares_among mine rules agreed.laws task s.mem owned post start
+                    (program_code program) loaded 0 n k)
+                (λ _.
+                  threaded_among mine rules agreed.laws task s.mem owned post start
+                    (program_code program) loaded program.functions (places_of program) starts park
+                    image_at 0 (top - stack_size) 0 n (all_new n))
+                agreed.main n)
+              n omega omega;
+      }
+
+-- The executable file of a program with threads is correct if they agree in such a way, whatever signature
+-- the file has.
+pub threads_correct : (program : Program) (post : Inputs → Post)
+    → links program ≡ true
+    → MeansThreads program post
+    → (signature : ℕ → BitVec 8) → CorrectThreads (file program signature) post
+unfolding image
+threads_correct program post ok means signature =
+    let l = linked program ok in
+    let read = file_read program signature l.sizes in
+    correct_of_plans (file program signature) post (ap Option.isSome read)
+      λ found slide inputs p task start.
+        let same : found ≡ image program = some-injective _ _ (sym start.parsed ∙ read) in
+        let ready = ready_from program signature slide inputs p found same start in
+        let s = p.machine in
+        subst (λ status. Plan (post inputs) (record { machine = s; status = status }) task)
+          (sym start.running)
+          (plan program signature l slide inputs s (register s 31) ready (post inputs) task (
+            means (first_byte program signature l slide inputs s (register s 31) ready)
+              (register s 31) inputs (register s)
+              (bytes program signature l slide inputs s (register s 31) ready) l.first
+              (begins program signature l slide inputs s (register s 31) ready) l.is_first))

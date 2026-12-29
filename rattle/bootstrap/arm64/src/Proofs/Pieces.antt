@@ -14,11 +14,12 @@ from Rattle.assembler.specs.Instructions use Bits16, Bits32, Bits64, Bits8, Widt
 from Rattle.assembler.specs.Machine use byte_count, load, wrap
 from RattleArm64.Code use
     Code, either, in_reach, jump, jump_if_zero, load_code, part, put_number, put_part, size_of
+from RattleArm64.Launch use wide_code
 from RattleArm64.Proofs.Counts use of_movk
 from RattleArm64.Proofs.Instructions use run_b, run_load, run_movk
 from RattleArm64.Proofs.Memory use
     address_number, allows_all, number_address, read_load, untagged_address
-from RattleArm64.Proofs.Operators use Then, not_none, one
+from RattleArm64.Proofs.Operators use Then, ThenOnly, not_none, one_only
 from RattleArm64.Proofs.Scene use
     Goes, Lies, Same, Setting, Stands, go_to, length-append, lies_at, lies_first, lies_head,
     lies_second, lies_tail, put_register, register, stands_at
@@ -138,13 +139,13 @@ length_either r first second = omega (length-append first (jump (length second) 
 
 mod _ {P : Machine → Type 0} (at : Setting) {bytes : ℕ → ℕ} where
   runs_part : (k n d : ℕ) {i : ℕ} {s : Machine}
-      → d < 16
+      → d < 17
       → 0 < k
       → k < 4
       → Stands at i bytes s
       → register s d ≡ n % 2 ^ (16 * k)
       → Lies at.code i (put_part d k n)
-      → Then P at (i + length (put_part d k n)) bytes d (n % 2 ^ (16 * suc k)) s
+      → ThenOnly P at (i + length (put_part d k n)) bytes d (n % 2 ^ (16 * suc k)) s
       → Goes P s
   unfolding put_part
   runs_part k n d {i} {s} small filled few it so_far lies rest =
@@ -154,7 +155,7 @@ mod _ {P : Machine → Type 0} (at : Setting) {bytes : ℕ → ℕ} where
           → eqb (part k n) 0 ≡ b
           → Lies at.code i
               (cond b [] [ Instr.moveWide (1 # 1) (3 # 2) (k # 2) (part k n # 16) (d # 5) ])
-          → Then P at
+          → ThenOnly P at
               (i
                 + length
                     (cond b [] [ Instr.moveWide (1 # 1) (3 # 2) (k # 2) (part k n # 16) (d # 5) ]))
@@ -165,9 +166,9 @@ mod _ {P : Machine → Type 0} (at : Setting) {bytes : ℕ → ℕ} where
       go true none lies rest =
           let nothing : part k n ≡ 0 = grind in
           rest s (stands_at at omega it)
-            (so_far ∙ omega (next_part k n, ap (◌* 2 ^ (16 * k)) nothing)) λ q below. refl
+            (so_far ∙ omega (next_part k n, ap (◌* 2 ^ (16 * k)) nothing)) λ q small other. refl
       go false _ lies rest =
-          one at d small it (lies_head lies)
+          one_only at d omega it (lies_head lies)
             (run_movk s (k # 2) (part k n # 16) (d # 5) (not_none d omega))
             (of_movk (s.regs.x (d # 5)) (part k n # 16) (k # 2) (16 * k) (index_small k few)
                 (omega (so_far, mod-lt n (two-pow-pos (16 * k))))
@@ -175,17 +176,18 @@ mod _ {P : Machine → Type 0} (at : Setting) {bytes : ℕ → ℕ} where
               ∙ next_part k n)
             rest
 
-  pub runs_number : (d n : ℕ) {i : ℕ} {s : Machine}
-      → d < 16
+  pub runs_number_only : (d n : ℕ) {i : ℕ} {s : Machine}
+      → d < 17
       → Stands at i bytes s
       → Lies at.code i (put_number d n)
-      → Then P at (i + length (put_number d n)) bytes d (wrap n) s
+      → ThenOnly P at (i + length (put_number d n)) bytes d (wrap n) s
       → Goes P s
   unfolding put_number
-  runs_number d n {i} {s} small it lies rest =
+  runs_number_only d n {i} {s} small it lies rest =
       let l1 = lies_tail lies in
       let l23 = lies_second l1 in
-      one at d small it (lies_head lies) (run_movz s (part 0 n # 16) (d # 5) (not_none d omega))
+      one_only at d small it (lies_head lies)
+        (run_movz s (part 0 n # 16) (d # 5) (not_none d omega))
         (first_part (part 0 n) (part_small 0 n))
         λ t it1 v1 k1.
           runs_part 1 n d small omega omega (stands_at at omega it1) (v1 ∙ lowest n) (lies_first l1)
@@ -197,7 +199,41 @@ mod _ {P : Machine → Type 0} (at : Setting) {bytes : ℕ → ℕ} where
                       (omega (length-append (put_part d 1 n) (put_part d 2 n ++ put_part d 3 n),
                         length-append (put_part d 2 n) (put_part d 3 n)))
                       it4)
-                    v4 λ q below. k4 q below ∙ k3 q below ∙ k2 q below ∙ k1 q below
+                    v4
+                    λ q small other.
+                      k4 q small other ∙ k3 q small other ∙ k2 q small other ∙ k1 q small other
+
+  pub runs_number : (d n : ℕ) {i : ℕ} {s : Machine}
+      → d < 16
+      → Stands at i bytes s
+      → Lies at.code i (put_number d n)
+      → Then P at (i + length (put_number d n)) bytes d (wrap n) s
+      → Goes P s
+  runs_number d n small it lies rest =
+      runs_number_only d n omega it lies
+        λ t it' value same. rest t it' value λ q below. same q omega omega
+
+  -- The low half of a number, in two instructions
+  pub runs_wide : (d n : ℕ) {i : ℕ} {s : Machine}
+      → d < 16
+      → Stands at i bytes s
+      → Lies at.code i (wide_code d n)
+      → ThenOnly P at (i + 2) bytes d (n % 2 ^ 32) s
+      → Goes P s
+  runs_wide d n {i} {s} small it lies rest =
+      one_only at d omega it (lies_head lies)
+        (run_movz s (part 0 n # 16) (d # 5) (not_none d omega))
+        (first_part (part 0 n) (part_small 0 n))
+        λ t it1 v1 k1.
+          one_only at d omega it1 (lies_head (lies_at omega (lies_tail lies)))
+            (run_movk t (1 # 2) (part 1 n # 16) (d # 5) (not_none d omega))
+            (of_movk (t.regs.x (d # 5)) (part 1 n # 16) (1 # 2) 16 (index_small 1 omega)
+                (omega (v1, mod-lt n (two-pow-pos 16)))
+              ∙ ap₂ (λ a b. a + b * 2 ^ 16) (v1 ∙ lowest n) (part_small 1 n)
+              ∙ next_part 1 n)
+            λ t2 it2 v2 k2.
+              rest t2 (stands_at at omega it2) v2
+                λ q small other. k2 q small other ∙ k1 q small other
 
   pub runs_load_at : (w : Width) (d r : ℕ) {i : ℕ} {s : Machine}
       → d < 17

@@ -1,0 +1,173 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the threads of a program agree on, in numbers, and what a statement means to one of them then.
+--
+-- Which bytes a thread may use depends only on its log: what it has had macOS do, and what it has noted when
+-- it used a cell or started a thread. Nobody may use bytes that another may write. A cell is some memory
+-- that all of them use, only by the operations on shared memory. `Fine` ties the logs and memory together,
+-- so what a thread finds in a cell can tell it what the others have done.
+
+from Arm64.MacOS.Process use Event, Status
+from Arm64.State use put
+from Prim.Native.Nat use suc, ℕ, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Machine use load, stored
+from RattleArm64.Functions use Function
+from RattleArm64.Meaning use Bytes, Cells, World, outside
+from RattleMini.Item use Places
+from RattleMiniProof.Machine.Meaning use AllIn, Rights
+from X86.Init use addNat, eqNat, ◌+◌
+from std.Bool use Bool, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use ◌≢◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+abbrev pub Logs : Type 0
+Logs = ℕ → List Event
+
+-- The logs after thread `me` has this one
+abbrev pub logged : Logs → (me : ℕ) → List Event → Logs
+logged logs me log = put logs me log
+
+-- Memory once `left` has been written there
+abbrev pub left_in : (address size : ℕ) (left : Option ℕ) → Bytes → Bytes
+left_in address size left bytes = elim left [
+  | some new ↦ stored size address new bytes
+  | none ↦ bytes
+]
+
+-- Thread 0 runs the program's first function, and the others are numbered as they start.
+pub record Rules : Type 1 where
+  -- What a thread with this log may use
+  pub rights : (me : ℕ) → List Event → Rights
+  pub is_cell : (address size : ℕ) → Type 0
+  -- What always holds of how many threads there are, their logs, all that has been asked of macOS, and
+  -- memory
+  pub Fine : (count : ℕ) → Logs → (trace : List Event) → Bytes → Type 0
+  -- What a thread notes when it finds `old` in a cell and leaves `left`
+  pub notes : (address size old : ℕ) (left : Option ℕ) → List Event
+  -- What it notes when it starts another
+  pub start_notes : (function argument low high thread : ℕ) → List Event
+  -- With what a thread may start: its function and argument, its stack from `low` to `high`, its own data,
+  -- and memory
+  pub Begun : (me function argument low high thread : ℕ) → Bytes → Type 0
+
+-- How things may be when thread `me` has this log, and memory is `bytes` as far as it can tell
+pub record Situation (rules : Rules) (me : ℕ) (log : List Event) (bytes : Bytes) : Type 0 where
+  pub count : ℕ
+  pub logs : Logs
+  pub trace : List Event
+  pub memory : Bytes
+  pub inside : me < count
+  pub is_log : logs me ≡ log
+  -- Threads that aren't there yet have done nothing.
+  pub fresh : (j : ℕ) → count ≤ j → logs j ≡ []
+  pub fine : rules.Fine count logs trace memory
+  pub seen : (a : ℕ) → a < 2 ^ 64 → (rules.rights me log).may_read a ≡ true → bytes a ≡ memory a
+  pub are_bytes : (a : ℕ) → memory a < 256
+
+-- What a thread may do with the others around: only what keeps to `Fine`, however things are
+abbrev pub cells_of : Rules → (me : ℕ) → Cells
+cells_of rules me = record {
+  is_cell = λ _. rules.is_cell;
+  finds = λ log bytes address size old.
+      (it : Situation rules me log bytes) × (load size address it.memory ≡ old);
+  may = λ log bytes address size old left.
+      (it : Situation rules me log bytes)
+      → load size address it.memory ≡ old
+      → rules.Fine it.count (logged it.logs me (log ++ rules.notes address size old left)) it.trace
+          (left_in address size left it.memory);
+  notes = rules.notes;
+  then = λ log bytes address size old left now.
+      (it : Situation rules me log bytes) × (load size address it.memory ≡ old)
+      × ((a : ℕ) → a < 2 ^ 64 → now a ≡ left_in address size left it.memory a);
+  threads = true;
+  may_tell = λ log event.
+      (bytes : Bytes) (it : Situation rules me log bytes)
+      → rules.Fine it.count (logged it.logs me (log ++ [ event ])) (it.trace ++ [ event ])
+          it.memory;
+  may_start = λ log bytes function argument low high thread.
+      (it : Situation rules me log bytes)
+      → rules.Fine (suc it.count)
+          (logged it.logs me (log ++ rules.start_notes function argument low high thread)) it.trace
+          it.memory
+        × rules.Begun it.count function argument low high thread it.memory;
+  start_notes = rules.start_notes;
+}
+
+-- The program ends well if thread `me` ends it now.
+abbrev pub stops_of :
+    Rules → (post : Status → List Event → Type 0) (me : ℕ) → Status → List Event → Type 0
+stops_of rules post me status log =
+    (bytes : Bytes) (it : Situation rules me log bytes) → post status it.trace
+
+-- What must be so of the rules. `mine` says which bytes are the program's to use.
+pub record Laws (mine : ℕ → Bool) (rules : Rules) : Type 0 where
+  pub apart : {count : ℕ} {logs : Logs} {trace : List Event} {bytes : Bytes}
+      → rules.Fine count logs trace bytes
+      → (i j : ℕ) → i < count
+      → j < count
+      → i ≢ j
+      → (a : ℕ) → (rules.rights i (logs i)).may_write a ≡ true
+      → ((rules.rights j (logs j)).may_read a ≡ false)
+        × ((rules.rights j (logs j)).may_write a ≡ false)
+  -- No thread has a right to a cell.
+  pub hidden : {count : ℕ} {logs : Logs} {trace : List Event} {bytes : Bytes}
+      → rules.Fine count logs trace bytes
+      → (i : ℕ) → i < count
+      → (address size k : ℕ) → rules.is_cell address size
+      → k < size
+      → ((rules.rights i (logs i)).may_read (address + k) ≡ false)
+        × ((rules.rights i (logs i)).may_write (address + k) ≡ false)
+  -- Two cells are the same or have no byte in common.
+  pub cells : (a b n l i j : ℕ)
+      → rules.is_cell a n
+      → rules.is_cell b l
+      → i < n
+      → j < l
+      → a + i ≡ b + j
+      → (a ≡ b) × (n ≡ l)
+  pub cells_mine :
+      (address size k : ℕ) → rules.is_cell address size → k < size → mine (address + k) ≡ true
+  pub reads_mine :
+      (me : ℕ) (log : List Event) (a : ℕ) → (rules.rights me log).may_read a ≡ true → mine a ≡ true
+  pub writes_mine :
+      (me : ℕ) (log : List Event) (a : ℕ) → (rules.rights me log).may_write a ≡ true → mine a ≡ true
+  -- `Fine` says nothing of bytes that a thread may write.
+  pub quiet : {count : ℕ} {logs : Logs} {trace : List Event} {bytes : Bytes}
+      → rules.Fine count logs trace bytes
+      → (me : ℕ) → me < count
+      → (now : Bytes)
+      → ((a : ℕ) → a < 2 ^ 64 → (rules.rights me (logs me)).may_write a ≡ false → now a ≡ bytes a)
+      → rules.Fine count logs trace now
+  -- What macOS does with files changes no rights.
+  pub steady : (me : ℕ) (log : List Event) (event : Event)
+      → outside event ≡ true
+      → rules.rights me (log ++ [ event ]) ≡ rules.rights me log
+  -- Whoever starts a thread gets no rights by that.
+  pub starting : (me : ℕ) (log : List Event) (function argument low high thread a : ℕ)
+      → (rules.rights me (log ++ rules.start_notes function argument low high thread)).may_read a
+        ≡ true
+      → (rules.rights me log).may_read a ≡ true
+  -- A thread always has its stack.
+  pub begun : {me function argument low high thread : ℕ} {bytes : Bytes}
+      → rules.Begun me function argument low high thread bytes
+      → (low + 16 ≤ high)
+        × (high < 2 ^ 47)
+        × ((log : List Event)
+            → AllIn (rules.rights me log).may_read low (high - low)
+              × AllIn (rules.rights me log).may_write low (high - low))
+
+-- What a thread that has started finds: its stack goes from `limit` upwards.
+abbrev pub world_among :
+    Rules → (functions : List Function) (places : Places) (image me limit thread : ℕ) → World
+world_among rules functions places image me limit thread = record {
+  functions = functions;
+  places = places;
+  image = image;
+  thread = thread;
+  limit = limit;
+  rights = rules.rights me;
+  cells = cells_of rules me;
+  may_ask = true;
+}

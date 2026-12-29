@@ -7,9 +7,11 @@ pub mod Evaluate
 pub mod Example
 pub mod Floats
 pub mod Functions
+pub mod Launch
 pub mod Meaning
 pub mod Program
 pub mod Quick
+pub mod Rules
 pub mod Proofs
 pub mod Theorem
 pub mod Unfold

@@ -9,6 +9,7 @@ from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌-◌, ◌/◌, ◌
 from RattleArm64.Assembly use survives, words
 from RattleArm64.Code use Code
 from RattleArm64.Functions use Function, are_laid, call_code, lay, start_of
+from RattleArm64.Launch use park_code
 from RattleMini.Item use Item, Places
 use X86.Base.Bits
 from X86.Init use BitVec, addNat, eqBool, eqNat, ◌#◌, ◌+◌
@@ -60,13 +61,15 @@ stack_size = 65536
 abbrev pub find_image : (pages : ℕ) → Instr
 find_image pages = adr (1 # 1) (((2 ^ 21 - pages) % 4) # 2) (((2 ^ 21 - pages) / 4) # 19) (27 # 5)
 
--- Runs the first function and exits, at instruction `n`.
+-- Runs the first function and exits, at instruction `n`. After that is where threads stay.
 unfoldable pub start_code : (n : ℕ) → Code
-start_code n = [ find_image (n / 1024 + 1),
-    addSubImm (1 # 1) (1 # 1) (0 # 1) (1 # 1) (16 # 12) (31 # 5) (26 # 5),
-    moveWide (1 # 1) (2 # 2) (0 # 2) (0 # 16) (28 # 5),
-    moveWide (1 # 1) (2 # 2) (0 # 2) (0 # 16) (29 # 5), call_code (n + 4) 0,
-    moveWide (1 # 1) (2 # 2) (0 # 2) (1 # 16) (16 # 5), svc (0x80 # 16) ]
+start_code n =
+    [ find_image (n / 1024 + 1),
+      addSubImm (1 # 1) (1 # 1) (0 # 1) (1 # 1) (16 # 12) (31 # 5) (26 # 5),
+      moveWide (1 # 1) (2 # 2) (0 # 2) (0 # 16) (28 # 5),
+      moveWide (1 # 1) (2 # 2) (0 # 2) (0 # 16) (29 # 5), call_code (n + 4) 0,
+      moveWide (1 # 1) (2 # 2) (0 # 2) (1 # 16) (16 # 5), svc (0x80 # 16) ]
+    ++ park_code
 
 unfoldable pub functions_code : Program → Code
 functions_code program =

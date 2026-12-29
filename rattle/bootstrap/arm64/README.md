@@ -28,9 +28,10 @@ The code of each word is also decoded again as it is made, and `compile` gives n
 |---|---|---|
 | Words | numbers, addresses in the frame and of items, the thread's pointer, loads, all unary and binary operators, `choose`, `compare_bytes` | 128-bit division, and operands nested too deep |
 | Commands | all: `skip`, `then`, `branch`, `store`, `store_long`, `copy`, `move_bytes`, `fill_bytes`, `spread` | |
-| Statements | commands, one after another, `branch`, `block`, `loop`, `exit` from any block or loop around it, `call`, `return`, `write`, `ask` for ten more system calls on files, `quit`, `compute`, `share` | calls through a pointer, results of more than one word, and all other system calls |
+| Statements | commands, one after another, `branch`, `block`, `loop`, `exit` from any block or loop around it, `call`, `return`, `write`, `ask` for ten more system calls on files, `quit`, `compute`, `share`, `wait`, `wake`, `start` | calls through a pointer, results of more than one word, and all other system calls |
 | Floating point (`compute`) | `+`, `-`, `*`, `/`, the least and the greatest, comparisons, fused multiply-add, square root, rounding to a whole number in five ways, conversions between 32 and 64 bits and to and from 64-bit integers | vectors, numbers of 16 bits |
-| Atomic operations (`share`) | load, store, swap, add, and compare and exchange, of 1, 2, 4 or 8 bytes, each in one order that all threads see (LDAR, STLR, SWPAL, LDADDAL, CASAL) | weaker orders, which get this one, waiting, and starting threads |
+| Atomic operations (`share`) | load, store, swap, add, and compare and exchange, of 1, 2, 4 or 8 bytes, each in one order that all threads see (LDAR, STLR, SWPAL, LDADDAL, CASAL) | weaker orders, which get this one |
+| Threads | `start` with a function, an argument and a stack in the program's own memory; `wait` until a word of 4 bytes changes, for a time or for ever; `wake` one or all | waiting for a thread to end, using its stack again, and thread-local variables |
 | Functions | any number of parameters, each a word; they may call each other and themselves | a frame of 2^30 bytes or more, or whose size isn't a multiple of 16; a program of 2^23 instructions or more |
 | Programs | functions, and up to 2^30 bytes of data, with an address for each static. The first function may have up to three parameters: the number of arguments, and the addresses of the tables of arguments and variables | anything from a library |
 
@@ -38,16 +39,31 @@ Operands can be nested 16 deep. `compare_bytes` needs six registers of these.
 
 `call` stores the result, a word, at an address that is computed after the call. `write` does the same with macOS's answer: how many bytes it took, which may be less than all, or 2^64 less the error number. `ask` is the same for the calls of [the model](../../../arm64-model/README.md#what-it-says): `read`, `pread`, `pwrite`, `openat`, `close`, `lseek`, `fstat`, `fstatat`, `unlinkat` and `renameatx_np`. A program has a meaning only if it is right for every answer that macOS may give, as the model says nothing of what is in files. `quit` ends the program from inside any function.
 
-What a program may touch may depend on what has happened so far, for threads that hand memory to each other. `write` and `ask` never change it, and `share` may. In a whole program it is always the data, the stack and what the program is started with.
+What a program may touch may depend on what has happened so far, for threads that hand memory to each other. `write` and `ask` never change it, and `share` and `start` may. In a program with one thread it is always the data, the stack and what the program is started with.
 
 What `share` finds, and what it means for the thread's own memory, is up to the `cells` of a `World`. There are two kinds:
 
-- `alone`, for programs with one thread: it finds what memory holds. All theorems about functions and whole programs are for these.
-- `among`, in [`Proofs/Among.antt`](src/Proofs/Among.antt), for one thread of several, by the [rules of the model](../../../arm64-model/antt/Arm64/MacOS/Share.antt) for what threads share: it finds anything that the rules allow, and must keep to them. `among_shares` proves that the code of a `share` does what it means then, whatever the other threads do. `Example/Counter.antt` shows that a program can have such rules. No theorem about whole programs uses this yet, as nothing starts a thread.
+- `alone`, for programs with one thread: it finds what memory holds. `wait`, `wake` and `start` have no meaning there, and a loop must end.
+- `cells_of`, in [`Rules.antt`](src/Rules.antt), for one thread of several: it finds anything that the program's rules allow, and must keep to them. A loop may go on for ever, as one that waits for another thread might.
 
-A loop must end for a program to have a meaning, so one that waits for another thread has none yet.
+## Programs with threads
 
-Starting and waiting for threads, and other system calls, aren't covered. For those, [`../apple`](../apple/README.md) goes through C and clang, without a proof.
+Whoever writes such a program says by `Rules` what its threads agree on. Each thread keeps a log of what it did that matters to the others: what it had macOS do, what it found and left in a cell, and which threads it started. The rules say
+
+- what a thread may read and write, from its log alone. So a thread that sets a flag can give away memory by that, and the one that finds the flag set can take it
+- which places are cells, which all threads use, only by `share` and `wait`
+- what always holds of all logs, of what macOS was asked for, and of memory
+- with what a new thread may start.
+
+`Laws` is what must be proved of them: no thread may write what another may use, nobody has a right to a cell, a thread always has its stack, and so on. Then each function that a thread starts with is proved as if it were alone, with `share` finding whatever the rules allow.
+
+`threads_correct`, in [`Theorem/Threads.antt`](src/Theorem/Threads.antt), makes one statement of these about the executable: `CorrectThreads` of [the model](../../../arm64-model/antt/Arm64/MacOS/Threads.antt). Whichever thread takes the next step, each time, no two threads ever race, no thread does anything that the model has no meaning for, and if the program ends, its status and what it has written are as they should be. It doesn't say that the program ends, so a proof doesn't rule out that threads wait for each other for ever.
+
+[`Example/Handoff.antt`](src/Example/Handoff.antt) has this for a whole program. Its first thread starts a second one and waits for a flag. The second writes a text, sets the flag, and wakes the first, which prints the text.
+
+`start` asks macOS for the thread by a Mach message, `thread_create_running`, `wait` and `wake` are the calls `ulock_wait` and `ulock_wake`, and no library is used. When the function of a thread returns, the thread sleeps until the program ends, so its stack can't be used again. macOS also keeps one more port name for each thread that was started.
+
+Other system calls aren't covered. For those, [`../apple`](../apple/README.md) goes through C and clang, without a proof.
 
 `trailing_zeros` and `count_ones` use CTZ and CNT, which need FEAT_CSSC. An M5 Pro has it. `sysctl hw.optional.arm.FEAT_CSSC` tells whether a Mac does.
 
@@ -76,7 +92,7 @@ Starting and waiting for threads, and other system calls, aren't covered. For th
 - **Pages.** The program has 512 MiB of its own memory for them, which macOS gives it as it is used. Only the last pages taken can be given back.
 - **Divisions of 128 bits.** A function subtracts and shifts.
 - **Floating point that the processor has no instruction for.** Functions work on the bits, for the remainder of a division, and to go to and from integers of 128 bits.
-- **Atomic operations** are still plain loads and stores and not `share`, as there is one thread.
+- **Atomic operations** are still plain loads and stores and not `share`, as this doesn't start threads yet.
 - **Pointers in data.** The start of the program stores them.
 - **Files.** The library asks what x86-64 Linux would answer, so [`Files.antt`](front/src/Files.antt) translates flags, folders, what is known of a file, and errors, as [`runtime.c`](../apple/runtime/runtime.c) does in C.
 - **Arguments and variables.** The start of the program copies them to where the library looks for them.
@@ -113,7 +129,7 @@ The first eight arguments are in X0 to X7, and the others are at SP, eight bytes
 | In the file | In memory, from the first byte | What |
 |---|---|---|
 | 0 | 0 | The headers |
-| 4096 | 4096 | The functions, and then the start of the program, 7 instructions |
+| 4096 | 4096 | The functions, then the start of the program, 7 instructions, and then 8 where a thread stays when its function has returned |
 | the next page | 2^25 | The data that doesn't start as zeros |
 | after that | | The signature |
 
@@ -137,14 +153,16 @@ macOS runs only signed files. `file`, in [`Program.antt`](src/Program.antt), lea
 | `src/Functions.antt` | Statements and functions, and their code |
 | `src/Floats.antt` | Operations on floating-point numbers, their code and what they give |
 | `src/Atomics.antt` | Atomic operations, their code and what they give |
+| `src/Launch.antt` | The code that starts a thread, and where one stays at its end |
 | `src/Meaning.antt` | What statements and functions mean |
+| `src/Rules.antt` | What the threads of a program agree on, and what `share` and `start` mean then |
 | `src/Program.antt` | Whole programs, and their executables |
 | `src/Evaluate.antt` | Runs a program by its meaning, for the test, with a proof that it agrees with `Meaning.antt` |
 | `src/Assembly.antt` | `compile` and `compile_program`: the instructions as machine words, each checked |
 | `src/Quick.antt` | Computes what `Program.antt` says without making any code twice, with a proof that it is the same |
 | `src/Theorem.antt`, `src/Theorem/` | What is proved |
-| `src/Example.antt`, `src/Example/` | A function that calls itself, a program that prints a line, and one that prints what it reads, with proofs about them, and rules for threads that share a counter |
-| `src/Proofs/` | The proof: numbers, memory, single instructions, operators, loops, words, commands, frames, calls, system calls, floating point, atomic operations with one thread and with several, and what is where in the file and in memory |
+| `src/Example.antt`, `src/Example/` | A function that calls itself, a program that prints a line, one that prints what it reads, and one with two threads, with proofs about them |
+| `src/Proofs/` | The proof: numbers, memory, single instructions, operators, loops, words, commands, frames, calls, system calls, floating point, atomic operations, starting threads and waiting, what the other threads may do meanwhile, and what is where in the file and in memory |
 | `src/Unfold.antt` | The definitions that `refl` needs to see that a program links |
 | `build.py` | Makes an executable of a program, and signs it |
 | `compile.py` | Compiles Rattle crates |
@@ -160,6 +178,7 @@ macOS runs only signed files. `file`, in [`Program.antt`](src/Program.antt), lea
 | `test/executables.py` | Makes executables of random programs that also read, write, open files, look at their arguments and variables, and exit anywhere, and compares output and status with what they mean, on macOS and for some also on the Lean version of the model. It closes files, breaks a pipe, and fills the stack to its last byte and beyond |
 | `test/floats.py` | Compiles each of MIR's operations on floating-point numbers, 96 with both formats and all integer types, and compares it with what clang makes of the same in C, on 200,000 operands each |
 | `test/files.py` | Makes random calls on files with `front/src/Files.antt` and with `../apple/runtime/runtime.c`, and compares the answers, the errors and the files after |
+| `test/threads.py` | Runs the program with two threads, and one whose nine threads count in one place, 500 times each |
 | `test/rattle.py` | Compiles the 132 test programs of `../apple/tests.py` and compares output and status with what each should have. Takes about five minutes once the front end is done |
 
 The programs that run out of stack in the tests leave reports in macOS's Console. The tests need an arm64 Mac with Apple's command line tools, and AnTT built in `../../../antt`.

@@ -2,7 +2,7 @@
 
 -- A function that calls itself, and a proof about it by `Meaning`: 1 + 2 + … + n.
 
-pub mod Counter
+pub mod Handoff
 pub mod Echo
 pub mod Hello
 from Arm64.MacOS.Process use Event, Status

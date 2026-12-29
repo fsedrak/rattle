@@ -1,0 +1,464 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the code of a thread needs of the threads around it, for the operations that only such a program
+-- has: those on shared memory, waits, wakes, and the start of another thread.
+
+from Arm64.Decode use decode
+from Arm64.Encode use encode
+from Arm64.MacOS.Atomics use leaves
+from Arm64.MacOS.Calls use fill
+use Arm64.MacOS.Cells as Calls
+from Arm64.MacOS.Cells use answer_step, same_logs, shared_step, start_step
+from Arm64.MacOS.Process use Event, Status, returned, usable, withX18
+from Arm64.MacOS.Safe use append_nil
+from Arm64.MacOS.Share use Good, InCell
+from Arm64.MacOS.Threads use asksStart, made, startBytes, startState, startsWell
+from Arm64.MacOS.Views use
+    Allowed, Sees, allows_each, allows_more, on, read_more, sees_fill, step_leads, within_fill
+from Arm64.Machine use Machine, Result, Stop, step
+from Arm64.Prog use Exit
+from Arm64.Proofs.Memory use allows_of, perm_write
+from Arm64.Proofs.Run use CodeAt, step_code, wrote
+from Arm64.State use Addr, Memory, Regs, allows, put, read
+from Prim.Native.Nat use suc, ℕ, ◌*◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Machine use load
+from RattleArm64.Assembly use words
+from RattleArm64.Code use Code
+from RattleArm64.Functions use Function
+from RattleArm64.Launch use message_size
+from RattleArm64.Meaning use filled_at
+from RattleArm64.Proofs.Among use
+    cell_byte, code_in, covers, does_one, never_code, numbers, open_cell, perm_of, read_write,
+    settled, situation_of, write_where
+from RattleArm64.Proofs.Asking use number_of
+from RattleArm64.Proofs.Calls use has_filled
+from RattleArm64.Proofs.Launch use AskedAnswer, AskedStart, Fits_in, Newborn, Threaded
+from RattleArm64.Proofs.Memory use Has, address_number, read_load, write_stored
+from RattleArm64.Proofs.Others use Upto, all, upto_goes, upto_step
+from RattleArm64.Proofs.Scene use Goes, word_of
+from RattleArm64.Proofs.Sharing use Shares, left_of
+from RattleArm64.Rules use Laws, Rules, Situation, cells_of, left_in, world_among
+from RattleMini.Item use Places
+from X86.Init use BitVec, addBits, addNat, eqBits, eqNat, inl, inr, ◌#◌, ◌&&◌, ◌+◌, ◌==◌, ◌∈◌, ◌⊎◌
+from X86.Proofs.Basics use and_left, and_right
+use X86.Std.BitVec
+from X86.Std.BitVec use toNat, toNat_lt
+from X86.Std.List use length
+use X86.Std.Nat
+from native.Nat use mod-eq_of_lt
+from std.Bool use Bool, false, false≢true, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ap, ap₂, refl, subst, sym, ◌∙◌, ◌≡◌
+
+svc_there : (r : Regs) (v m : Memory)
+    → Sees v m
+    → step (on r v) ≡ Result.error (Stop.exit (Exit.svc (0x80 # 16)))
+    → step (on r m) ≡ Result.error (Stop.exit (Exit.svc (0x80 # 16)))
+unfolding Arm64.MacOS.Views.Leads Arm64.MacOS.Views.Ends
+svc_there r v m sees is =
+    (subst
+      (λ o.
+        Arm64.MacOS.Views.Leads v m o (step (on r m))
+          (Arm64.MacOS.Threads.ofInstr (on r m) (decode (read m r.pc 4))))
+      is (step_leads r v m sees)).0
+
+left_perm : (m : Memory) (a : Addr) (n : ℕ) (change : Option (BitVec (8 * n) → BitVec (8 * n)))
+    → (leaves m a n change).perm ≡ m.perm
+unfolding leaves
+left_perm m a n none = refl
+left_perm m a n (some f) = perm_write n m a (f (read m a n))
+
+left_bytes :
+    (m : Memory) (a : Addr) (n : ℕ) (change : Option (BitVec (8 * n) → BitVec (8 * n))) (b : Addr)
+    → ((leaves m a n change).byte b ≡ m.byte b) ⊎ ((k : ℕ) × (k < n) × (b ≡ a + k # 64))
+unfolding leaves
+left_bytes m a n none b = inl refl
+left_bytes m a n (some f) b = write_where n m a (f (read m a n)) b
+
+-- What an instruction leaves, in numbers
+left_numbers : (m : Memory) (address n : ℕ) (change : Option (BitVec (8 * n) → BitVec (8 * n)))
+    → address + n ≤ 2 ^ 64
+    → (b : ℕ) → b < 2 ^ 64
+    → numbers (leaves m (address # 64) n change) b
+      ≡ left_in address n (left_of change (read m (address # 64) n)) (numbers m) b
+unfolding leaves left_of
+left_numbers m address n none inside b small = refl
+left_numbers m address n (some f) inside b small =
+    write_stored n address b (toNat (f (read m (address # 64) n))) m (numbers m)
+      (f (read m (address # 64) n)) (sym (mod-eq_of_lt (toNat_lt (f (read m (address # 64) n)))))
+      inside small refl
+
+together : (a : Addr) (x y : ℕ) → a + x # 64 + y # 64 ≡ a + (x + y) # 64
+unfolding BitVec.add BitVec.ofNat BitVec.toNat
+together a x y = BitVec.ext _ _ omega
+
+nothing : (a : Addr) → a + 0 # 64 ≡ a
+unfolding BitVec.add BitVec.ofNat BitVec.toNat
+nothing a = BitVec.ext _ _ (omega (toNat_lt a))
+
+usable_there : (v m : Memory) (right : Arm64.State.Perm → Bool) (a : Addr) (n : ℕ)
+    → ((a : Addr) → right (v.perm a) ≡ true → right (m.perm a) ≡ true)
+    → usable v right a n ≡ true
+    → usable m right a n ≡ true
+unfolding usable
+usable_there v m right a n more h =
+    ap₂ (λ x y. x && y) (and_left _ _ h) (allows_more v m right more a n (and_right _ _ h))
+
+usable_allows : (m : Memory) (right : Arm64.State.Perm → Bool) (a : Addr) (n : ℕ)
+    → usable m right a n ≡ true
+    → allows m right a n ≡ true
+unfolding usable
+usable_allows m right a n h = and_right _ _ h
+
+usable_low : (m : Memory) (right : Arm64.State.Perm → Bool) (a : Addr) (n : ℕ)
+    → usable m right a n ≡ true
+    → toNat a + n ≤ 2 ^ 47
+unfolding usable
+usable_low m right a n h = Nat.le_of_ble _ _ (and_right _ _ (and_left _ _ h))
+
+-- A part of the message may be read too.
+inner : (m : Memory) (a : Addr) (off n : ℕ)
+    → allows m (λ p. p.read) a startBytes ≡ true
+    → off + n ≤ startBytes
+    → allows m (λ p. p.read) (a + off # 64) n ≡ true
+inner m a off n may inside =
+    allows_of m (λ p. p.read) (a + off # 64) n
+      λ k less.
+        ap (λ b. (m.perm b).read) (together a off k)
+        ∙ allows_each m (λ p. p.read) a startBytes may (off + k) omega
+
+mod _ (mine : ℕ → Bool) (rules : Rules) (laws : Laws mine rules) (task : BitVec 32) (first : Memory)
+    (owned : (a : ℕ) → mine a ≡ true → (a < 2 ^ 56) × (first.perm (a # 64) ≡ read_write))
+    (post : Status → List Event → Type 0) (entry : Addr) (code : Code)
+    (loaded : CodeAt first entry (words code)) where
+  abbrev perms_of : (me : ℕ) → List Event → Addr → Arm64.State.Perm
+  perms_of = perm_of mine rules laws task first owned
+
+  mod _ (starts : ℕ → ℕ) (park image : ℕ) (Fit : (function high : ℕ) → Type 0) where
+    -- That every thread does so many steps well, however it was started
+    abbrev pub Newcomers : ℕ → Type 0
+    Newcomers i =
+        (me function argument low high thread : ℕ) (r : Regs) (v : Memory)
+        → Newborn entry (starts function) park argument low high thread image r
+        → Fit function high
+        → rules.Begun me function argument low high thread (numbers v)
+        → v.perm ≡ perms_of me []
+        → CodeAt v entry (words code)
+        → Good (all mine rules laws task first owned post me) post i me [] r v
+
+  mod _ (me most k : ℕ) where
+    abbrev P : List Event → Machine → Type 0
+    P = Upto mine rules laws task first owned post me most k
+
+    abbrev S : Arm64.MacOS.Share.Sharing
+    S = all mine rules laws task first owned post me
+
+    abbrev Go : ℕ → ℕ → List Event → Regs → Memory → Type 0
+    Go i = Good S post i
+
+    does : {log : List Event} {s : Machine} (i : ℕ)
+        → i ≤ k
+        → i ≤ most
+        → Goes (P log) s
+        → Go i me log s.regs s.mem
+    does i small few goes = upto_goes mine rules laws task first owned post me goes i small few
+
+    -- Waits, wakes and other calls that only answer
+    pub answers_among : AskedAnswer task (λ _. rules.is_cell) P
+    unfolding returned Allowed Calls.answers Good
+    answers_among log s kind is_svc number cell rest = Goes.here (
+        upto_step mine rules laws task first owned post me λ i small few p logs trace here.
+          answer_step S post (Go i) me log s.regs s.mem p logs trace kind here
+            (svc_there s.regs s.mem p.mem here.sees is_svc) number
+            (λ waits. elim (cell waits) [
+              | inl own ↦
+                  inl λ j less. allows_each s.mem (λ p. p.read) (s.regs.x (1 # 5)) 4 own j less
+              | inr shared_ ↦ inr (shared_, refl)
+            ])
+            λ c x0 failed.
+              subst
+                (λ self. Go i me log (returned s c (Calls.answers kind self x0) failed).regs s.mem)
+                (sym here.task) (does i omega omega (rest c x0 failed)))
+
+    -- An operation on shared memory
+    pub shares_among : Shares (cells_of rules me) (perms_of me) entry code P
+    unfolding withX18 wrote Good
+    shares_among log s bytes i x address n change value loaded_ place found decodes perms has meets
+          under cell rest =
+        Goes.here (upto_step mine rules laws task first owned post me one)
+      where
+        a : Addr
+        a = address # 64
+
+        at : toNat a ≡ address
+        at = address_number address omega
+
+        cell' : rules.is_cell (toNat a) n
+        cell' = subst (λ b. rules.is_cell b n) (sym at) cell
+
+        in_cell : (m : Memory) (b : Addr)
+            → ((leaves m a n change).byte b ≡ m.byte b) ⊎ ((k : ℕ) × (k < n) × (b ≡ a + k # 64))
+            → ((leaves m a n change).byte b ≡ m.byte b) ⊎ InCell S b
+        in_cell m b (inl is) = inl is
+        in_cell m b (inr (k, less, is)) =
+            inr (record { cell = a; size = n; is = cell'; k = k; less = less; at = is })
+
+        fair : (it : Arm64.MacOS.Threads.Use)
+            → it ∈ [
+              record {
+                address = a;
+                bytes = n;
+                writes = Arm64.MacOS.Atomics.does_write change;
+                ordered = true;
+              },
+            ]
+            → Arm64.MacOS.Share.Fair S post s.mem it
+        fair it ◌∈◌.head = inr (cell', refl)
+        fair it (◌∈◌.tail there) = elim there [ ]
+
+        -- Code is in no cell.
+        code_stays : (m : Memory)
+            → ((b : Addr) → (first.perm b).exec ≡ true → m.byte b ≡ first.byte b)
+            → (b : Addr) → (first.perm b).exec ≡ true
+            → (leaves m a n change).byte b ≡ first.byte b
+        code_stays m same b is_code = go (left_bytes m a n change b)
+          where
+            go :
+                ((leaves m a n change).byte b ≡ m.byte b) ⊎ ((k : ℕ) × (k < n) × (b ≡ a + k # 64))
+                → (leaves m a n change).byte b ≡ first.byte b
+            go (inl is) = is ∙ same b is_code
+            go (inr (k, less, is)) = absurd (false≢true (
+                  sym (
+                    never_code mine rules laws task first owned b (
+                      ap (λ b. mine (toNat b)) is
+                      ∙ ap mine (cell_byte mine rules laws task first owned a n k cell' less)
+                      ∙ laws.cells_mine (toNat a) n k cell' less))
+                  ∙ is_code))
+
+        one : (j : ℕ) → suc j ≤ k → suc j ≤ most → Go (suc j) me log s.regs s.mem
+        one j small few p logs trace here =
+            let m = p.mem in
+            let m' = leaves m a n change in
+            let there =
+              code_in mine rules laws task first owned entry (words code) m loaded
+                (λ b. ap (λ f. (f b).exec) here.fine.0) here.fine.1 in
+            let old = read m a n in
+            let may = open_cell mine rules laws task first owned a n m here.fine.0 cell' in
+            let it : Situation rules me log bytes =
+              situation_of mine rules laws task first owned post me bytes here has in
+            let is_old : load n address (numbers m) ≡ toNat old =
+              sym (read_load n address m (numbers m) (λ _ _. refl) omega) in
+            let word = word_of code i x found in
+            let next = rest old (it, is_old) in
+            let left = left_of change old in
+            let log' = log ++ rules.notes address n (toNat old) left in
+            let now : Machine = record { regs = (wrote s (0 # 5) (value old)).regs; mem = m' } in
+            let view : Memory = record { byte = m'.byte; perm = perms_of me log' } in
+            let perms' : m'.perm ≡ first.perm = left_perm m a n change ∙ here.fine.0 in
+            let known : decode (read m s.regs.pc 4) ≡ some x =
+              ap (λ pc. decode (read m pc 4)) place
+              ∙ ap decode (there.words i (encode x) word)
+              ∙ decodes in
+            shared_step S post (Go j) me log s.regs s.mem p logs trace now here
+              (step_code (on s.regs m) entry (words code) i (encode x) x there place word decodes
+                ∙ meets.runs m may.0 may.1)
+              (λ it used. fair it (
+                subst (λ l. it ∈ l)
+                  (ap (Arm64.MacOS.Threads.ofInstr (on s.regs m)) known ∙ meets.uses m) used))
+              (record {
+                perms = left_perm m a n change;
+                bytes = λ b _. in_cell m b (left_bytes m a n change b);
+              })
+              λ x18. record {
+                did = rules.notes address n (toNat old) left;
+                view = view;
+                sees = covers mine rules laws task first owned me log' m' perms';
+                perms = refl;
+                fine = (perms', code_stays m here.fine.1,
+                    laws.quiet (next.0 it is_old) me here.inside (numbers m')
+                      λ b small _. left_numbers m address n change omega b small);
+                good = does j omega omega (
+                    next.1 log' (numbers m') (record { regs = (withX18 now x18).regs; mem = view })
+                      x18 refl (it, is_old, left_numbers m address n change omega) refl
+                      (code_in mine rules laws task first owned entry (words code) view loaded
+                        (λ _. refl) (code_stays m here.fine.1))
+                      refl λ _ _. refl);
+              }
+
+    -- The start of a thread
+    pub begins_among : (starts : ℕ → ℕ) (park image : ℕ) (Fit : (function high : ℕ) → Type 0)
+        → ((i : ℕ) → i < most → Newcomers starts park image Fit i)
+        → AskedStart task (cells_of rules me) (perms_of me) entry code starts park image Fit P
+    unfolding returned Good asksStart startsWell startState made fill allows
+    begins_among starts park image Fit newcomers log s bytes function argument low high thread
+          buffer is_svc number asks plain well reads writes size at_buffer newborn fit perms loaded_
+          has rest =
+        Goes.here (
+          upto_step mine rules laws task first owned post me λ i small few p logs trace here.
+            let m = p.mem in
+            let same : (off n : ℕ)
+                → off + n ≤ startBytes
+                → read m (a + off # 64) n ≡ read s.mem (a + off # 64) n =
+              λ off n inside. sym (
+                read_more s.mem m (λ p. p.read) here.sees.known (a + off # 64) n
+                  (inner s.mem a off n readable inside)) in
+            let can_write = usable_allows s.mem (λ p. p.write) a message_size writes in
+            start_step S post (Go i) me log s.regs s.mem p logs trace here
+              (svc_there s.regs s.mem m here.sees is_svc)
+              (record {
+                number = number;
+                asks = subst (λ self. asksStart self s ≡ true) (sym here.task) asks;
+                plain = plain;
+                starts =
+                    (λ j.
+                      same 24 8 omega j == 0x100000000 # 64
+                      && (same 32 8 omega j == 0x4400000006 # 64 && same 304 8 omega j == 0 # 64))
+                    ∙ well;
+                reads = usable_there s.mem m (λ p. p.read) a startBytes here.sees.reads reads;
+                writes =
+                    subst (λ n. usable m (λ p. p.write) a n ≡ true) (sym size)
+                      (usable_there s.mem m (λ p. p.write) a message_size here.sees.writes writes);
+                room = omega size;
+                own = subst (λ n. allows s.mem (λ p. p.write) a n ≡ true) (sym size) can_write;
+              })
+              λ t at_least at_most.
+                let got = t.choice.got in
+                let fits : length got ≤ message_size = omega (at_most, size) in
+                let mine_then : Memory = fill s.mem a got in
+                let then_ : Memory = fill m a got in
+                let sees_then : Sees mine_then then_ = sees_fill s.mem m a got here.sees in
+                let next = rest got t.choice t.failed at_least fits in
+                let made_same : made then_ a t.choice.answer ≡ made mine_then a t.choice.answer =
+                  ap (λ w. t.choice.answer == 0 # 64 && BitVec.getLsbD w 31)
+                    (sym (
+                      read_more mine_then then_ (λ p. p.read) sees_then.known a 4
+                        (subst (λ b. allows mine_then (λ p. p.read) b 4 ≡ true) (nothing a)
+                          (inner mine_then a 0 4 readable omega)))) in
+                let within = within_fill s.mem m a message_size got can_write fits in
+                let fine =
+                  settled mine rules laws task first owned here.fine me here.inside then_
+                    within.perms
+                    λ b not. within.others b (
+                      ap (λ f. (f b).write) (here.perms ∙ ap (perms_of me) (sym here.is_log))
+                      ∙ not) in
+                (λ not. record {
+                  did = [];
+                  view = mine_then;
+                  sees = sees_then;
+                  perms = here.perms ∙ ap (perms_of me) (sym (append_nil log));
+                  fine =
+                      subst (λ l. S.Fine p.count l trace then_)
+                        (sym (same_logs logs me log here.is_log)) fine;
+                  good =
+                      subst (λ l. Go i me l _ mine_then) (sym (append_nil log))
+                        (does i omega omega (next.0 (sym made_same ∙ not)));
+                },
+                  λ yes_.
+                    let (may, goes) = next.1 (sym made_same ∙ yes_) in
+                    let log' = log ++ rules.start_notes function argument low high thread in
+                    let later = filled_at buffer got bytes in
+                    let has_now : Has mine_then later =
+                      subst (λ b. Has (fill s.mem b got) later) (sym (number_of a buffer at_buffer))
+                        (has_filled s.mem bytes got buffer
+                          (omega (usable_low s.mem (λ p. p.write) a message_size writes, at_buffer,
+                            fits))
+                          has) in
+                    let it : Situation rules me log later = record {
+                      count = p.count;
+                      logs = logs;
+                      trace = trace;
+                      memory = numbers then_;
+                      inside = here.inside;
+                      is_log = here.is_log;
+                      fresh = here.fresh;
+                      fine = fine.2;
+                      seen = λ b little allowed.
+                          sym (has_now b little)
+                          ∙ ap toNat (
+                              sees_then.known (b # 64) (
+                                ap (λ f. (f (b # 64)).read) here.perms
+                                ∙ ap (rules.rights me log).may_read (address_number b little)
+                                ∙ allowed));
+                      are_bytes = λ b. toNat_lt (then_.byte (b # 64));
+                    } in
+                    let perms' : then_.perm ≡ first.perm = here.fine.0 in
+                    let covered = covers mine rules laws task first owned me log' then_ perms' in
+                    let view : Memory = record { byte = mine_then.byte; perm = perms_of me log' } in
+                    let same_state : startState m a t.v t.choice.x1
+                        ≡ startState s.mem a t.v t.choice.x1 =
+                      λ j. record {
+                        x =
+                            put (λ r. same (40 + 8 * toNat r) 8 (omega (toNat_lt r)) j) (18 # 5)
+                              t.choice.x1;
+                        v = t.v;
+                        pc = same 296 8 omega j;
+                        flags = record { n = false; z = false; c = false; v = false };
+                      } in
+                    let child : Memory = record { byte = then_.byte; perm = perms_of p.count [] } in
+                    (record {
+                      did = rules.start_notes function argument low high thread;
+                      view = view;
+                      sees = record {
+                        reads = covered.reads;
+                        writes = covered.writes;
+                        runs = covered.runs;
+                        known = λ b allowed. sees_then.known b (
+                            ap (λ f. (f b).read) here.perms
+                            ∙ laws.starting me log function argument low high thread (toNat b)
+                                allowed);
+                        code = λ b allowed.
+                            sees_then.code b (ap (λ f. (f b).exec) here.perms ∙ allowed);
+                      };
+                      perms = refl;
+                      fine = (perms', fine.1, (may it).0);
+                      good = does i omega omega (
+                          goes view refl refl (
+                            code_in mine rules laws task first owned entry (words code) view loaded
+                              (λ _. refl)
+                              λ b is_code.
+                                sees_then.code b (ap (λ f. (f b).exec) here.perms ∙ is_code)
+                                ∙ fine.1 b is_code));
+                    },
+                      record {
+                        view = child;
+                        sees = covers mine rules laws task first owned p.count [] then_ perms';
+                        perms = refl;
+                        good =
+                            newcomers i omega p.count function argument low high thread
+                              (startState m a t.v t.choice.x1) child
+                              (subst
+                                (Newborn entry (starts function) park argument low high thread
+                                  image)
+                                (sym same_state) (newborn t.v t.choice.x1))
+                              fit (may it).1 refl
+                              (code_in mine rules laws task first owned entry (words code) child
+                                loaded (λ _. refl) fine.1);
+                      })))
+      where
+        a : Addr
+        a = s.regs.x (0 # 5)
+
+        readable : allows s.mem (λ p. p.read) a startBytes ≡ true
+        readable = usable_allows s.mem (λ p. p.read) a startBytes reads
+
+  -- All that such a thread needs
+  pub threaded_among :
+      (functions : List Function) (places : Places) (starts : ℕ → ℕ)
+      (park image me limit thread most : ℕ)
+      → let world = world_among rules functions places image me limit thread in
+        ((i : ℕ) → i < most → Newcomers starts park image (Fits_in world) i)
+        → Threaded world starts park entry code
+            (perms_of me)
+            (Upto mine rules laws task first owned post me most)
+  threaded_among functions places starts park image me limit thread most newcomers = record {
+    task = task;
+    enough = λ log s. upto_step mine rules laws task first owned post me λ i small. absurd omega;
+    weaker = λ n log s it j small few. it j omega few;
+    later = λ n log s t first_ rest.
+        upto_step mine rules laws task first owned post me λ i small few.
+          does_one mine rules laws task first owned post me first_
+            λ v. upto_goes mine rules laws task first owned post me (rest v) i omega omega;
+    answers = λ n. answers_among me most n;
+    begins = λ n. begins_among me most n starts park image _ newcomers;
+  }

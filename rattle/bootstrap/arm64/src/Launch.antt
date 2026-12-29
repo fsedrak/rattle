@@ -1,0 +1,116 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The code that starts a thread, and the code where a thread waits forever once its function has returned.
+--
+-- macOS has no call of its own that starts a thread at an address. A program sends a message to itself
+-- instead, `thread_create_running`, which has the registers of the new thread in it:
+--
+--   X0        the argument
+--   X26       the lowest address that the thread's stack may use
+--   X27, X28  the executable's first byte, and the thread's own data
+--   X29       0
+--   X30       where it waits once its function returns
+--   SP, PC    the top of its stack, and its function
+
+from Arm64.Instr.Instr use moveWide, svc
+from Prim.Native.Nat use ℕ, ◌-◌, ◌^◌
+from Rattle.assembler.specs.Instructions use Bits32, Bits64
+from RattleArm64.Code use
+    Code, add_number, binary_code, image_register, jump_back, limit_register, load_code, part,
+    put_number, store_code, zero_code
+from RattleMini.Words use Binary
+from X86.Init use ◌#◌
+from std.List use List, [], ◌++◌, ◌∷◌
+
+-- ---- Straight code
+
+-- Registers are below 16, but for `copy`, which may copy the image's register too.
+pub data Move : Type 0 where
+  number : (d n : ℕ) → Move
+  -- A number below 2^32, in two instructions whatever it is
+  wide : (d n : ℕ) → Move
+  copy : (d from : ℕ) → Move
+  -- `d = d op (d + 1)`
+  both : Binary → (d : ℕ) → Move
+  -- To and from the message, whose address is in X8: 8 bytes after `8 * offset`, and 4 after `4 * offset`
+  save : (from offset : ℕ) → Move
+  fetch : (d offset : ℕ) → Move
+
+abbrev pub message_register : ℕ
+message_register = 8
+
+abbrev pub wide_code : (d n : ℕ) → Code
+wide_code d n = [ moveWide (1 # 1) (2 # 2) (0 # 2) (part 0 n # 16) (d # 5),
+    moveWide (1 # 1) (3 # 2) (1 # 2) (part 1 n # 16) (d # 5) ]
+
+unfoldable pub move_code : Move → Code
+move_code (Move.number d n) = put_number d n
+move_code (Move.wide d n) = wide_code d n
+move_code (Move.copy d from) = [ add_number d from 0 ]
+move_code (Move.both op d) = binary_code op d
+move_code (Move.save from offset) = [ store_code Bits64 from message_register offset ]
+move_code (Move.fetch d offset) = [ load_code Bits32 d message_register offset ]
+
+unfoldable pub moves_code : List Move → Code
+moves_code [] = []
+moves_code (first ∷ rest) = move_code first ++ moves_code rest
+
+-- ---- Starting a thread
+
+-- Mach's calls have negative numbers.
+abbrev pub trap : (which : ℕ) → Move
+trap which = Move.number 16 (2 ^ 64 - which)
+
+-- The size of the message that macOS answers with, at most
+abbrev pub message_size : ℕ
+message_size = 512
+
+-- X0 to X4 have the argument, the lowest address of the stack, its top, the thread's own data, and where
+-- the message may be. `function` and `park` are how far those two are after the executable's first byte.
+unfoldable pub fills_message : (function park : ℕ) → List Move
+fills_message function park = [ Move.copy 8 4, Move.save 0 5, Move.save 1 31,
+    Move.copy 5 image_register, Move.save 5 32, Move.save 3 33, Move.save 2 36, Move.number 5 0,
+    Move.save 5 34, Move.save 5 38, Move.number 5 0x100000000, Move.save 5 3,
+    Move.number 5 0x4400000006, Move.save 5 4, Move.wide 5 function, Move.copy 6 image_register,
+    Move.both Binary.add 5, Move.save 5 37, Move.wide 5 park, Move.copy 6 image_register,
+    Move.both Binary.add 5, Move.save 5 35, trap 28 ]
+
+-- X0 is the process's own name.
+unfoldable pub takes_task : List Move
+takes_task = [ Move.copy 9 0, Move.copy 11 0, trap 50 ]
+
+-- X0 is where the answer will come.
+unfoldable pub sends_message : List Move
+sends_message = [ Move.number 1 32, Move.both Binary.shift_left 0, Move.copy 5 0, Move.copy 10 0,
+    Move.both Binary.add 9, Move.copy 3 9, Move.copy 0 8, Move.number 1 0x200000003,
+    Move.number 2 0x13800001513, Move.number 4 0xD5400000000, Move.number 6 message_size,
+    Move.number 7 0, trap 47 ]
+
+-- There is a new thread if X0 is 0 and the answer's first word has the highest bit set. The answer then has
+-- a name for the thread, which nobody will use.
+unfoldable pub reads_answer : List Move
+reads_answer = [ Move.fetch 12 0, Move.number 13 31, Move.both Binary.shift_right 12,
+    Move.number 1 0, Move.both Binary.is_equal 0, Move.copy 1 12, Move.both Binary.multiply 0,
+    Move.copy 12 0, Move.fetch 1 7, Move.copy 2 12, Move.both Binary.multiply 1, Move.copy 0 11,
+    trap 18 ]
+
+-- X0 becomes 1 if there is a new thread, and 0 if not.
+unfoldable pub launch_code : (function park : ℕ) → Code
+launch_code function park =
+    moves_code (fills_message function park)
+    ++ (svc (0x80 # 16)
+        ∷ (moves_code takes_task
+            ++ (svc (0x80 # 16)
+                ∷ (moves_code sends_message
+                    ++ (svc (0x80 # 16)
+                        ∷ (moves_code reads_answer
+                            ++ (svc (0x80 # 16) ∷ moves_code [ Move.copy 0 12 ])))))))
+
+-- ---- Where a thread stays
+
+-- It waits for the lowest word of its own stack to change, which nobody changes. macOS may wake it all the
+-- same, and then it waits again.
+unfoldable pub park_code : Code
+park_code = [ zero_code 2, store_code Bits64 2 limit_register 0,
+    moveWide (1 # 1) (2 # 2) (0 # 2) (1 # 16) (0 # 5), add_number 1 limit_register 0, zero_code 3,
+    moveWide (1 # 1) (2 # 2) (0 # 2) (515 # 16) (16 # 5), svc (0x80 # 16), jump_back 7 ]

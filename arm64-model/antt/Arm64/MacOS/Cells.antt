@@ -72,7 +72,11 @@ unfoldable pub answers : Answers → (self : BitVec 32) (x0 : BitVec 64) → Bit
 answers Answers.task self x0 = Bits.zext 64 self
 answers _ self x0 = x0
 
--- What it uses, if the word is `it`
+-- The word that `ulock_wait` looks at
+abbrev pub waits_for : Addr → Use
+waits_for a = record { address = a; bytes = 4; writes = false; ordered = true }
+
+-- What a call uses, if the word is `it`
 unfoldable waits : Answers → Use → List Use
 waits Answers.wait it = [ it ]
 waits _ it = []
@@ -171,6 +175,7 @@ mod _ (S : Sharing) (post : Status → List Event → Type 0)
             regs = (withX18 s t.choice.x18).regs;
             view = it.view;
             running = refl;
+            task = refl;
             mine =
                 ap (λ i. put p.regs i (some (withX18 s t.choice.x18).regs) me) same
                 ∙ put_same p.regs me (some (withX18 s t.choice.x18).regs);
@@ -198,7 +203,7 @@ mod _ (S : Sharing) (post : Status → List Event → Type 0)
       → Here S post me log r v p logs trace
       → step (on r p.mem) ≡ Result.error (Stop.exit (Exit.svc (0x80 # 16)))
       → r.x (16 # 5) ≡ number kind
-      → (kind ≡ Answers.wait → S.Cell (r.x (1 # 5)) 4)
+      → (kind ≡ Answers.wait → Fair S post v (waits_for (r.x (1 # 5))))
       → ((c : Choice) (x0 : BitVec 64) (failed : Bool)
           → Go me log (returned (on r p.mem) c (answers kind p.task x0) failed).regs v)
       → Step S post Go me log r v p logs trace
@@ -228,7 +233,7 @@ mod _ (S : Sharing) (post : Status → List Event → Type 0)
           ⊎ ((x.1.status ≢ Status.running) × post x.1.status (trace ++ x.0))
 
       cell_use : Use
-      cell_use = record { address = r.x (1 # 5); bytes = 4; writes = false; ordered = true }
+      cell_use = waits_for (r.x (1 # 5))
 
       uses_are : (kind : Answers)
           → r.x (16 # 5) ≡ number kind
@@ -288,10 +293,10 @@ mod _ (S : Sharing) (post : Status → List Event → Type 0)
               (call_answers p t (on r p.mem) kind is_number)
 
       uses_of : (kind : Answers)
-          → (kind ≡ Answers.wait → S.Cell (r.x (1 # 5)) 4)
+          → (kind ≡ Answers.wait → Fair S post v (waits_for (r.x (1 # 5))))
           → (it : Use) → it ∈ waits kind cell_use
           → Fair S post v it
-      uses_of Answers.wait is_cell it ◌∈◌.head = inr (is_cell refl, refl)
+      uses_of Answers.wait is_cell it ◌∈◌.head = is_cell refl
       uses_of Answers.wait is_cell it (◌∈◌.tail there) = elim there [ ]
       uses_of Answers.task is_cell it there = elim there [ ]
       uses_of Answers.reply is_cell it there = elim there [ ]
@@ -312,6 +317,7 @@ mod _ (S : Sharing) (post : Status → List Event → Type 0)
         regs = (returned (on r p.mem) t.choice (answers kind p.task t.choice.answer) t.failed).regs;
         view = v;
         running = here.running;
+        task = refl;
         mine =
             ap (λ i. put p.regs i (some (after_regs t)) me) same
             ∙ put_same p.regs me (some (after_regs t));
@@ -563,6 +569,7 @@ mod _ (S : Sharing) (post : Status → List Event → Type 0)
                 regs = after_regs t;
                 view = now.view;
                 running = here.running;
+                task = refl;
                 mine =
                     ap (λ i. put p.regs i (some (after_regs t)) me) same
                     ∙ put_same p.regs me (some (after_regs t));
@@ -590,6 +597,7 @@ mod _ (S : Sharing) (post : Status → List Event → Type 0)
                 regs = after_regs t;
                 view = now.view;
                 running = here.running;
+                task = refl;
                 mine =
                     put_else old p.count me new not_new
                     ∙ ap (λ i. put p.regs i (some (after_regs t)) me) same

@@ -1,0 +1,851 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The calls for threads: waiting, waking, and starting one.
+
+from Arm64.Instr.Instr use svc
+from Arm64.MacOS.Calls use fill
+use Arm64.MacOS.Cells as Calls
+from Arm64.MacOS.Cells use Answers
+from Arm64.MacOS.Process use Choice, Event, returned, usable, withX18
+from Arm64.MacOS.Threads use asksStart, made, messageCall, startBytes, startState, startsWell
+from Arm64.Machine use Machine, Result, Stop, step
+from Arm64.Prog use Exit
+from Arm64.Proofs.Memory use read_congr, toNat_slice
+from Arm64.Proofs.Run use CodeAt, run_movz, toNat_wordAt, wordAt, wordAt_next
+from Arm64.State use Addr, Memory, Perm, Regs, allows, put, read
+from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌*◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Machine use bit, load, wrap
+from RattleArm64.Assembly use both, words
+from RattleArm64.Code use Code
+from RattleArm64.Functions use Function, ask_code
+from RattleArm64.Launch use
+    Move, fills_message, launch_code, message_size, move_code, moves_code, reads_answer,
+    sends_message, takes_task
+from RattleArm64.Meaning use Bytes, Cells, World, filled_at
+from RattleArm64.Proofs.Asking use answer_there, number_of, others_stay, run_svc
+from RattleArm64.Proofs.Calls use filled_apart, stands_filled, usable_is
+from RattleArm64.Proofs.Instructions use run_negate_unless
+from RattleArm64.Proofs.Memory use Has, address_number, next_address, read_load
+from RattleArm64.Proofs.Operators use is_single
+from RattleArm64.Proofs.Scene use
+    Goes, Lies, Setting, Stands, bare, differs, length-append, lies_at, lies_first, lies_head,
+    lies_second, lies_tail, put_differs, put_register, put_same, register, stands_at, stands_on,
+    step_bare
+from RattleArm64.Proofs.Stores use words_length
+from RattleArm64.Proofs.Straight use
+    Holds, Saved, Values, all_inside, all_saved, all_values, are_good, find_saved, found_saved,
+    is_good, runs_copy, runs_moves, saved_after, saved_apart, set, values_after, with_saved
+from RattleMiniProof.Machine.Meaning use AllIn, Rights
+use X86.Base.Bits
+from X86.Init use BitVec, addBits, addNat, eqBits, eqNat, inl, inr, ◌#◌, ◌&&◌, ◌+◌, ◌==◌, ◌⊎◌
+from X86.Proofs.Basics use beq_false_of_ne, beq_self
+use X86.Std.BitVec
+from X86.Std.BitVec use toNat, toNat_lt
+from X86.Std.List use get?, length
+from native.Bool use eqb
+from native.Decide use ℕ_discrete
+from std.Bool use Bool, cond, false, false≢true, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use ◌≢◌
+from std.Option use some
+from std.Path use ap, ap₂, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- What the process has to say about them
+
+-- The calls that only answer. `task` is the process's own name.
+abbrev pub AskedAnswer :
+    (task : BitVec 32) (is_cell : List Event → (address size : ℕ) → Type 0)
+    (P : List Event → Machine → Type 0)
+    → Type 0
+AskedAnswer task is_cell P =
+    (out : List Event) (s : Machine) (kind : Answers)
+    → step s ≡ Result.error (Stop.exit (Exit.svc (0x80 # 16)))
+    → s.regs.x (16 # 5) ≡ Calls.number kind
+    → (kind ≡ Answers.wait
+        → (allows s.mem (λ p. p.read) (s.regs.x (1 # 5)) 4 ≡ true) ⊎ is_cell out (register s 1) 4)
+    → ((c : Choice) (x0 : BitVec 64) (failed : Bool)
+        → Goes (P out) (returned s c (Calls.answers kind task x0) failed))
+    → Goes (P out) s
+
+-- How a thread begins
+pub record Newborn (entry : Addr) (from park argument low high thread image : ℕ) (r : Regs)
+    : Type 0 where
+  pub place : r.pc ≡ wordAt entry from
+  pub argument_is : toNat (r.x (0 # 5)) ≡ argument
+  pub low_is : toNat (r.x (26 # 5)) ≡ low
+  pub image_is : toNat (r.x (27 # 5)) ≡ image
+  pub thread_is : toNat (r.x (28 # 5)) ≡ thread
+  pub pointer_is : toNat (r.x (29 # 5)) ≡ 0
+  pub link_is : toNat (r.x (30 # 5)) ≡ toNat (wordAt entry park)
+  pub stack_is : toNat (r.x (31 # 5)) ≡ high
+
+-- The message that starts one. macOS puts `got` where the message was.
+abbrev pub AskedStart :
+    (task : BitVec 32) (cells : Cells) (perm : List Event → Addr → Perm) (entry : Addr)
+    (code : Code) (starts : ℕ → ℕ) (park image : ℕ) (Fit : (function high : ℕ) → Type 0)
+    (P : List Event → Machine → Type 0)
+    → Type 0
+AskedStart task cells perm entry code starts park image Fit P =
+    (out : List Event) (s : Machine) (bytes : Bytes) (function argument low high thread buffer : ℕ)
+    → step s ≡ Result.error (Stop.exit (Exit.svc (0x80 # 16)))
+    → s.regs.x (16 # 5) ≡ messageCall
+    → asksStart task s ≡ true
+    → (Bits.slice (s.regs.x (6 # 5)) 32 32 == 0 # 32) ≡ true
+    → startsWell s.mem (s.regs.x (0 # 5)) ≡ true
+    → usable s.mem (λ p. p.read) (s.regs.x (0 # 5)) startBytes ≡ true
+    → usable s.mem (λ p. p.write) (s.regs.x (0 # 5)) message_size ≡ true
+    → toNat (Bits.zext 32 (s.regs.x (6 # 5))) ≡ message_size
+    → register s 0 ≡ buffer
+    → ((v : BitVec 5 → BitVec 128) (x18 : BitVec 64)
+        → Newborn entry (starts function) park argument low high thread image
+            (startState s.mem (s.regs.x (0 # 5)) v x18))
+    → Fit function high
+    → s.mem.perm ≡ perm out
+    → CodeAt s.mem entry (words code)
+    → Has s.mem bytes
+    → ((got : List (BitVec 8)) (c : Choice) (failed : Bool)
+        → 4 ≤ length got
+        → length got ≤ message_size
+        → let m = fill s.mem (s.regs.x (0 # 5)) got in
+          let out' = out ++ cells.start_notes function argument low high thread in
+          (made m (s.regs.x (0 # 5)) c.answer ≡ false
+            → Goes (P out) (returned (record s { mem = m }) c c.answer failed))
+          × (made m (s.regs.x (0 # 5)) c.answer ≡ true
+              → cells.may_start out (filled_at buffer got bytes) function argument low high thread
+                × ((m' : Memory)
+                    → m'.byte ≡ m.byte
+                    → m'.perm ≡ perm out'
+                    → CodeAt m' entry (words code)
+                    → Goes (P out') (returned (record s { mem = m' }) c c.answer failed))))
+    → Goes (P out) s
+
+-- A function that a thread can start with, where the stack's top is `high`
+abbrev pub Fits_in : World → (function high : ℕ) → Type 0
+Fits_in world function high =
+    (f : Function) × (get? world.functions function ≡ some f) × (f.parameters ≤ 1) × (high % 16 ≡ 0)
+
+-- What must be so of a program with several threads. `P n` says that all goes well for `n` steps, since such
+-- a program need not end.
+pub record Threaded (world : World) (starts : ℕ → ℕ) (park : ℕ) (entry : Addr) (code : Code)
+    (perm : List Event → Addr → Perm) (P : ℕ → List Event → Machine → Type 0) : Type 0 where
+  pub task : BitVec 32
+  pub enough : (out : List Event) (s : Machine) → P 0 out s
+  pub weaker : (n : ℕ) (out : List Event) (s : Machine) → P (suc n) out s → P n out s
+  pub later : (n : ℕ) (out : List Event) (s t : Machine)
+      → step s ≡ Result.ok t
+      → ((v : BitVec 64) → Goes (P n out) (withX18 t v))
+      → P (suc n) out s
+  pub answers : (n : ℕ) → AskedAnswer task world.cells.is_cell (P n)
+  pub begins : (n : ℕ)
+      → AskedStart task world.cells perm entry code starts park world.image (Fits_in world) (P n)
+
+-- ---- Bits
+
+same_bits : {n : ℕ} (x k : BitVec n) → toNat x ≡ toNat k → (x == k) ≡ true
+same_bits x k is = ap (◌== k) (BitVec.ext x k is) ∙ beq_self k
+
+number_bits : (x : BitVec 64) (n : ℕ) → n < 2 ^ 64 → toNat x ≡ n → (x == n # 64) ≡ true
+number_bits x n small is = same_bits x (n # 64) (is ∙ sym (address_number n small))
+
+all_true : {a b : Bool} → a ≡ true → b ≡ true → (a && b) ≡ true
+all_true {b = b} h l = ap (◌&& b) h ∙ l
+
+highest : (word : BitVec 32) → BitVec.getLsbD word 31 ≡ eqb (toNat word / 2 ^ 31) 1
+unfolding BitVec.getLsbD toNat BitVec.◌>>>◌ BitVec.ofNat
+highest word = go (toNat word) (toNat_lt word)
+  where
+    go : (n : ℕ) → n < 2 ^ 32 → (n / 2 ^ 31 % 2 ^ 32 % 2 == 1) ≡ eqb (n / 2 ^ 31) 1
+    go n small = grind
+
+pub widened : (n : ℕ) → n < 2 ^ 16 → toNat (Bits.zext 64 (n # 16)) ≡ n
+unfolding Bits.zext BitVec.setWidth BitVec.ofNat BitVec.toNat
+widened n small = omega small
+
+-- ---- After a call
+
+-- X0 has the answer, X1 has something, and code uses no other register that a call changes.
+after_call : (t : Machine) (c : Choice) (x0 : BitVec 64) (failed : Bool) (regs : Values)
+    → Holds regs t
+    → Holds (set 0 (toNat x0) (set 1 (toNat c.x1) regs)) (returned t c x0 failed)
+unfolding returned
+after_call t c x0 failed regs holds q small = elim (ℕ_discrete q 0) [
+  | yes zero_ ↦
+      ap (λ q. register (returned t c x0 failed) q) zero_
+      ∙ ap toNat (answer_there t c x0 failed)
+      ∙ first q zero_
+  | no more ↦ elim (ℕ_discrete q 1) [
+    | yes one ↦
+        ap (λ q. register (returned t c x0 failed) q) one
+        ∙ ap toNat (
+            put_differs (put (put t.regs.x (0 # 5) x0) (1 # 5) c.x1) (18 # 5) (1 # 5) c.x18
+              (differs 1 18 omega omega omega)
+            ∙ put_same (put t.regs.x (0 # 5) x0) (1 # 5) c.x1)
+        ∙ second q one
+    | no two ↦
+        ap toNat (
+          put_differs (put (put t.regs.x (0 # 5) x0) (1 # 5) c.x1) (18 # 5) (q # 5) c.x18
+            (differs q 18 omega omega omega)
+          ∙ put_differs (put t.regs.x (0 # 5) x0) (1 # 5) (q # 5) c.x1 (differs q 1 omega omega two)
+          ∙ put_differs t.regs.x (0 # 5) (q # 5) x0 (differs q 0 omega omega more))
+        ∙ holds q small
+        ∙ third q more two
+  ]
+]
+  where
+    first : (q : ℕ) → q ≡ 0 → toNat x0 ≡ set 0 (toNat x0) (set 1 (toNat c.x1) regs) q
+    first q h = grind
+
+    second : (q : ℕ) → q ≡ 1 → toNat c.x1 ≡ set 0 (toNat x0) (set 1 (toNat c.x1) regs) q
+    second q h = grind
+
+    third : (q : ℕ) → q ≢ 0 → q ≢ 1 → regs q ≡ set 0 (toNat x0) (set 1 (toNat c.x1) regs) q
+    third q h h' = grind
+
+-- One that only answers
+mod _ {task : BitVec 32} {is_cell : List Event → (address size : ℕ) → Type 0}
+    {P : List Event → Machine → Type 0} (asked : AskedAnswer task is_cell P) (at : Setting) where
+  pub runs_answer :
+      (kind : Answers) (regs : Values) {out : List Event} {i : ℕ} {bytes : Bytes} {s : Machine}
+      → Stands at i bytes s
+      → Holds regs s
+      → get? at.code i ≡ some (svc (0x80 # 16))
+      → regs 16 ≡ toNat (Calls.number kind)
+      → (kind ≡ Answers.wait
+          → (allows s.mem (λ p. p.read) (s.regs.x (1 # 5)) 4 ≡ true) ⊎ is_cell out (register s 1) 4)
+      → ((x0 : BitVec 64) (x1 : ℕ) (t : Machine)
+          → Stands at (suc i) bytes t
+          → Holds (set 0 (toNat (Calls.answers kind task x0)) (set 1 x1 regs)) t
+          → Goes (P out) t)
+      → Goes (P out) s
+  unfolding returned
+  runs_answer kind regs {out} {i} {bytes} {s} it holds found is cell rest =
+      asked out s kind (step_bare at (bare at it) found ∙ run_svc s)
+        (BitVec.ext _ _ (holds 16 omega ∙ is)) cell
+        λ c x0 failed.
+          let answer = Calls.answers kind task x0 in
+          let r = returned s c answer failed in
+          rest x0 (toNat c.x1) r
+            (stands_on at (suc i) r.regs it (wordAt_next at.entry i s.regs.pc it.place)
+              (others_stay s c answer failed))
+            (after_call s c answer failed regs holds)
+
+  -- The same as a statement asks for it, with the answer in X0 then
+  pub runs_asked : (kind : Answers) (n : ℕ) {out : List Event} {i : ℕ} {bytes : Bytes} {s : Machine}
+      → n < 2 ^ 16
+      → toNat (Calls.number kind) ≡ n
+      → Stands at i bytes s
+      → Lies at.code i (ask_code n)
+      → (kind ≡ Answers.wait → is_cell out (register s 1) 4)
+      → ((answer : ℕ) (t : Machine)
+          → answer < 2 ^ 64
+          → Stands at (i + 3) bytes t
+          → register t 0 ≡ answer
+          → Goes (P out) t)
+      → Goes (P out) s
+  unfolding ask_code
+  runs_asked kind n {out} {i} {bytes} {s} small is it lies cell rest =
+      let nonzero = differs 0 31 omega omega omega in
+      put_register at 16 omega it (lies_head lies)
+        (run_movz s (n # 16) (16 # 5) (differs 16 31 omega omega omega))
+        λ t it1 number same.
+          let l2 = lies_tail lies in
+          runs_answer kind (register t) it1 (λ q _. refl) (lies_head l2)
+            (number ∙ widened n small ∙ sym is)
+            (λ waits. inr (subst (λ a. is_cell out a 4) (sym (same 1 omega omega)) (cell waits)))
+            λ x0 x1 r it2 _.
+              put_register at 0 omega it2 (lies_head (lies_tail l2))
+                (run_negate_unless r (3 # 4) (0 # 5) (0 # 5) (0 # 5) nonzero nonzero nonzero)
+                λ u it3 value _.
+                  rest (register u 0) u (toNat_lt (u.regs.x (0 # 5))) (stands_at at omega it3) refl
+
+-- ---- The message
+
+-- What X0 to X4 are at first
+abbrev given_five : (argument low high thread buffer : ℕ) → Values → Values
+given_five argument low high thread buffer regs q = cond (eqb q 0) argument (
+    cond (eqb q 1) low
+      (cond (eqb q 2) high (cond (eqb q 3) thread (cond (eqb q 4) buffer (regs q)))))
+
+five : (argument low high thread buffer : ℕ) (s : Machine)
+    → register s 0 ≡ argument
+    → register s 1 ≡ low
+    → register s 2 ≡ high
+    → register s 3 ≡ thread
+    → register s 4 ≡ buffer
+    → Holds (given_five argument low high thread buffer (register s)) s
+five argument low high thread buffer s h0 h1 h2 h3 h4 q small = elim (ℕ_discrete q 0) [
+  | yes is ↦ ap (register s) is ∙ h0 ∙ grind is
+  | no n0 ↦ elim (ℕ_discrete q 1) [
+    | yes is ↦ ap (register s) is ∙ h1 ∙ grind is
+    | no n1 ↦ elim (ℕ_discrete q 2) [
+      | yes is ↦ ap (register s) is ∙ h2 ∙ grind is
+      | no n2 ↦ elim (ℕ_discrete q 3) [
+        | yes is ↦ ap (register s) is ∙ h3 ∙ grind is
+        | no n3 ↦ elim (ℕ_discrete q 4) [
+          | yes is ↦ ap (register s) is ∙ h4 ∙ grind is
+          | no n4 ↦ grind (n0, n1, n2, n3, n4)
+        ]
+      ]
+    ]
+  ]
+]
+
+-- What is in the message in the end
+abbrev the_message : (argument low high thread image from park : ℕ) → Saved
+the_message argument low high thread image from park = [
+  (35, wrap (park % 2 ^ 32 + image)),
+  (37, wrap (from % 2 ^ 32 + image)),
+  (4, 0x4400000006),
+  (3, 0x100000000),
+  (38, 0),
+  (34, 0),
+  (36, high),
+  (33, thread),
+  (32, image),
+  (31, low),
+  (5, argument),
+]
+
+abbrev tail : List Move → List Move
+tail [] = []
+tail (_ ∷ rest) = rest
+
+mod _ (image message : ℕ) (bytes : Bytes) (argument low high thread from park : ℕ)
+    (regs : Values) where
+  abbrev first_regs : Values
+  first_regs =
+      all_values image message bytes (tail (fills_message from park))
+        (set 8 message (given_five argument low high thread message regs))
+
+  saved_so :
+      all_saved image message bytes
+        (tail (fills_message from park))
+        (set 8 message (given_five argument low high thread message regs))
+        []
+      ≡ the_message argument low high thread image from park
+  unfolding all_saved fills_message saved_after values_after
+  saved_so = refl
+
+-- What a word of the message is
+mod _ (m : Memory) (message : ℕ) (bytes : Bytes) (saved : Saved)
+    (has : Has m (with_saved message saved bytes)) (low : message + 512 ≤ 2 ^ 47) where
+  word_at : (o v : ℕ)
+      → o < 64
+      → find_saved o saved ≡ some v
+      → v < 2 ^ 64
+      → toNat (read m (message # 64 + (8 * o) # 64) 8) ≡ v
+  word_at o v less found small =
+      ap (λ a. toNat (read m a 8)) (next_address message (8 * o))
+      ∙ read_load 8 (message + 8 * o) m _ has omega
+      ∙ found_saved message bytes o v saved found small
+
+-- The address of an instruction, from the executable's first byte
+instruction : (entry : Addr) (image i n k : ℕ)
+    → toNat entry + 4 * n ≤ 2 ^ 56
+    → i < n
+    → n < 2 ^ 26
+    → image + 4096 ≡ toNat entry
+    → k ≡ 4096 + 4 * i
+    → wrap (k % 2 ^ 32 + image) ≡ toNat (wordAt entry i)
+instruction entry image i n k low less few is k_is =
+    omega (toNat_wordAt entry i n low less, low, less, few, is, k_is)
+
+mod _ (m : Memory) (buffer : ℕ) (bytes : Bytes) (entry : Addr)
+    (argument low high thread image from park pc link : ℕ)
+    (has : Has m (with_saved buffer (the_message argument low high thread image from park) bytes))
+    (under : buffer + 512 ≤ 2 ^ 47) where
+  starts_well : startsWell m (buffer # 64) ≡ true
+  unfolding startsWell find_saved
+  starts_well =
+      let at = word_at m buffer bytes _ has under in
+      all_true (number_bits _ 0x100000000 omega (at 3 _ omega refl omega)) (
+        all_true (number_bits _ 0x4400000006 omega (at 4 _ omega refl omega))
+          (number_bits _ 0 omega (at 38 _ omega refl omega)))
+
+  newborn : (function parked : ℕ) (v : BitVec 5 → BitVec 128) (x18 : BitVec 64)
+      → argument < 2 ^ 64
+      → low < 2 ^ 64
+      → high < 2 ^ 64
+      → thread < 2 ^ 64
+      → image < 2 ^ 64
+      → wrap (from % 2 ^ 32 + image) ≡ toNat (wordAt entry function)
+      → wrap (park % 2 ^ 32 + image) ≡ toNat (wordAt entry parked)
+      → Newborn entry function parked argument low high thread image
+          (startState m (buffer # 64) v x18)
+  unfolding startState find_saved toNat BitVec.ofNat
+  newborn function parked v x18 a l h t i f p =
+      let at = word_at m buffer bytes _ has under in
+      let other = λ (q : ℕ) (small : q < 32) (not : q ≢ 18). ap toNat (
+        put_differs (λ r. read m (buffer # 64 + (40 + 8 * toNat r) # 64) 8) (18 # 5) (q # 5) x18
+          (differs q 18 small omega not)) in
+      record {
+        place = BitVec.ext _ _ (at 37 _ omega refl omega ∙ f);
+        argument_is = other 0 omega omega ∙ at 5 _ omega refl a;
+        low_is = other 26 omega omega ∙ at 31 _ omega refl l;
+        image_is = other 27 omega omega ∙ at 32 _ omega refl i;
+        thread_is = other 28 omega omega ∙ at 33 _ omega refl t;
+        pointer_is = other 29 omega omega ∙ at 34 _ omega refl omega;
+        link_is = other 30 omega omega ∙ at 35 _ omega refl omega ∙ p;
+        stack_is = other 31 omega omega ∙ at 36 _ omega refl h;
+      }
+
+narrowed : (x : BitVec 64) → toNat (Bits.zext 32 x) ≡ toNat x % 2 ^ 32
+unfolding Bits.zext BitVec.setWidth BitVec.ofNat BitVec.toNat
+narrowed x = refl
+
+task_wide : (task : BitVec 32) → toNat (Bits.zext 64 task) ≡ toNat task
+unfolding Bits.zext BitVec.setWidth BitVec.ofNat BitVec.toNat
+task_wide task = omega (toNat_lt task)
+
+-- What X1 to X7 ask for
+asks_for : (task : BitVec 32) (s : Machine) (reply : ℕ)
+    → register s 1 ≡ 0x200000003
+    → register s 2 ≡ 0x13800001513
+    → register s 3 ≡ wrap (toNat task + wrap (reply * 2 ^ 32))
+    → register s 4 ≡ 0xD5400000000
+    → register s 5 ≡ wrap (reply * 2 ^ 32)
+    → register s 7 ≡ 0
+    → asksStart task s ≡ true
+unfolding asksStart
+asks_for task s reply h1 h2 h3 h4 h5 h7 =
+    let small = toNat_lt task in
+    all_true (all_true (number_bits _ 0x200000003 omega h1) (number_bits _ 0x13800001513 omega h2))
+      (all_true
+        (all_true
+          (same_bits (Bits.zext 32 (s.regs.x (3 # 5))) task
+            (low_half (s.regs.x (3 # 5)) task (h3 ∙ omega small)))
+          (number_bits _ 0xD5400000000 omega h4))
+        (all_true
+          (ap₂ (λ a b. a == 0x100000000 * b) h5
+              (toNat_slice (s.regs.x (3 # 5)) 32 32 refl
+                ∙ ap (λ x. x / 2 ^ 32 % 2 ^ 32) h3
+                ∙ high_half (toNat task) reply small)
+            ∙ ap (λ a. a == 0x100000000 * (reply % 2 ^ 32)) (high_only reply)
+            ∙ beq_self (0x100000000 * (reply % 2 ^ 32)))
+          (number_bits _ 0 omega h7)))
+  where
+    low_half : (x : BitVec 64) (y : BitVec 32)
+        → toNat x ≡ toNat y + 2 ^ 32 * (reply % 2 ^ 32)
+        → toNat (Bits.zext 32 x) ≡ toNat y
+    low_half x y is = narrowed x ∙ omega (is, toNat_lt y)
+
+    high_only : (reply : ℕ) → wrap (reply * 2 ^ 32) ≡ 0x100000000 * (reply % 2 ^ 32)
+    high_only reply = omega
+
+    high_half : (t reply : ℕ)
+        → t < 2 ^ 32
+        → wrap (t + wrap (reply * 2 ^ 32)) / 2 ^ 32 % 2 ^ 32 ≡ reply % 2 ^ 32
+    high_half t reply small = omega small
+
+is_one : (n : ℕ) → eqb n 1 ≡ true → n ≡ 1
+is_one n h = grind
+
+is_none : (n : ℕ) → n < 2 → eqb n 1 ≡ false → n ≡ 0
+is_none n small h = grind
+
+no_more : (n : ℕ) → n + 4 * 0 ≡ n
+no_more n = omega
+
+-- What X12 says of the answer
+says : (m : Memory) (buffer : ℕ) (x0 : BitVec 64) (later : Bytes) (new : Bool)
+    → Has m later
+    → buffer + 512 ≤ 2 ^ 47
+    → made m (buffer # 64) x0 ≡ new
+    → wrap (bit (eqb (toNat x0) 0) * (load 4 buffer later / 2 ^ (31 % 64))) ≡ cond new 1 0
+unfolding made
+says m buffer x0 later new has under is =
+    go (toNat x0) (load 4 buffer later) new
+      (subst (◌< 2 ^ 32) word (toNat_lt (read m (buffer # 64) 4)))
+      (ap₂ ◌&&◌ (sym zero_is)
+          (sym (highest (read m (buffer # 64) 4) ∙ ap (λ w. eqb (w / 2 ^ 31) 1) word))
+        ∙ is)
+  where
+    word : toNat (read m (buffer # 64) 4) ≡ load 4 buffer later
+    word = read_load 4 buffer m later has omega
+
+    zero_is : (x0 == 0 # 64) ≡ eqb (toNat x0) 0
+    zero_is = elim (ℕ_discrete (toNat x0) 0) [
+      | yes is ↦ number_bits x0 0 omega is ∙ yes_zero (toNat x0) is
+      | no other ↦
+          beq_false_of_ne x0 (0 # 64) (λ same. other (ap toNat same ∙ address_number 0 omega))
+          ∙ no_zero (toNat x0) other
+    ]
+      where
+        yes_zero : (n : ℕ) → n ≡ 0 → true ≡ eqb n 0
+        yes_zero n h = grind
+
+        no_zero : (n : ℕ) → n ≢ 0 → false ≡ eqb n 0
+        no_zero n h = grind
+
+    nothing : (n : ℕ) → wrap (0 * n) ≡ 0
+    nothing n = omega
+
+    go : (a w : ℕ) (new : Bool)
+        → w < 2 ^ 32
+        → (eqb a 0 && eqb (w / 2 ^ 31) 1) ≡ new
+        → wrap (bit (eqb a 0) * (w / 2 ^ (31 % 64))) ≡ cond new 1 0
+    go a w true small is =
+        let one = both {a = eqb a 0} {b = eqb (w / 2 ^ 31) 1} is in
+        ap₂ (λ b c. wrap (bit b * c)) one.0 (is_one (w / 2 ^ 31) one.1)
+    go a w false small is = none_there (eqb a 0) refl
+      where
+        none_there : (b : Bool) → eqb a 0 ≡ b → wrap (bit b * (w / 2 ^ (31 % 64))) ≡ 0
+        none_there false _ = nothing (w / 2 ^ 31)
+        none_there true h =
+            ap (λ c. wrap (1 * c))
+              (is_none (w / 2 ^ 31) (omega small) (ap (◌&& eqb (w / 2 ^ 31) 1) (sym h) ∙ is))
+
+-- The same place, with other rights
+abbrev with_rights : (at : Setting) (rights : Rights) (perm : Addr → Perm)
+    → ((a : ℕ) → rights.may_read a ≡ true → (a < 2 ^ 56) × ((perm (a # 64)).read ≡ true))
+    → ((a : ℕ)
+        → rights.may_write a ≡ true
+        → (a < 2 ^ 56)
+          × ((perm (a # 64)).write ≡ true)
+          × ((a < toNat at.entry) ⊎ (toNat at.entry + 4 * length at.code ≤ a)))
+    → Setting
+with_rights at rights perm reads writes = record at {
+  rights = rights;
+  perm = perm;
+  reads = reads;
+  writes = writes;
+}
+
+-- Only the bytes count.
+same_made : (m m' : Memory) (a b : Addr) (x0 : BitVec 64)
+    → a ≡ b
+    → m'.byte ≡ m.byte
+    → made m' b x0 ≡ made m a x0
+unfolding made
+same_made m m' a b x0 at_ same =
+    ap₂ (λ a w. x0 == 0 # 64 && BitVec.getLsbD w 31) at_
+      (read_congr m' m b 4 (λ k _. ap (λ f. f (b + k # 64)) same) ∙ ap (λ a. read m a 4) (sym at_))
+
+nearer : (a : ℕ) (got : List (BitVec 8)) {buffer : ℕ}
+    → length got ≤ message_size
+    → (a < buffer) ⊎ (buffer + message_size ≤ a)
+    → (a < buffer) ⊎ (buffer + length got ≤ a)
+nearer a got few (inl before) = inl before
+nearer a got few (inr behind) = inr (omega (few, behind))
+
+task_waits : Answers.task ≡ Answers.wait → ⊥
+task_waits is = subst (λ kind. elim kind [ Answers.wait ↦ ⊥ | _ ↦ Unit ]) is tt
+
+reply_waits : Answers.reply ≡ Answers.wait → ⊥
+reply_waits is = subst (λ kind. elim kind [ Answers.wait ↦ ⊥ | _ ↦ Unit ]) is tt
+
+pub wait_is : toNat (Calls.number Answers.wait) ≡ 515
+unfolding Calls.number toNat BitVec.ofNat
+wait_is = refl
+
+pub wake_is : toNat (Calls.number Answers.wake) ≡ 516
+unfolding Calls.number toNat BitVec.ofNat
+wake_is = refl
+
+pub wake_waits : Answers.wake ≡ Answers.wait → ⊥
+wake_waits is = subst (λ kind. elim kind [ Answers.wait ↦ ⊥ | _ ↦ Unit ]) is tt
+
+forget_waits : Answers.forget ≡ Answers.wait → ⊥
+forget_waits is = subst (λ kind. elim kind [ Answers.wait ↦ ⊥ | _ ↦ Unit ]) is tt
+
+-- ---- After the message
+
+mod _ {task : BitVec 32} {is_cell : List Event → (address size : ℕ) → Type 0}
+    {P : List Event → Machine → Type 0} (asked : AskedAnswer task is_cell P) (at : Setting) where
+  finishes :
+      (buffer : ℕ) (x0 : BitVec 64) (new : Bool) (regs : Values) {out : List Event} {i : ℕ}
+      {later : Bytes} {s : Machine}
+      → buffer + message_size ≤ 2 ^ 47
+      → AllIn at.rights.may_read buffer message_size
+      → regs 8 ≡ buffer
+      → regs 0 ≡ toNat x0
+      → made s.mem (buffer # 64) x0 ≡ new
+      → Stands at i later s
+      → Holds regs s
+      → Lies at.code i
+          (moves_code reads_answer ++ (svc (0x80 # 16) ∷ moves_code [ Move.copy 0 12 ]))
+      → ((t : Machine)
+          → Stands at
+              (i
+                + length
+                    (moves_code reads_answer ++ (svc (0x80 # 16) ∷ moves_code [ Move.copy 0 12 ])))
+              later t
+          → register t 0 ≡ cond new 1 0
+          → Goes (P out) t)
+      → Goes (P out) s
+  unfolding moves_code all_values all_saved values_after saved_after reads_answer are_good is_good
+      with_saved is_single Calls.number toNat BitVec.ofNat
+  finishes buffer x0 new regs {i = i} {later = later} {s = s} under may message_is answer_is made_is
+        it holds lies rest =
+      let split =
+        length-append (moves_code reads_answer) (svc (0x80 # 16) ∷ moves_code [ Move.copy 0 12 ]) in
+      let l2 = lies_second {a = moves_code reads_answer} lies in
+      runs_moves at buffer later false (λ h. absurd (false≢true h)) (λ _. may) reads_answer regs []
+        refl message_is (λ _. refl) it holds (lies_first lies)
+        λ t it1 holds1.
+          runs_answer {is_cell = is_cell} asked at Answers.forget
+            (all_values at.frame.image buffer later reads_answer regs) it1 holds1 (lies_head l2)
+            refl (λ h. absurd (forget_waits h))
+            λ x x1 t2 it2 holds2.
+              runs_moves at buffer later false (λ h. absurd (false≢true h)) (λ _. may)
+                [ Move.copy 0 12 ] _ [] refl message_is (λ _. refl) it2 holds2 (lies_tail l2)
+                λ t3 it3 holds3. rest t3 (stands_at at (omega split) it3) (
+                  holds3 0 omega
+                  ∙ ap (λ (x : ℕ × ℕ). wrap (bit (eqb x.0 0) * (load 4 x.1 later / 2 ^ (31 % 64))))
+                      {x = (regs 0, buffer + 4 * 0)} (λ j. (answer_is j, no_more buffer j))
+                  ∙ says s.mem buffer x0 later new it.has under made_is)
+
+-- ---- All of it
+
+-- Other memory with the same bytes, where the thread's rights are others
+moved_on :
+    (at : Setting) (rights : Rights) (perm : Addr → Perm)
+    (reads : (a : ℕ) → rights.may_read a ≡ true → (a < 2 ^ 56) × ((perm (a # 64)).read ≡ true))
+    (writes : (a : ℕ)
+      → rights.may_write a ≡ true
+      → (a < 2 ^ 56)
+        × ((perm (a # 64)).write ≡ true)
+        × ((a < toNat at.entry) ⊎ (toNat at.entry + 4 * length at.code ≤ a)))
+    (i : ℕ) (later : Bytes) (s : Machine) (m : Memory)
+    → Stands at i later s
+    → m.byte ≡ s.mem.byte
+    → m.perm ≡ perm
+    → CodeAt m at.entry (words at.code)
+    → Stands (with_rights at rights perm reads writes) i later (record s { mem = m })
+moved_on at rights perm reads writes i later s m it same perms loaded = record {
+  place = it.place;
+  pointer = it.pointer;
+  thread = it.thread;
+  image = it.image;
+  loaded = loaded;
+  perms = perms;
+  has = λ a small. ap (λ f. toNat (f (a # 64))) same ∙ it.has a small;
+  stack = it.stack;
+  others = it.others;
+  link = it.link;
+}
+
+mod _ {task : BitVec 32} {cells : Cells} {perm : List Event → Addr → Perm} {starts : ℕ → ℕ}
+    {park : ℕ} {Fit : (function high : ℕ) → Type 0} {P : List Event → Machine → Type 0}
+    (at : Setting) (answers : AskedAnswer task cells.is_cell P)
+    (begins : AskedStart task cells perm at.entry at.code starts park at.frame.image Fit P)
+    (function argument low high thread buffer : ℕ) (out : List Event) (rights : Rights) where
+  abbrev noted : List Event
+  noted = out ++ cells.start_notes function argument low high thread
+
+  abbrev Apart : Bytes → Bytes → Type 0
+  Apart bytes later = (a : ℕ) → (a < buffer) ⊎ (buffer + message_size ≤ a) → later a ≡ bytes a
+
+  pub runs_launch :
+      {i : ℕ} {bytes : Bytes} {s : Machine}
+      (reads : (a : ℕ)
+        → rights.may_read a ≡ true
+        → (a < 2 ^ 56) × ((perm noted (a # 64)).read ≡ true))
+      (writes : (a : ℕ)
+        → rights.may_write a ≡ true
+        → (a < 2 ^ 56)
+          × ((perm noted (a # 64)).write ≡ true)
+          × ((a < toNat at.entry) ⊎ (toNat at.entry + 4 * length at.code ≤ a)))
+      → at.perm ≡ perm out
+      → at.frame.image + 4096 ≡ toNat at.entry
+      → at.frame.image < 2 ^ 64
+      → length at.code < 2 ^ 26
+      → starts function < length at.code
+      → park < length at.code
+      → Fit function high
+      → Stands at i bytes s
+      → Lies at.code i (launch_code (4096 + 4 * starts function) (4096 + 4 * park))
+      → register s 0 ≡ argument
+      → register s 1 ≡ low
+      → register s 2 ≡ high
+      → register s 3 ≡ thread
+      → register s 4 ≡ buffer
+      → buffer + message_size ≤ 2 ^ 47
+      → AllIn at.rights.may_read buffer message_size
+      → AllIn at.rights.may_write buffer message_size
+      → ((later : Bytes) (t : Machine)
+          → Apart bytes later
+          → Stands at
+              (i + length (launch_code (4096 + 4 * starts function) (4096 + 4 * park)))
+              later t
+          → register t 0 ≡ 0
+          → Goes (P out) t)
+      → ((later : Bytes)
+          → Apart bytes later
+          → cells.may_start out later function argument low high thread
+            × AllIn rights.may_read buffer message_size
+            × ((t : Machine)
+                → Stands
+                    (with_rights at rights (perm noted) reads writes)
+                    (i + length (launch_code (4096 + 4 * starts function) (4096 + 4 * park)))
+                    later t
+                → register t 0 ≡ 1
+                → Goes (P noted) t))
+      → Goes (P out) s
+  unfolding launch_code moves_code all_values all_saved values_after saved_after fills_message
+      takes_task sends_message reads_answer are_good is_good with_saved is_single move_code
+      Calls.number Calls.answers toNat BitVec.ofNat all_inside returned
+  runs_launch {i} {bytes} {s} reads writes perm_is image_is image_small code_small there parked fits
+        it lies h0 h1 h2 h3 h4 under may_read may_write no_ yes_ =
+      let image = at.frame.image in
+      let from = 4096 + 4 * starts function in
+      let stay = 4096 + 4 * park in
+      let code5 = moves_code reads_answer ++ (svc (0x80 # 16) ∷ moves_code [ Move.copy 0 12 ]) in
+      let code4 = moves_code sends_message ++ (svc (0x80 # 16) ∷ code5) in
+      let code3 = moves_code takes_task ++ (svc (0x80 # 16) ∷ code4) in
+      let first = given_five argument low high thread buffer (register s) in
+      let after_copy = set 8 buffer first in
+      let can = λ (_ : true ≡ true). may_write in
+      let saved = the_message argument low high thread image from stay in
+      runs_copy at buffer [] bytes 8 4 first omega refl it
+        (five argument low high thread buffer s h0 h1 h2 h3 h4)
+        (lies_first {b = moves_code (tail (fills_message from stay))}
+          (lies_first {b = svc (0x80 # 16) ∷ code3} lies))
+        λ t1 it1 holds1.
+          runs_moves at buffer bytes true can (λ h. absurd (false≢true (sym h)))
+            (tail (fills_message from stay)) after_copy [] refl refl
+            (λ h. absurd (false≢true (sym h))) it1 holds1
+            (lies_second {a = move_code (Move.copy 8 4)}
+              (lies_first {b = svc (0x80 # 16) ∷ code3} lies))
+            λ t2 it2 holds2.
+              let l2 =
+                lies_at omega (lies_second {a = moves_code (fills_message from stay)} lies) in
+              let l3 = lies_tail l2 in
+              let regs2 =
+                all_values image buffer bytes (tail (fills_message from stay)) after_copy in
+              runs_answer {is_cell = cells.is_cell} answers at Answers.task regs2 it2 holds2
+                (lies_head l2) refl (λ h. absurd (task_waits h))
+                λ x0 x1 t3 it3 holds3.
+                  let regs3 = set 0 (toNat (Bits.zext 64 task)) (set 1 x1 regs2) in
+                  let regs4 = all_values image buffer bytes takes_task regs3 in
+                  runs_moves at buffer bytes true can (λ h. absurd (false≢true (sym h))) takes_task
+                    regs3 saved refl refl (λ h. absurd (false≢true (sym h))) it3 holds3
+                    (lies_first {b = svc (0x80 # 16) ∷ code4} l3)
+                    λ t4 it4 holds4.
+                      let l4 = lies_second {a = moves_code takes_task} l3 in
+                      let l5 = lies_tail l4 in
+                      runs_answer {is_cell = cells.is_cell} answers at Answers.reply regs4 it4
+                        holds4 (lies_head l4) refl (λ h. absurd (reply_waits h))
+                        λ reply x1' t5 it5 holds5.
+                          let regs5 = set 0 (toNat reply) (set 1 x1' regs4) in
+                          runs_moves at buffer bytes true can (λ h. absurd (false≢true (sym h)))
+                            sends_message regs5 saved refl refl (λ h. absurd (false≢true (sym h)))
+                            it5 holds5 (lies_first {b = svc (0x80 # 16) ∷ code5} l5)
+                            λ t6 it6 holds6.
+                              let l6 = lies_second {a = moves_code sends_message} l5 in
+                              let filled = with_saved buffer saved bytes in
+                              let x = t6.regs.x (0 # 5) in
+                              let x_is : x ≡ buffer # 64 = number_of x buffer (holds6 0 omega) in
+                              let six : toNat (Bits.zext 32 (t6.regs.x (6 # 5))) ≡ message_size =
+                                narrowed (t6.regs.x (6 # 5)) ∙ ap (◌% 2 ^ 32) (holds6 6 omega) in
+                              let low_code = it6.loaded.low in
+                              let place = λ (k : ℕ) (less : k < length at.code).
+                                instruction at.entry image k (length at.code) (4096 + 4 * k)
+                                  (omega (low_code, words_length at.code)) less code_small image_is
+                                  refl in
+                              let small = λ (q v : ℕ) (is : register s q ≡ v).
+                                subst (◌< 2 ^ 64) is (toNat_lt (s.regs.x (q # 5))) in
+                              begins out t6 filled function argument low high thread buffer
+                                (step_bare at (bare at it6) (lies_head l6) ∙ run_svc t6)
+                                (BitVec.ext _ _ (holds6 16 omega))
+                                (asks_for task t6 (toNat reply) (holds6 1 omega) (holds6 2 omega)
+                                  (holds6 3 omega
+                                    ∙ ap (λ a. wrap (a + wrap (toNat reply * 2 ^ 32)))
+                                        (task_wide task))
+                                  (holds6 4 omega) (holds6 5 omega) (holds6 7 omega))
+                                (same_bits (Bits.slice (t6.regs.x (6 # 5)) 32 32) (0 # 32) (
+                                  toNat_slice (t6.regs.x (6 # 5)) 32 32 refl
+                                  ∙ ap (λ a. a / 2 ^ 32 % 2 ^ 32) (holds6 6 omega)))
+                                (ap (startsWell t6.mem) x_is
+                                  ∙ starts_well t6.mem buffer bytes at.entry argument low high
+                                      thread image from stay 0 0 it6.has under)
+                                (usable_is t6.mem (λ p. p.read) x buffer startBytes x_is omega omega
+                                  λ k less.
+                                    ap (λ f. (f ((buffer + k) # 64)).read) it6.perms
+                                    ∙ (at.reads (buffer + k) (may_read (buffer + k) omega omega)).1)
+                                (usable_is t6.mem (λ p. p.write) x buffer message_size x_is omega
+                                  omega
+                                  λ k less.
+                                    ap (λ f. (f ((buffer + k) # 64)).write) it6.perms
+                                    ∙ (at.writes (buffer + k)
+                                        (may_write (buffer + k) omega omega)).1)
+                                six (holds6 0 omega)
+                                (λ v x18.
+                                  subst
+                                    (λ a.
+                                      Newborn at.entry (starts function) park argument low high
+                                        thread image (startState t6.mem a v x18))
+                                    (sym x_is)
+                                    (newborn t6.mem buffer bytes at.entry argument low high thread
+                                      image from stay 0 0 it6.has under (starts function) park v x18
+                                      (small 0 argument h0) (small 1 low h1) (small 2 high h2)
+                                      (small 3 thread h3) image_small
+                                      (place (starts function) there) (place park parked)))
+                                fits (it6.perms ∙ perm_is) it6.loaded it6.has
+                                λ got c failed enough few.
+                                  let later = filled_at buffer got filled in
+                                  let apart : Apart bytes later = λ a away.
+                                    filled_apart buffer got filled a (nearer a got few away)
+                                    ∙ saved_apart buffer bytes saved a refl away in
+                                  let there_ = record t6 { mem = fill t6.mem x got } in
+                                  let r = returned there_ c c.answer failed in
+                                  let j =
+                                    suc (
+                                      suc (
+                                        i
+                                        + 1
+                                        + length (moves_code (tail (fills_message from stay))))
+                                      + length (moves_code takes_task))
+                                    + length (moves_code sends_message) in
+                                  let it7 : Stands at j later there_ =
+                                    subst
+                                      (λ a.
+                                        Stands at j later (record t6 { mem = fill t6.mem a got }))
+                                      (sym x_is)
+                                      (stands_filled at got buffer (omega (few, under))
+                                        (λ a above below. may_write a above (omega (below, few)))
+                                        it6) in
+                                  let it8 =
+                                    stands_on at (suc j) r.regs it7
+                                      (wordAt_next at.entry j t6.regs.pc it6.place)
+                                      (others_stay there_ c c.answer failed) in
+                                  let holds8 = after_call there_ c c.answer failed _ holds6 in
+                                  let split0 =
+                                    length-append (moves_code (fills_message from stay))
+                                      (svc (0x80 # 16) ∷ code3) in
+                                  let split1 =
+                                    length-append (moves_code takes_task)
+                                      (svc (0x80 # 16) ∷ code4) in
+                                  let split2 =
+                                    length-append (moves_code sends_message)
+                                      (svc (0x80 # 16) ∷ code5) in
+                                  let says_ =
+                                    λ (new : Bool) (is : made there_.mem x c.answer ≡ new).
+                                      ap (λ a. made there_.mem a c.answer) (sym x_is) ∙ is in
+                                  (λ none_new.
+                                      finishes {is_cell = cells.is_cell} answers at buffer c.answer
+                                        false _ under may_read refl refl (says_ false none_new) it8
+                                        holds8 (lies_tail l6)
+                                        λ t it9 value.
+                                          no_ later t apart
+                                            (stands_at at (omega (split0, split1, split2)) it9)
+                                            value,
+                                    λ new.
+                                      let (may, may_read', next) = yes_ later apart in
+                                      (may,
+                                        λ m same perms loaded.
+                                          let at' =
+                                            with_rights at rights (perm noted) reads writes in
+                                          let it8' =
+                                            moved_on at rights (perm noted) reads writes _ later r m
+                                              it8 same perms loaded in
+                                          finishes {is_cell = cells.is_cell} answers at' buffer
+                                            c.answer true _ under may_read' refl refl
+                                            (same_made there_.mem m x (buffer # 64) c.answer x_is
+                                                same
+                                              ∙ new)
+                                            it8' holds8 (lies_tail l6)
+                                            λ t it9 value.
+                                              next t
+                                                (stands_at at' (omega (split0, split1, split2)) it9)
+                                                value))

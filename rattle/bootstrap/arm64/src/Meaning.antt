@@ -13,6 +13,7 @@ from RattleArm64.Floats use Operation, result
 from RattleArm64.Functions use
     Function, Statement, after_registers, leave_on_stack, register_arguments, registered,
     spilled_count
+from RattleArm64.Launch use message_size
 from RattleMini.Item use Places
 from RattleMini.Words use Command, Word
 from RattleMiniProof.Machine.Meaning use AllIn, CanCompute, CanRun, Frame, Rights, after, value
@@ -30,8 +31,9 @@ abbrev pub Bytes : Type 0
 Bytes = ℕ → ℕ
 
 -- What a thread knows of the memory that threads share. Each cell there is some bytes that are used only
--- whole, by the operations of `Atomics`. `out` is what has happened so far, `old` is what an operation finds
--- in a cell, and `left` what it leaves there, or `none` if it only reads.
+-- whole, by the operations of `Atomics`. It knows how to start threads too. `out` is what has happened so
+-- far, `old` is what an operation finds in a cell, and `left` what it leaves there, or `none` if it only
+-- reads.
 pub record Cells : Type 1 where
   pub is_cell : (out : List Event) (address size : ℕ) → Type 0
   -- What it may find
@@ -43,6 +45,14 @@ pub record Cells : Type 1 where
   -- What the thread's memory may be then
   pub then :
       (out : List Event) → Bytes → (address size old : ℕ) (left : Option ℕ) (now : Bytes) → Type 0
+  -- Whether there may be other threads. Else waits, wakes, starts and endless loops have no meaning.
+  pub threads : Bool
+  -- That it may do something that others see outside of the program
+  pub may_tell : (out : List Event) → Event → Type 0
+  -- That it may start a thread with this function, argument, stack and data of its own, and what it notes
+  -- of that
+  pub may_start : (out : List Event) → Bytes → (function argument low high thread : ℕ) → Type 0
+  pub start_notes : (function argument low high thread : ℕ) → List Event
 
 -- Where there is only one thread, its own memory will do.
 abbrev pub alone : (rights : List Event → Rights) → Cells
@@ -54,6 +64,10 @@ alone rights = record {
   notes = λ _ _ _ _. [];
   then = λ _ bytes address size _ left now.
       now ≡ elim left [ some new ↦ stored size address new bytes | none ↦ bytes ];
+  threads = false;
+  may_tell = λ _ _. Unit;
+  may_start = λ _ _ _ _ _ _ _. ⊥;
+  start_notes = λ _ _ _ _ _. [];
 }
 
 -- What stays the same while a program runs
@@ -263,6 +277,17 @@ mod _ (world : World) where
               → between out' now
               → Runs here (Statement.loop a) out' now wanted)
           → Runs here (Statement.loop a) out bytes wanted
+      -- A loop that may go on forever, such as one that waits for another thread
+      spin :
+          {here : Activation} {a : Statement} {out : List Event} {bytes : Bytes} {wanted : Wanted}
+          (between : List Event → Bytes → Type 0)
+          → world.cells.threads ≡ true
+          → between out bytes
+          → ((out' : List Event) (now : Bytes)
+              → between out' now
+              → Runs here a out' now
+                  (record wanted { onward = between; leaving = leaving_block wanted }))
+          → Runs here (Statement.loop a) out bytes wanted
       exit : {here : Activation} {depth : ℕ} {out : List Event} {bytes : Bytes} {wanted : Wanted}
           → wanted.leaving depth out bytes
           → Runs here (Statement.exit depth) out bytes wanted
@@ -318,7 +343,9 @@ mod _ (world : World) where
               → sent ≤ count
               → out' ≡ out
                   ++ [ written_to (value (frame_at here.pointer) bytes file) from sent bytes ]
-              → stops Status.killed out'
+              → world.cells.may_tell out
+                  (written_to (value (frame_at here.pointer) bytes file) from sent bytes)
+                × stops Status.killed out'
                 × ((answer : ℕ)
                     → Answers sent answer
                     → CanCompute (frame_at here.pointer) (world.rights out') bytes to
@@ -343,7 +370,8 @@ mod _ (world : World) where
               → Returns kind.fills got x0 failed
               → out' ≡ out ++ [ asked_for kind given bytes got x0 failed ]
               → now ≡ filled given kind.fills got bytes
-              → CanCompute (frame_at here.pointer) (world.rights out') now to
+              → world.cells.may_tell out (asked_for kind given bytes got x0 failed)
+                × CanCompute (frame_at here.pointer) (world.rights out') now to
                 × AllIn (world.rights out').may_write (value (frame_at here.pointer) now to) 8
                 × wanted.onward out'
                     (stored 8 (value (frame_at here.pointer) now to) (answer_of x0 failed) now))
@@ -390,6 +418,64 @@ mod _ (world : World) where
                             (gives op given old)
                             now)))
           → Runs here (Statement.share op w arguments to) out bytes wanted
+      wait :
+          {here : Activation} {address expected microseconds to : Word} {out : List Event}
+          {bytes : Bytes} {wanted : Wanted} (at : ℕ)
+          → world.cells.threads ≡ true
+          → value (frame_at here.pointer) bytes address ≡ at
+          → CanPass out here.pointer bytes [ address, expected, microseconds ]
+          → at + 4 ≤ 2 ^ 47
+          → world.cells.is_cell out at 4
+          → CanCompute (frame_at here.pointer) (world.rights out) bytes to
+          → AllIn (world.rights out).may_write (value (frame_at here.pointer) bytes to) 8
+          → ((answer : ℕ)
+              → answer < 2 ^ 64
+              → wanted.onward out (stored 8 (value (frame_at here.pointer) bytes to) answer bytes))
+          → Runs here (Statement.wait address expected microseconds to) out bytes wanted
+      wake :
+          {here : Activation} {all : Bool} {address to : Word} {out : List Event} {bytes : Bytes}
+          {wanted : Wanted}
+          → world.cells.threads ≡ true
+          → CanPass out here.pointer bytes [ address ]
+          → CanCompute (frame_at here.pointer) (world.rights out) bytes to
+          → AllIn (world.rights out).may_write (value (frame_at here.pointer) bytes to) 8
+          → ((answer : ℕ)
+              → answer < 2 ^ 64
+              → wanted.onward out (stored 8 (value (frame_at here.pointer) bytes to) answer bytes))
+          → Runs here (Statement.wake all address to) out bytes wanted
+      -- macOS may leave anything in the 512 bytes that it uses.
+      start :
+          {here : Activation} {function : ℕ} {arguments : List Word} {to : Word} {out : List Event}
+          {bytes : Bytes} {wanted : Wanted} (f : Function) (argument low high thread buffer : ℕ)
+          → world.cells.threads ≡ true
+          → get? world.functions function ≡ some f
+          → f.parameters ≤ 1
+          → high % 16 ≡ 0
+          → ((k : ℕ)
+              → k < 5
+              → given_by here.pointer bytes arguments k
+                ≡ cond
+                    (eqb k 0)
+                    argument
+                    (cond (eqb k 1) low (cond (eqb k 2) high (cond (eqb k 3) thread buffer))))
+          → CanPass out here.pointer bytes arguments
+          → buffer + message_size ≤ 2 ^ 47
+          → AllIn (world.rights out).may_read buffer message_size
+          → AllIn (world.rights out).may_write buffer message_size
+          → ((later : Bytes)
+              → ((a : ℕ) → (a < buffer) ⊎ (buffer + message_size ≤ a) → later a ≡ bytes a)
+              → CanCompute (frame_at here.pointer) (world.rights out) later to
+                × AllIn (world.rights out).may_write (value (frame_at here.pointer) later to) 8
+                × wanted.onward out (stored 8 (value (frame_at here.pointer) later to) 0 later))
+          → ((later : Bytes) (out' : List Event)
+              → ((a : ℕ) → (a < buffer) ⊎ (buffer + message_size ≤ a) → later a ≡ bytes a)
+              → out' ≡ out ++ world.cells.start_notes function argument low high thread
+              → world.cells.may_start out later function argument low high thread
+                × AllIn (world.rights out').may_read buffer message_size
+                × CanCompute (frame_at here.pointer) (world.rights out') later to
+                × AllIn (world.rights out').may_write (value (frame_at here.pointer) later to) 8
+                × wanted.onward out' (stored 8 (value (frame_at here.pointer) later to) 1 later))
+          → Runs here (Statement.start function arguments to) out bytes wanted
 
     -- The same for a function that is called from outside, where the caller's SP and X29 are these.
     abbrev pub Called :

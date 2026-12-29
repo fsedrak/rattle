@@ -18,8 +18,8 @@ from RattleArm64.Proofs.Numbers use
     of_add, of_and, of_below, of_divide, of_equal, of_high, of_less, of_mul, of_or, of_remainder,
     of_shift_left, of_shift_right, of_shift_right_signed, of_sub, of_xor
 from RattleArm64.Proofs.Scene use
-    Goes, Lies, Setting, Stands, differs, lies_head, lies_tail, put_register, register, set_x18,
-    stands_at, stands_on, take
+    Goes, Lies, Same, Setting, Stands, differs, lies_head, lies_tail, put_register, register,
+    set_x18, stands_at, stands_on, take
 from RattleMini.Words use Binary, Unary
 from RattleMiniProof.Machine.Meaning use CanApply, apply, apply_unary
 from X86.Init use
@@ -27,7 +27,7 @@ from X86.Init use
 use X86.Std.BitVec
 from X86.Std.BitVec use toNat
 from X86.Std.List use get?, length
-from std.Bool use false
+from std.Bool use Bool, false, false≢true, true
 from std.List use [], ◌∷◌
 from std.Option use some
 from std.Path use ◌∙◌, ◌≡◌
@@ -46,7 +46,34 @@ Then P at k bytes d result s =
 pub not_none : (r : ℕ) → r < 31 → (r # 5 == 31 # 5) ≡ false
 not_none r small = differs r 31 omega omega omega
 
+-- Those of which `runs_only` speaks
+unfoldable pub is_single : Binary → Bool
+is_single Binary.add = true
+is_single Binary.multiply = true
+is_single Binary.shift_left = true
+is_single Binary.shift_right = true
+is_single _ = false
+
+-- The same for code that changes no other register
+abbrev pub ThenOnly :
+    (P : Machine → Type 0) (at : Setting) (k : ℕ) (bytes : ℕ → ℕ) (d result : ℕ) (s : Machine)
+    → Type 0
+ThenOnly P at k bytes d result s =
+    (t : Machine) → Stands at k bytes t → register t d ≡ result → Same d s t → Goes P t
+
 mod _ {P : Machine → Type 0} (at : Setting) {i : ℕ} {bytes : ℕ → ℕ} {s : Machine} where
+  pub one_only : {x : Instr} {v : BitVec 64} {result : ℕ} (d : ℕ)
+      → d < 17
+      → Stands at i bytes s
+      → get? at.code i ≡ some x
+      → run s x ≡ Result.ok (wrote s (d # 5) v)
+      → toNat v ≡ result
+      → ThenOnly P at (i + 1) bytes d result s
+      → Goes P s
+  one_only d small it found runs is rest =
+      put_register at d small it found runs
+        λ t it' value same. rest t (stands_at at omega it') (value ∙ is) same
+
   pub one : {x : Instr} {v : BitVec 64} {result : ℕ} (d : ℕ)
       → d < 16
       → Stands at i bytes s
@@ -89,6 +116,47 @@ mod _ {P : Machine → Type 0} (at : Setting) {i : ℕ} {bytes : ℕ → ℕ} {s
         (run_unary s (7 # 6) (d # 5) (d # 5) (not_none d omega) (not_none d omega))
         (of_count_ones (s.regs.x (d # 5))) rest
 
+  -- The same for some of them, and nothing else changes. That is so for any that is one instruction.
+  pub runs_only : (op : Binary) (d : ℕ)
+      → is_single op ≡ true
+      → suc d < 16
+      → Stands at i bytes s
+      → Lies at.code i (binary_code op d)
+      → ThenOnly P at (i + 1) bytes d (apply op (register s d) (register s (suc d))) s
+      → Goes P s
+  unfolding binary_code is_single
+  runs_only Binary.add d _ small it lies rest =
+      one_only d omega it (lies_head lies)
+        (run_add s (suc d # 5) (d # 5) (d # 5) (not_none (suc d) omega) (not_none d omega)
+          (not_none d omega))
+        (of_add (s.regs.x (d # 5)) (s.regs.x (suc d # 5))) rest
+  runs_only Binary.multiply d _ small it lies rest =
+      one_only d omega it (lies_head lies)
+        (run_multiply s (suc d # 5) (d # 5) (d # 5) (not_none (suc d) omega) (not_none d omega)
+          (not_none d omega))
+        (of_mul (s.regs.x (d # 5)) (s.regs.x (suc d # 5))) rest
+  runs_only Binary.shift_left d _ small it lies rest =
+      one_only d omega it (lies_head lies)
+        (run_binary s (suc d # 5) (8 # 6) (d # 5) (d # 5) (not_none (suc d) omega)
+          (not_none d omega) (not_none d omega))
+        (of_shift_left (s.regs.x (d # 5)) (s.regs.x (suc d # 5))) rest
+  runs_only Binary.shift_right d _ small it lies rest =
+      one_only d omega it (lies_head lies)
+        (run_binary s (suc d # 5) (9 # 6) (d # 5) (d # 5) (not_none (suc d) omega)
+          (not_none d omega) (not_none d omega))
+        (of_shift_right (s.regs.x (d # 5)) (s.regs.x (suc d # 5))) rest
+  runs_only Binary.subtract d never _ _ _ _ = absurd (false≢true never)
+  runs_only Binary.multiply_high d never _ _ _ _ = absurd (false≢true never)
+  runs_only Binary.divide d never _ _ _ _ = absurd (false≢true never)
+  runs_only Binary.remainder d never _ _ _ _ = absurd (false≢true never)
+  runs_only Binary.and d never _ _ _ _ = absurd (false≢true never)
+  runs_only Binary.or d never _ _ _ _ = absurd (false≢true never)
+  runs_only Binary.xor d never _ _ _ _ = absurd (false≢true never)
+  runs_only Binary.shift_right_signed d never _ _ _ _ = absurd (false≢true never)
+  runs_only Binary.is_equal d never _ _ _ _ = absurd (false≢true never)
+  runs_only Binary.is_below d never _ _ _ _ = absurd (false≢true never)
+  runs_only Binary.is_less d never _ _ _ _ = absurd (false≢true never)
+
   -- CMP, then CSET
   compares : (condition d result : ℕ)
       → suc d < 16
@@ -99,7 +167,7 @@ mod _ {P : Machine → Type 0} (at : Setting) {i : ℕ} {bytes : ℕ → ℕ} {s
           then 0 # 64
           else 1 # 64)
         ≡ result
-      → Then P at (i + 2) bytes d result s
+      → ThenOnly P at (i + 2) bytes d result s
       → Goes P s
   unfolding withX18 tested
   compares condition d result small it lies is rest =
@@ -115,7 +183,17 @@ mod _ {P : Machine → Type 0} (at : Setting) {i : ℕ} {bytes : ℕ → ℕ} {s
             (lies_head (lies_tail lies)) (run_cset t (condition # 4) (d # 5) (not_none d omega))
             λ w it' value same.
               rest w (stands_at at omega it') (value ∙ is)
-                λ q below. same q omega omega ∙ set_x18 s u u q omega omega
+                λ q low other. same q low other ∙ set_x18 s u u q omega omega
+
+  pub runs_equal_only : (d : ℕ)
+      → suc d < 16
+      → Stands at i bytes s
+      → Lies at.code i (binary_code Binary.is_equal d)
+      → ThenOnly P at (i + 2) bytes d (apply Binary.is_equal (register s d) (register s (suc d))) s
+      → Goes P s
+  unfolding binary_code
+  runs_equal_only d small it lies rest =
+      compares 1 d _ small it lies (of_equal (s.regs.x (d # 5)) (s.regs.x (suc d # 5))) rest
 
   pub runs_binary : (op : Binary) (d : ℕ)
       → suc d < 16
@@ -185,11 +263,14 @@ mod _ {P : Machine → Type 0} (at : Setting) {i : ℕ} {bytes : ℕ → ℕ} {s
           (not_none d omega) (not_none d omega))
         (of_shift_right_signed (s.regs.x (d # 5)) (s.regs.x (suc d # 5))) rest
   runs_binary Binary.is_equal d small it lies can rest =
-      compares 1 d _ small it lies (of_equal (s.regs.x (d # 5)) (s.regs.x (suc d # 5))) rest
+      compares 1 d _ small it lies (of_equal (s.regs.x (d # 5)) (s.regs.x (suc d # 5)))
+        λ t it' value same. rest t it' value λ q below. same q omega omega
   runs_binary Binary.is_below d small it lies can rest =
-      compares 2 d _ small it lies (of_below (s.regs.x (d # 5)) (s.regs.x (suc d # 5))) rest
+      compares 2 d _ small it lies (of_below (s.regs.x (d # 5)) (s.regs.x (suc d # 5)))
+        λ t it' value same. rest t it' value λ q below. same q omega omega
   runs_binary Binary.is_less d small it lies can rest =
-      compares 10 d _ small it lies (of_less (s.regs.x (d # 5)) (s.regs.x (suc d # 5))) rest
+      compares 10 d _ small it lies (of_less (s.regs.x (d # 5)) (s.regs.x (suc d # 5)))
+        λ t it' value same. rest t it' value λ q below. same q omega omega
   runs_binary Binary.remainder d small it lies can rest =
       let x = s.regs.x (d # 5) in
       let y = s.regs.x (suc d # 5) in

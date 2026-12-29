@@ -276,7 +276,7 @@ means image top inputs given bytes f begins is =
             (Runs.ask known _ refl is_known refl (tt, (tt, (tt, tt))) tt (omega,
                 omega begins.image_low,
                 λ a above under. data_is_mine image 16 top inputs.room a above under)
-              λ got x0 failed out' now few answered events same. (omega begins.stack,
+              λ got x0 failed out' now few answered events same. (tt, omega begins.stack,
                 on_stack (pointer - 32) (omega begins.stack) (omega begins.stack), (got, x0, failed,
                 few, has_answered got x0 failed answered, events,
                 ap (stored 8 (pointer - 32) (answer_of x0 failed)) same)))
@@ -342,8 +342,8 @@ means image top inputs given bytes f begins is =
                       (omega few) (omega (few, begins.image_low))
                       (λ a above under.
                         data_is_mine image 16 top inputs.room a above (omega (under, few)))
-                      λ sent out' less events'. ((got, sent, (start, less,
-                          printed sent out' less events')),
+                      λ sent out' less events'. (tt,
+                        (got, sent, (start, less, printed sent out' less events')),
                         λ answer came. (omega begins.stack,
                           on_stack (pointer - 32) (omega begins.stack) (omega begins.stack), (sent,
                           less, printed sent out' less events',

@@ -1,48 +1,41 @@
 -- SPDX-License-Identifier: Apache-2.0
 
--- The operations on shared memory in a thread among others, by the rules of `Arm64.MacOS.Share`. What a
--- thread finds in a cell may be whatever keeps to what always holds of all threads, and it must keep to it
--- too.
+-- One thread among others. The rules of `RattleArm64.Rules`, which are in numbers, are rules for sharing
+-- memory as `Arm64.MacOS.Share` has them. So a thread that keeps to them does well, whatever the others do.
 
-from Arm64.Decode use decode
-from Arm64.Encode use encode
-from Arm64.MacOS.Atomics use leaves
-from Arm64.MacOS.Cells use same_logs, shared_step
-from Arm64.MacOS.Own use own_step
+from Arm64.MacOS.Cells use same_logs
+from Arm64.MacOS.Own use Quiet, own_step
 use Arm64.MacOS.Process as Process
-from Arm64.MacOS.Process use Choice, Event, Status, plainChoice, withX18
+from Arm64.MacOS.Process use Choice, Event, Process, Status, plainChoice, withX18
 from Arm64.MacOS.Safe use append_nil
-from Arm64.MacOS.Share use Good, Here, InCell, Logs, Sharing, put_here
+from Arm64.MacOS.Share use Good, Here, Sharing, Shut, weaker
 from Arm64.MacOS.Threads use Threads
-from Arm64.MacOS.Views use Sees, allows_each, live, on
-from Arm64.Machine use Machine
-from Arm64.Proofs.Memory use after, allows_of, perm_write, plus_zero, read_congr
-from Arm64.Proofs.Run use CodeAt, get?_lt, step_code, wordAt, wrote
-from Arm64.State use Addr, Memory, allows, put, read, setByte, write
-from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌<◌, ◌≤◌
-from RattleArm64.Assembly use words
-from RattleArm64.Code use Code
-from RattleArm64.Meaning use Bytes, Cells
-from RattleArm64.Proofs.Memory use Has
-from RattleArm64.Proofs.Scene use Goes, word_of
-from RattleArm64.Proofs.Sharing use Shares, left_of
+from Arm64.MacOS.Views use Sees, allows_each, live
+from Arm64.Machine use Machine, Result, step
+from Arm64.Proofs.Memory use after, allows_of, plus_zero, read_congr
+from Arm64.Proofs.Run use CodeAt, get?_lt, wordAt
+from Arm64.State use Addr, Memory, Perm, allows, put, setByte, write
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌<◌, ◌^◌
+from RattleArm64.Meaning use Bytes
+from RattleArm64.Proofs.Memory use Has, address_number, number_address
+from RattleArm64.Proofs.Scene use Goes
+from RattleArm64.Rules use Laws, Logs, Rules, Situation
 from X86.Init use
-    BitVec, addBits, addNat, eqBits, eqNat, inl, inr, if◌then◌else◌, ◌#◌, ◌+◌, ◌==◌, ◌>>>◌, ◌∈◌,
-    ◌≢◌, ◌⊎◌
-from X86.Proofs.Basics use eq_of_beq
+    BitVec, addBits, addNat, eqBits, eqNat, inl, inr, if◌then◌else◌, ◌#◌, ◌+◌, ◌==◌, ◌>>>◌, ◌⊎◌
+from X86.Proofs.Basics use by_cases, eq_of_beq
 use X86.Std.BitVec
 from X86.Std.BitVec use toNat, toNat_lt
 use X86.Std.Option
-from native.Nat use mod-eq_of_lt
 from std.Bool use Bool, false, false≢true, true
-from std.List use List, [], ◌++◌, ◌∷◌
-from std.Option use Option, none, some, some-injective
+from std.List use List, [], ◌++◌
+from std.Logic use ◌≢◌
+from std.Option use some, some-injective
 from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 
 -- ---- Memory
 
 -- A write changes the bytes that it is for, and no others.
-write_where : (n : ℕ) (m : Memory) (c : Addr) (x : BitVec (8 * n)) (a : Addr)
+pub write_where : (n : ℕ) (m : Memory) (c : Addr) (x : BitVec (8 * n)) (a : Addr)
     → ((write m c n x).byte a ≡ m.byte a) ⊎ ((k : ℕ) × (k < n) × (a ≡ c + k # 64))
 unfolding write setByte put
 write_where zero m c x a = inl refl
@@ -64,304 +57,215 @@ write_where (suc n) m c x a =
     go (inl is) false other = inl (is ∙ ap (λ b. if b then BitVec.setWidth 8 x else m.byte a) other)
     go (inr (k, less, is)) b _ = inr (suc k, omega less, is ∙ after c k)
 
--- Code that a thread sees is there.
-code_seen : (v m : Memory) (entry : Addr) (code : List (BitVec 32))
-    → Sees v m
-    → CodeAt v entry code
-    → CodeAt m entry code
-code_seen v m entry code sees it = record {
-  aligned = it.aligned;
-  low = it.low;
-  words = λ i w found.
-      sym (
-        read_congr v m (wordAt entry i) 4 λ k less. sees.code _ (
-          allows_each v (λ p. p.exec) (wordAt entry i) 4 (it.rights i (get?_lt code i w found)) k
-            less))
-      ∙ it.words i w found;
-  rights = λ i less.
-      allows_of m (λ p. p.exec) (wordAt entry i) 4
-        λ k small.
-          sees.runs _ (allows_each v (λ p. p.exec) (wordAt entry i) 4 (it.rights i less) k small);
-}
+-- Memory as numbers
+abbrev pub numbers : Memory → Bytes
+numbers m a = toNat (m.byte (a # 64))
 
-as_number : {n : ℕ} (x : BitVec n) → toNat x # n ≡ x
-unfolding BitVec.ofNat BitVec.toNat
-as_number x = BitVec.ext _ _ (mod-eq_of_lt (toNat_lt x))
+abbrev pub read_write : Perm
+read_write = record { read = true; write = true; exec = false }
 
--- ---- What a program's rules must say besides
-
-pub record Settled (S : Sharing) : Type 0 where
-  -- What always holds says nothing of the bytes that a thread may write.
-  pub quiet : {count : ℕ} {logs : Logs} {trace : List Event} {m : Memory}
-      → S.Fine count logs trace m
-      → (me : ℕ) → me < count
-      → (m' : Memory) → m'.perm ≡ m.perm
-      → ((a : Addr) → (S.perm me (logs me) a).write ≡ false → m'.byte a ≡ m.byte a)
-      → S.Fine count logs trace m'
-  -- A thread may do no more than the process.
-  pub covers : {count : ℕ} {logs : Logs} {trace : List Event} {m : Memory}
-      → S.Fine count logs trace m
-      → (me : ℕ) → me < count
-      → Sees (record { byte = m.byte; perm = S.perm me (logs me) }) m
-  -- The process may read and write cells.
-  pub open_ : {count : ℕ} {logs : Logs} {trace : List Event} {m : Memory}
-      → S.Fine count logs trace m
-      → (a : Addr) (n : ℕ) → S.Cell a n
-      → (allows m (λ p. p.read) a n ≡ true) × (allows m (λ p. p.write) a n ≡ true)
-  -- A thread may always run the same code.
-  pub runs :
-      (me : ℕ) (log log' : List Event) (a : Addr) → (S.perm me log a).exec ≡ (S.perm me log' a).exec
-
--- Memory once `left` was written there
-unfoldable pub left_there : Memory → (address n : ℕ) (left : Option ℕ) → Memory
-left_there m address n none = m
-left_there m address n (some new) = write m (address # 64) n (new # (8 * n))
-
-mod _ (S : Sharing) (me : ℕ) where
-  -- The threads may be so when this one, with the log `out` and these bytes, finds `old` in a cell.
-  pub record Found (out : List Event) (bytes : Bytes) (address n old : ℕ) : Type 0 where
-    pub count : ℕ
-    pub logs : Logs
-    pub trace : List Event
-    pub memory : Memory
-    pub inside : me < count
-    pub is_log : logs me ≡ out
-    pub fresh : (j : ℕ) → count ≤ j → logs j ≡ []
-    pub fine : S.Fine count logs trace memory
-    pub view : Memory
-    pub sees : Sees view memory
-    pub perms : view.perm ≡ S.perm me out
-    pub has : Has view bytes
-    pub is_old : toNat (read memory (address # 64) n) ≡ old
-
-  -- `notes` is for the program to choose.
-  abbrev pub among : (notes : (address n old : ℕ) (left : Option ℕ) → List Event) → Cells
-  among notes = record {
-    is_cell = λ _ address n. S.Cell (address # 64) n;
-    finds = Found;
-    may = λ out bytes address n old left.
-        (it : Found out bytes address n old)
-        → S.Fine it.count (put it.logs me (out ++ notes address n old left)) it.trace
-            (left_there it.memory address n left);
-    notes = notes;
-    then = λ out bytes address n old left now.
-        (it : Found out bytes address n old) × Has (left_there it.memory address n left) now;
+mod _ (mine : ℕ → Bool) (rules : Rules) (laws : Laws mine rules) (task : BitVec 32) (first : Memory)
+    (owned : (a : ℕ) → mine a ≡ true → (a < 2 ^ 56) × (first.perm (a # 64) ≡ read_write)) where
+  -- What the rules let a thread use. All may run the program's code.
+  abbrev pub perm_of : (me : ℕ) → List Event → Addr → Perm
+  perm_of me log a = record {
+    read = (rules.rights me log).may_read (toNat a);
+    write = (rules.rights me log).may_write (toNat a);
+    exec = (first.perm a).exec;
   }
 
-  mod _ (laws : Settled S) (post : Status → List Event → Type 0) where
-    -- The thread does well, whatever the others do.
-    abbrev pub Well : List Event → Machine → Type 0
-    Well out s = (n : ℕ) → Good S post n me out s.regs s.mem
+  pub owned_byte : (a : Addr) → mine (toNat a) ≡ true → first.perm a ≡ read_write
+  owned_byte a is = ap first.perm (sym (number_address a)) ∙ (owned (toNat a) is).1
 
-    -- Steps on its own bytes, one after the other
-    pub goes_well : {out : List Event} {s : Machine} → Goes (Well out) s → Well out s
+  pub never_code : (a : Addr) → mine (toNat a) ≡ true → (first.perm a).exec ≡ false
+  never_code a is = ap (λ p. p.exec) (owned_byte a is)
+
+  pub shut : (me : ℕ) (log : List Event) (a : Addr)
+      → mine (toNat a) ≡ true
+      → ((rules.rights me log).may_read (toNat a) ≡ false)
+        × ((rules.rights me log).may_write (toNat a) ≡ false)
+      → Shut (perm_of me log a)
+  shut me log a is none_there = record {
+    read = none_there.0;
+    write = none_there.1;
+    exec = never_code a is;
+  }
+
+  pub cell_byte :
+      (a : Addr) (n k : ℕ) → rules.is_cell (toNat a) n → k < n → toNat (a + k # 64) ≡ toNat a + k
+  unfolding BitVec.add BitVec.ofNat BitVec.toNat
+  cell_byte a n k cell less = omega ((owned _ (laws.cells_mine (toNat a) n k cell less)).0)
+
+  abbrev pub shared : Sharing
+  shared = record {
+    task = task;
+    perm = perm_of;
+    Cell = λ a n. rules.is_cell (toNat a) n;
+    Fine = λ count logs trace m.
+        (m.perm ≡ first.perm)
+        × ((a : Addr) → (first.perm a).exec ≡ true → m.byte a ≡ first.byte a)
+        × rules.Fine count logs trace (numbers m);
+    apart = λ {count} {logs} {trace} {m} fine i j li lj other a may.
+        shut j (logs j) a (laws.writes_mine i (logs i) (toNat a) may)
+          (laws.apart fine.2 i j li lj other (toNat a) may);
+    hidden = λ {count} {logs} {trace} {m} fine i less a n cell k small.
+        let is = cell_byte a n k cell small in
+        shut i (logs i) (a + k # 64) (ap mine is ∙ laws.cells_mine (toNat a) n k cell small) (
+          subst
+            (λ b.
+              ((rules.rights i (logs i)).may_read b ≡ false)
+              × ((rules.rights i (logs i)).may_write b ≡ false))
+            (sym is) (laws.hidden fine.2 i less (toNat a) n k cell small));
+    cells = λ a b n l one other i j li lj same.
+        let it =
+          laws.cells (toNat a) (toNat b) n l i j one other li lj
+            (sym (cell_byte a n i one li) ∙ ap toNat same ∙ cell_byte b l j other lj) in
+        (BitVec.ext a b it.0, it.1);
+  }
+
+  -- A thread may do no more than the process.
+  pub covers : (me : ℕ) (log : List Event) (m : Memory)
+      → m.perm ≡ first.perm
+      → Sees (record { byte = m.byte; perm = perm_of me log }) m
+  covers me log m perms = record {
+    reads = λ a h.
+        ap (λ f. (f a).read) perms
+        ∙ ap (λ p. p.read) (owned_byte a (laws.reads_mine me log (toNat a) h));
+    writes = λ a h.
+        ap (λ f. (f a).write) perms
+        ∙ ap (λ p. p.write) (owned_byte a (laws.writes_mine me log (toNat a) h));
+    runs = λ a h. ap (λ f. (f a).exec) perms ∙ h;
+    known = λ _ _. refl;
+    code = λ _ _. refl;
+  }
+
+  -- The process may read and write cells.
+  pub open_cell : (a : Addr) (n : ℕ) (m : Memory)
+      → m.perm ≡ first.perm
+      → rules.is_cell (toNat a) n
+      → (allows m (λ p. p.read) a n ≡ true) × (allows m (λ p. p.write) a n ≡ true)
+  open_cell a n m perms cell =
+      (allows_of m (λ p. p.read) a n λ k less. ap (λ p. p.read) (each k less),
+        allows_of m (λ p. p.write) a n λ k less. ap (λ p. p.write) (each k less))
+    where
+      each : (k : ℕ) → k < n → m.perm (a + k # 64) ≡ read_write
+      each k less =
+          ap (λ f. f (a + k # 64)) perms
+          ∙ owned_byte (a + k # 64)
+              (ap mine (cell_byte a n k cell less) ∙ laws.cells_mine (toNat a) n k cell less)
+
+  -- What a thread puts into its own bytes changes nothing for the others.
+  pub settled : {count : ℕ} {logs : Logs} {trace : List Event} {m : Memory}
+      → shared.Fine count logs trace m
+      → (me : ℕ) → me < count
+      → (m' : Memory) → m'.perm ≡ m.perm
+      → ((a : Addr) → (perm_of me (logs me) a).write ≡ false → m'.byte a ≡ m.byte a)
+      → shared.Fine count logs trace m'
+  settled {count} {logs} {trace} {m} fine me inside m' perms same = (perms ∙ fine.0,
+      λ a code.
+        same a (
+          by_cases (perm_of me (logs me) a).write
+            (λ may. absurd (false≢true
+                (sym (never_code a (laws.writes_mine me (logs me) (toNat a) may)) ∙ code)))
+            λ not. not)
+        ∙ fine.1 a code,
+      laws.quiet fine.2 me inside (numbers m') λ a small not.
+        ap toNat
+          (same (a # 64) (ap (rules.rights me (logs me)).may_write (address_number a small) ∙ not)))
+
+  -- The program's code is always there.
+  pub code_in : (entry : Addr) (code : List (BitVec 32)) (v : Memory)
+      → CodeAt first entry code
+      → ((a : Addr) → (v.perm a).exec ≡ (first.perm a).exec)
+      → ((a : Addr) → (first.perm a).exec ≡ true → v.byte a ≡ first.byte a)
+      → CodeAt v entry code
+  code_in entry code v it perms same = record {
+    aligned = it.aligned;
+    low = it.low;
+    words = λ i w found.
+        read_congr v first (wordAt entry i) 4 (λ k less. same _ (
+          allows_each first (λ p. p.exec) (wordAt entry i) 4 (it.rights i (get?_lt code i w found))
+            k less))
+        ∙ it.words i w found;
+    rights = λ i less.
+        allows_of v (λ p. p.exec) (wordAt entry i) 4
+          λ k small.
+            perms (wordAt entry i + k # 64)
+            ∙ allows_each first (λ p. p.exec) (wordAt entry i) 4 (it.rights i less) k small;
+  }
+
+  mod _ (post : Status → List Event → Type 0) (me : ℕ) where
+    -- The thread does so many steps well, whatever the others do.
+    abbrev pub Does : ℕ → List Event → Machine → Type 0
+    Does n log s = Good shared post n me log s.regs s.mem
+
+    abbrev pub situation_of :
+        {log : List Event} {s : Machine} {p : Threads} {logs : Logs} {trace : List Event}
+        (bytes : Bytes)
+        → Here shared post me log s.regs s.mem p logs trace
+        → Has s.mem bytes
+        → Situation rules me log bytes
+    situation_of {log} {s} {p} {logs} {trace} bytes here has = record {
+      count = p.count;
+      logs = logs;
+      trace = trace;
+      memory = numbers p.mem;
+      inside = here.inside;
+      is_log = here.is_log;
+      fresh = here.fresh;
+      fine = here.fine.2;
+      seen = λ a small may.
+          sym (has a small)
+          ∙ ap toNat (
+              here.sees.known (a # 64) (
+                ap (λ f. (f (a # 64)).read) here.perms
+                ∙ ap (rules.rights me log).may_read (address_number a small)
+                ∙ may));
+      are_bytes = λ a. toNat_lt (p.mem.byte (a # 64));
+    }
+
+    -- One step on its own bytes, which nobody else sees
+    pub does_one : {n : ℕ} {log : List Event} {s t : Machine}
+        → step s ≡ Result.ok t
+        → ((v : BitVec 64) → Does n log (withX18 t v))
+        → Does (suc n) log s
     unfolding Good live Process.step Process.continue withX18
-    goes_well (Goes.here it) n = it n
-    goes_well (Goes.next first rest) zero = tt
-    goes_well {out} {s} (Goes.next {t = t} first rest) (suc n) = λ p logs trace here.
-        own_step S post (Good S post n) me out s.regs s.mem p logs trace here
+    does_one {n} {log} {s} {t} first_ rest = λ p logs trace here.
+        own_step shared post (Good shared post n) me log s.regs s.mem p logs trace here
           (plainChoice, ap Option.isSome (goes_to plainChoice))
           λ c e q is.
             subst
-              (λ (x : List Event × Process.Process).
-                Arm64.MacOS.Own.Quiet S post (Good S post n) me out s.mem p logs trace x.0 x.1
+              (λ (x : List Event × Process).
+                Quiet shared post (Good shared post n) me log s.mem p logs trace x.0 x.1
                 ⊎ ((x.1.status ≢ Status.running) × post x.1.status (trace ++ x.0)))
-              (some-injective _ _ (sym (goes_to c) ∙ is))
-              (inl (quiet p logs trace here c (goes_well (rest c.x18) n)))
+              (some-injective _ _ (sym (goes_to c) ∙ is)) (inl (quiet p logs trace here c))
       where
-        then_ : Choice → Process.Process
+        then_ : Choice → Process
         then_ c = record { machine = withX18 t c.x18; status = Status.running }
 
         goes_to : (c : Choice) → Process.step (live s.regs s.mem) c ≡ some ([], then_ c)
-        goes_to c = ap (λ o. Process.continue s c o) first
+        goes_to c = ap (λ o. Process.continue s c o) first_
 
         quiet : (p : Threads) (logs : Logs) (trace : List Event)
-            → Here S post me out s.regs s.mem p logs trace
-            → (c : Choice) → Good S post n me out (withX18 t c.x18).regs t.mem
-            → Arm64.MacOS.Own.Quiet S post (Good S post n) me out s.mem p logs trace [] (then_ c)
-        quiet p logs trace here c well = record {
+            → Here shared post me log s.regs s.mem p logs trace
+            → (c : Choice)
+            → Quiet shared post (Good shared post n) me log s.mem p logs trace [] (then_ c)
+        quiet p logs trace here c = record {
           running = refl;
-          keeps = ap (S.perm me) (append_nil out);
+          keeps = ap (perm_of me) (append_nil log);
           fine = λ m within _.
-              subst (λ (x : Logs × List Event). S.Fine p.count x.0 x.1 m)
-                (λ j. (sym (same_logs logs me out here.is_log) j, sym (append_nil trace) j))
-                (laws.quiet here.fine me here.inside m within.perms λ a not.
+              subst (λ (x : Logs × List Event). shared.Fine p.count x.0 x.1 m)
+                (λ j. (sym (same_logs logs me log here.is_log) j, sym (append_nil trace) j))
+                (settled here.fine me here.inside m within.perms λ a not.
                   within.others a
-                    (ap (λ f. (f a).write) (here.perms ∙ ap (S.perm me) (sym here.is_log)) ∙ not));
+                    (ap (λ f. (f a).write) (here.perms ∙ ap (perm_of me) (sym here.is_log)) ∙ not));
           good =
-              subst (λ o. Good S post n me o (withX18 t c.x18).regs t.mem) (sym (append_nil out))
-                well;
+              subst (λ o. Good shared post n me o (withX18 t c.x18).regs t.mem)
+                (sym (append_nil log)) (rest c.x18);
         }
 
-    -- ---- One operation
-
-    mod _ (notes : (address n old : ℕ) (left : Option ℕ) → List Event) (entry : Addr)
-        (code : Code) where
-      left_is : (m : Memory) (address n : ℕ) (change : Option (BitVec (8 * n) → BitVec (8 * n)))
-          → leaves m (address # 64) n change
-            ≡ left_there m address n (left_of change (read m (address # 64) n))
-      unfolding leaves left_there left_of BitVec.ofNat BitVec.toNat
-      left_is m address n none = refl
-      left_is m address n (some f) =
-          ap (write m (address # 64) n) (sym (as_number (f (read m (address # 64) n))))
-
-      left_perm :
-          (m : Memory) (a : Addr) (n : ℕ) (change : Option (BitVec (8 * n) → BitVec (8 * n)))
-          → (leaves m a n change).perm ≡ m.perm
-      unfolding leaves
-      left_perm m a n none = refl
-      left_perm m a n (some f) = perm_write n m a (f (read m a n))
-
-      left_bytes :
-          (m : Memory) (a : Addr) (n : ℕ) (change : Option (BitVec (8 * n) → BitVec (8 * n)))
-          (b : Addr)
-          → ((leaves m a n change).byte b ≡ m.byte b) ⊎ ((k : ℕ) × (k < n) × (b ≡ a + k # 64))
-      unfolding leaves
-      left_bytes m a n none b = inl refl
-      left_bytes m a n (some f) b = write_where n m a (f (read m a n)) b
-
-      pub among_shares : Shares (among notes) (S.perm me) entry code Well
-      unfolding Good withX18 wrote
-      among_shares out s bytes i x address n change value loaded place found decodes perms has meets
-            under cell rest =
-          Goes.here λ fuel. elim fuel as (λ fuel. Good S post fuel me out s.regs s.mem) [
-            | zero ↦ tt
-            | suc fuel ↦ λ p logs trace here. one fuel p logs trace here
-          ]
-        where
-          a : Addr
-          a = address # 64
-
-          one : (fuel : ℕ) (p : Threads) (logs : Logs) (trace : List Event)
-              → Here S post me out s.regs s.mem p logs trace
-              → Arm64.MacOS.Share.Step S post (Good S post fuel) me out s.regs s.mem p logs trace
-          one fuel p logs trace here =
-              let m = p.mem in
-              let old = read m a n in
-              let there = code_seen s.mem m entry (words code) here.sees loaded in
-              let word = word_of code i x found in
-              let may = laws.open_ here.fine a n cell in
-              let known : decode (read m s.regs.pc 4) ≡ some x =
-                ap (λ pc. decode (read m pc 4)) place
-                ∙ ap decode (there.words i (encode x) word)
-                ∙ decodes in
-              let now : Machine = record {
-                regs = (wrote s (0 # 5) (value old)).regs;
-                mem = leaves m a n change;
-              } in
-              let it : Found out bytes address n (toNat old) = record {
-                count = p.count;
-                logs = logs;
-                trace = trace;
-                memory = m;
-                inside = here.inside;
-                is_log = here.is_log;
-                fresh = here.fresh;
-                fine = here.fine;
-                view = s.mem;
-                sees = here.sees;
-                perms = perms;
-                has = has;
-                is_old = refl;
-              } in
-              let next = rest old it in
-              let log = out ++ notes address n (toNat old) (left_of change old) in
-              let same_memory = left_is m address n change in
-              let fine : S.Fine p.count (put logs me log) trace (leaves m a n change) =
-                subst (S.Fine p.count (put logs me log) trace) (sym same_memory) (next.0 it) in
-              let view : Memory = record {
-                byte = (leaves m a n change).byte;
-                perm = S.perm me log;
-              } in
-              shared_step S post (Good S post fuel) me out s.regs s.mem p logs trace now here
-                (step_code (on s.regs m) entry (words code) i (encode x) x there place word decodes
-                  ∙ meets.runs m may.0 may.1)
-                (λ it used. fair it (
-                  subst (λ l. it ∈ l)
-                    (ap (Arm64.MacOS.Threads.ofInstr (on s.regs m)) known ∙ meets.uses m) used))
-                (record {
-                  perms = left_perm m a n change;
-                  bytes = λ b _. in_cell b (left_bytes m a n change b);
-                })
-                λ x18. record {
-                  did = notes address n (toNat old) (left_of change old);
-                  view = view;
-                  sees =
-                      subst
-                        (λ l.
-                          Sees (record { byte = (leaves m a n change).byte; perm = S.perm me l })
-                            (leaves m a n change))
-                        (put_here S post logs me log) (laws.covers fine me here.inside);
-                  perms = refl;
-                  fine = fine;
-                  good =
-                      goes_well
-                        (next.1 log (λ b. toNat ((leaves m a n change).byte (b # 64)))
-                          (record { regs = (withX18 now x18).regs; mem = view }) x18 refl (it,
-                            λ b small.
-                              ap (λ (m : Memory). toNat (m.byte (b # 64))) (sym same_memory))
-                          refl (code_stays p logs trace here log) refl λ b small. refl)
-                        fuel;
-                }
-            where
-              fair : (it : Arm64.MacOS.Threads.Use)
-                  → it ∈ [
-                    record {
-                      address = a;
-                      bytes = n;
-                      writes = Arm64.MacOS.Atomics.does_write change;
-                      ordered = true;
-                    },
-                  ]
-                  → Arm64.MacOS.Share.Fair S post s.mem it
-              fair it ◌∈◌.head = inr (cell, refl)
-              fair it (◌∈◌.tail there) = elim there [ ]
-
-              in_cell : (b : Addr)
-                  → ((leaves p.mem a n change).byte b ≡ p.mem.byte b)
-                    ⊎ ((k : ℕ) × (k < n) × (b ≡ a + k # 64))
-                  → ((leaves p.mem a n change).byte b ≡ p.mem.byte b) ⊎ InCell S b
-              in_cell b (inl is) = inl is
-              in_cell b (inr (k, less, is)) =
-                  inr (record { cell = a; size = n; is = cell; k = k; less = less; at = is })
-
-              code_stays : (p : Threads) (logs : Logs) (trace : List Event)
-                  → Here S post me out s.regs s.mem p logs trace
-                  → (log : List Event)
-                  → CodeAt
-                      (record { byte = (leaves p.mem a n change).byte; perm = S.perm me log })
-                      entry
-                      (words code)
-              code_stays p logs trace here log = record {
-                aligned = loaded.aligned;
-                low = loaded.low;
-                words = λ i w found.
-                    read_congr _ s.mem (wordAt entry i) 4 (λ k less. stays _ (
-                      allows_each s.mem (λ p. p.exec) (wordAt entry i) 4
-                        (loaded.rights i (get?_lt (words code) i w found)) k less))
-                    ∙ loaded.words i w found;
-                rights = λ i less.
-                    allows_of _ (λ p. p.exec) (wordAt entry i) 4
-                      λ k small.
-                        laws.runs me log out _
-                        ∙ ap (λ f. (f (wordAt entry i + k # 64)).exec) (sym perms)
-                        ∙ allows_each s.mem (λ p. p.exec) (wordAt entry i) 4 (loaded.rights i less)
-                            k small;
-              }
-                where
-                  -- Code is in no cell.
-                  stays : (b : Addr)
-                      → (s.mem.perm b).exec ≡ true
-                      → (leaves p.mem a n change).byte b ≡ s.mem.byte b
-                  stays b may = go (left_bytes p.mem a n change b)
-                    where
-                      go :
-                          ((leaves p.mem a n change).byte b ≡ p.mem.byte b)
-                            ⊎ ((k : ℕ) × (k < n) × (b ≡ a + k # 64))
-                          → (leaves p.mem a n change).byte b ≡ s.mem.byte b
-                      go (inl is) = is ∙ sym (here.sees.code b may)
-                      go (inr (k, less, is)) = absurd (false≢true (
-                            sym (S.hidden here.fine me here.inside a n cell k less).exec
-                            ∙ ap (λ b. (S.perm me (logs me) b).exec) (sym is)
-                            ∙ ap (λ f. (f b).exec) (ap (S.perm me) here.is_log ∙ sym perms)
-                            ∙ may))
+    pub does_goes : {n : ℕ} {log : List Event} {s : Machine} → Goes (Does n log) s → Does n log s
+    unfolding withX18
+    does_goes (Goes.here it) = it
+    does_goes {n} {log} {s} (Goes.next first_ rest) =
+        weaker shared post n me log s.regs s.mem (does_one first_ λ v. does_goes (rest v))

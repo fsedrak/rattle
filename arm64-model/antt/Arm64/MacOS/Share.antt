@@ -37,6 +37,8 @@ pub record Shut (p : Perm) : Type 0 where
 
 -- How the threads of a program share memory
 pub record Sharing : Type 1 where
+  -- The name that the process has for itself
+  pub task : BitVec 32
   -- What a thread with this log may use
   pub perm : (me : Nat) → List Event → Addr → Perm
   pub Cell : Addr → Nat → Type 0
@@ -79,6 +81,7 @@ mod _ (S : Sharing) (post : Status → List Event → Type 0) where
       (trace : List Event) : Type 0 where
     pub running : p.status ≡ Status.running
     pub mine : p.regs me ≡ some r
+    pub task : p.task ≡ S.task
     pub inside : me < p.count
     pub is_log : logs me ≡ log
     pub fine : S.Fine p.count logs trace p.mem
@@ -111,6 +114,7 @@ mod _ (S : Sharing) (post : Status → List Event → Type 0) where
     pub regs : Regs
     pub view : Memory
     pub running : q.status ≡ Status.running
+    pub task : q.task ≡ p.task
     pub mine : q.regs me ≡ some regs
     pub sees : Sees view q.mem
     pub perms : view.perm ≡ S.perm me (log ++ did)
@@ -154,6 +158,7 @@ mod _ (S : Sharing) (post : Status → List Event → Type 0) where
 
   pub record All (n : Nat) (q : Threads) (logs : Logs) (trace : List Event) : Type 0 where
     pub running : q.status ≡ Status.running
+    pub task : q.task ≡ S.task
     pub fine : S.Fine q.count logs trace q.mem
     pub fresh : (j : Nat) → q.count ≤ j → (q.regs j ≡ none) × (logs j ≡ [])
     pub each : (j : Nat) → j < q.count → One n j q logs
@@ -195,6 +200,7 @@ mod _ (S : Sharing) (post : Status → List Event → Type 0) where
         regs = o.regs;
         view = o.view;
         running = o.running;
+        task = o.task;
         mine = o.mine;
         sees = o.sees;
         perms = o.perms;
@@ -230,6 +236,7 @@ mod _ (S : Sharing) (post : Status → List Event → Type 0) where
       let one = all.each i less in
       record {
         running = all.running;
+        task = all.task;
         mine = one.is;
         inside = less;
         is_log = refl;
@@ -439,6 +446,7 @@ mod _ (S : Sharing) (post : Status → List Event → Type 0) where
       → All n q' (put logs i (logs i ++ o.did)) (trace ++ e)
   after_step n q q' logs trace e i all less o = record {
     running = o.running;
+    task = o.task ∙ all.task;
     fine = o.fine;
     fresh = λ j past. fresh j past o.threads;
     each = λ j inside.
@@ -626,8 +634,10 @@ mod _ (S : Sharing) (post : Status → List Event → Type 0) where
 -- ## Programs
 
 -- How the threads of a program that starts as `p` share memory, and why its first thread does well
-pub record Plan (post : Status → List Event → Type 0) (p : Process) : Type 1 where
+pub record Plan (post : Status → List Event → Type 0) (p : Process) (task : BitVec 32)
+    : Type 1 where
   pub sharing : Sharing
+  pub is_task : sharing.task ≡ task
   pub fine : sharing.Fine 1 (λ _. []) [] p.machine.mem
   pub view : Memory
   pub sees : Sees view p.machine.mem
@@ -635,13 +645,14 @@ pub record Plan (post : Status → List Event → Type 0) (p : Process) : Type 1
   pub good : (n : Nat) → Good sharing post n 0 [] p.machine.regs view
 
 all_of_plan :
-    (post : Status → List Event → Type 0) (p : Process) (task : BitVec 32) (plan : Plan post p)
+    (post : Status → List Event → Type 0) (p : Process) (task : BitVec 32) (plan : Plan post p task)
     (n : Nat)
     → p.status ≡ Status.running
     → All plan.sharing post n (alone p task) (λ _. []) []
 unfolding alone
 all_of_plan post p task plan n running = record {
   running = running;
+  task = sym plan.is_task;
   fine = plan.fine;
   fresh = λ j past. (ap (λ b. if b then some p.machine.regs else none) (nonzero j past), refl);
   each = λ j less. first j (zero_of j less);
@@ -668,9 +679,9 @@ all_of_plan post p task plan n running = record {
 -- A program with such a plan for every way in which macOS may start it is correct.
 pub correct_of_plans : (f : File) (post : Inputs → Status → List Event → Type 0)
     → Option.isSome (parse f) ≡ true
-    → ((image : Image) (slide : Addr) (inputs : Inputs) (p : Process)
+    → ((image : Image) (slide : Addr) (inputs : Inputs) (p : Process) (task : BitVec 32)
         → Started f image slide inputs p
-        → Plan (post inputs) p)
+        → Plan (post inputs) p task)
     → CorrectThreads f post
 correct_of_plans f post loadable plans = record {
   loadable = loadable;
@@ -696,12 +707,12 @@ correct_of_plans f post loadable plans = record {
         (es : List Event) (q : Threads)
         → Started f image slide inputs p
         → Runs (alone p task) n es q
-        → (plan : Plan (post inputs) p) × (((logs : Logs) × All plan.sharing
+        → (plan : Plan (post inputs) p task) × (((logs : Logs) × All plan.sharing
                 (post inputs)
                 1 q logs es)
             ⊎ ((q.status ≢ Status.running) × post inputs q.status es))
     ends image slide inputs p task n es q start runs =
-        let plan = plans image slide inputs p start in
+        let plan = plans image slide inputs p task start in
         (plan,
           many_steps plan.sharing (post inputs) n 1 (alone p task) q (λ _. []) [] es
             (all_of_plan (post inputs) p task plan (n + 1) start.running) runs)

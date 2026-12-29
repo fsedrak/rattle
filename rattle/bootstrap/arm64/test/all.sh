@@ -19,6 +19,7 @@ python3 test/functions.py "${1:-1}" "${2:-100}"
 python3 test/executables.py "${1:-1}" "${2:-100}"
 python3 test/floats.py "${1:-1}" 200000
 python3 test/files.py "${1:-1}" "${2:-100}"
+python3 test/threads.py
 if [[ -d ../../build/arm64-tests/steps ]]; then
   python3 test/rattle.py
 else

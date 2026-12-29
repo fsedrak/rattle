@@ -4,38 +4,43 @@
 -- start to its exit, however macOS loads it and answers its calls.
 
 from Arm64.MacOS.MachO use In, segmentAt
-from Arm64.MacOS.Process use Correct, Inputs, Status, Table
-from Arm64.MacOS.Safe use Post, Safe, Safe-exit, correct_of_each
+from Arm64.MacOS.Process use Correct, Event, Inputs, Process, Started, Status, Table
+from Arm64.MacOS.Safe use Post, Safe, correct_of_each
 from Arm64.Machine use Machine
 from Arm64.Proofs.Run use CodeAt, get?_lt, run_movz, wordAt
-from Arm64.State use Addr, Memory
+from Arm64.State use Addr, Memory, Perm
 from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌<◌, ◌^◌, ◌≤◌
 from Rattle.assembler.specs.Machine use load
 from RattleArm64.Assembly use both, survives, survives_decodes, words
-from RattleArm64.Code use Code
-from RattleArm64.Functions use Function, are_laid, spilled_count, start_of
-from RattleArm64.Meaning use Bytes, Called, World, alone
+from RattleArm64.Code use Code, image_register, limit_register, thread_register
+from RattleArm64.Functions use Function, are_laid, spilled_count, start_length, start_of
+from RattleArm64.Launch use park_code
+from RattleArm64.Meaning use Bytes, Called, Cells, World, alone, outside
 use RattleArm64.Program as Program
 from RattleArm64.Program use
     Program, base, code_start, data_start, file, functions_code, image, links, page, places_of,
     program_code, stack_size, start_code
 from RattleArm64.Proofs.Alone use alone_shares
-from RattleArm64.Proofs.Asking use byte_of, run_svc
+from RattleArm64.Proofs.Asking use Asked, byte_of, run_svc
 from RattleArm64.Proofs.Calls use low_byte
 use RattleArm64.Proofs.File as File
 from RattleArm64.Proofs.File use Sizes, file_read
+from RattleArm64.Proofs.Frames use Trapped
 from RattleArm64.Proofs.Functions use Placed, runs_bl, runs_function, runs_statement, setting_at
+from RattleArm64.Proofs.Launch use Threaded
 use RattleArm64.Proofs.Loaded as Loaded
 from RattleArm64.Proofs.Memory use address_number, number_address, read_load
 from RattleArm64.Proofs.Process use Ends, answers_all, ends, trapped_ends
 from RattleArm64.Proofs.Scene use
     Bare, Goes, Lies, Setting, Stands, differs, in_first, in_second, length-append, lies_head,
     lies_tail, put_any, register, stands_at, step_bare
+from RattleArm64.Proofs.Sharing use Shares
 from RattleArm64.Proofs.Start use finds_image, finds_limit
 from RattleArm64.Proofs.Steps use zero_wide
 from RattleArm64.Theorem use each_survives
-from RattleArm64.Theorem.Functions use Found, found_at, zero_first
+from RattleArm64.Theorem.Functions use Found, found_at, last_ends, zero_first
 from RattleMini.Item use Item
+from RattleMiniProof.Machine.Meaning use AllIn, Rights
 use X86.Base.Bits
 from X86.Init use BitVec, addBits, addNat, inl, inr, subBits, subNat, ◌#◌, ◌+◌, ◌-◌, ◌⊎◌
 use X86.Std.BitVec
@@ -46,7 +51,7 @@ use X86.Std.Option
 from native.Bool use eqb, leb, ltb
 from native.Decide use dec_lt, ℕ_discrete
 from std.Bool use Bool, cond, false, false≢true, true, ◌&&◌, ◌||◌
-from std.List use List, [], ◌∷◌
+from std.List use List, [], ◌++◌, ◌∷◌
 from std.Logic use ◌≢◌
 from std.Option use Option, none, none-ne-some, some, some-injective
 from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
@@ -133,23 +138,23 @@ Means program post =
 
 -- ---- What `links` checks
 
-record Linked (program : Program) : Type 0 where
-  first : Function
-  is_first : get? program.functions 0 ≡ some first
-  few_given : first.parameters ≤ 3
-  laid :
+pub record Linked (program : Program) : Type 0 where
+  pub first : Function
+  pub is_first : get? program.functions 0 ≡ some first
+  pub few_given : first.parameters ≤ 3
+  pub laid :
       are_laid
         (places_of program)
         (start_of (places_of program) program.functions)
         (length program.functions)
         program.functions 0
       ≡ true
-  survive : List.all (program_code program) survives ≡ true
-  sizes : Sizes program
-  statics_low : List.all program.statics (λ offset. ltb offset (2 ^ 30)) ≡ true
+  pub survive : List.all (program_code program) survives ≡ true
+  pub sizes : Sizes program
+  pub statics_low : List.all program.statics (λ offset. ltb offset (2 ^ 30)) ≡ true
 
-linked : (program : Program) → links program ≡ true → Linked program
-unfolding links Program.starts_well program_code start_code
+pub linked : (program : Program) → links program ≡ true → Linked program
+unfolding links Program.starts_well program_code start_code park_code
 linked program ok =
     let h1 = both ok in
     let h2 = both h1.1 in
@@ -170,7 +175,7 @@ linked program ok =
             omega
               (length-append (functions_code program)
                   (start_code (length (functions_code program))),
-                seven (length (functions_code program)));
+                fifteen (length (functions_code program)));
         data_fits = leb_true _ _ h5.0;
         small = leb_true _ _ h6.0;
       };
@@ -180,8 +185,8 @@ linked program ok =
     leb_true : (a b : ℕ) → leb a b ≡ true → a ≤ b
     leb_true a b h = grind
 
-    seven : (n : ℕ) → length (start_code n) ≡ 7
-    seven n = refl
+    fifteen : (n : ℕ) → length (start_code n) ≡ 15
+    fifteen n = refl
 
     first_of : (l : List Function)
         → Program.starts_well l ≡ true
@@ -191,7 +196,7 @@ linked program ok =
 
 -- ---- Where the first function's code is, and what it may touch
 
-one_of_is : (start size a : ℕ) → one_of start size a ≡ true → (start ≤ a) × (a < start + size)
+pub one_of_is : (start size a : ℕ) → one_of start size a ≡ true → (start ≤ a) × (a < start + size)
 unfolding one_of
 one_of_is start size a h = let it = both h in (less it.0, below it.1)
   where
@@ -201,7 +206,7 @@ one_of_is start size a h = let it = both h in (less it.0, below it.1)
     below : {a b : ℕ} → ltb a b ≡ true → a < b
     below h = grind
 
-is_one_of : (start size a : ℕ) → start ≤ a → a < start + size → one_of start size a ≡ true
+pub is_one_of : (start size a : ℕ) → start ≤ a → a < start + size → one_of start size a ≡ true
 unfolding one_of
 is_one_of start size a above under = grind
 
@@ -231,35 +236,35 @@ stack_is_mine image size top room a enough above under =
     second (one_of (image + data_start) size a) (is_one_of _ _ a above (omega (under, enough)))
 
 -- The process at its start, but for its status
-record Ready (program : Program) (signature : ℕ → BitVec 8) (slide : Addr) (inputs : Inputs)
+pub record Ready (program : Program) (signature : ℕ → BitVec 8) (slide : Addr) (inputs : Inputs)
     (s : Machine) (top : ℕ) : Type 0 where
-  there : In (image program) (file program signature) slide s.mem
-  whole : toNat slide % page ≡ 0
-  low : toNat slide < 2 ^ 46
-  place : s.regs.pc ≡ slide + (base + (code_start + 4 * length (functions_code program))) # 64
-  stack_is : register s 31 ≡ top
-  stack_whole : top % 16 ≡ 0
-  stack_low : (stack_size ≤ top) × (top < 2 ^ 47)
-  stack_perm : (i : ℕ)
+  pub there : In (image program) (file program signature) slide s.mem
+  pub whole : toNat slide % page ≡ 0
+  pub low : toNat slide < 2 ^ 46
+  pub place : s.regs.pc ≡ slide + (base + (code_start + 4 * length (functions_code program))) # 64
+  pub stack_is : register s 31 ≡ top
+  pub stack_whole : top % 16 ≡ 0
+  pub stack_low : (stack_size ≤ top) × (top < 2 ^ 47)
+  pub stack_perm : (i : ℕ)
       → i < stack_size
       → s.mem.perm (s.regs.x (31 # 5) - suc i # 64)
         ≡ record { read = true; write = true; exec = false }
-  stack_apart : (i a : ℕ)
+  pub stack_apart : (i a : ℕ)
       → i < stack_size
       → Option.isSome (segmentAt (image program) a) ≡ true
       → s.regs.x (31 # 5) - suc i # 64 ≢ slide + a # 64
-  room_low : top + inputs.room < 2 ^ 47
-  room_perm : (i : ℕ)
+  pub room_low : top + inputs.room < 2 ^ 47
+  pub room_perm : (i : ℕ)
       → i < inputs.room
       → s.mem.perm (s.regs.x (31 # 5) + i # 64) ≡ record { read = true; write = true; exec = false }
-  room_apart : (i a : ℕ)
+  pub room_apart : (i a : ℕ)
       → i < inputs.room
       → Option.isSome (segmentAt (image program) a) ≡ true
       → s.regs.x (31 # 5) + i # 64 ≢ slide + a # 64
-  few : length inputs.arguments < 2 ^ 31
-  count : Bits.zext 32 (s.regs.x (0 # 5)) ≡ length inputs.arguments # 32
-  arguments : Table s.mem top (top + inputs.room) (register s 1) inputs.arguments
-  variables : Table s.mem top (top + inputs.room) (register s 2) inputs.variables
+  pub few : length inputs.arguments < 2 ^ 31
+  pub count : Bits.zext 32 (s.regs.x (0 # 5)) ≡ length inputs.arguments # 32
+  pub arguments : Table s.mem top (top + inputs.room) (register s 1) inputs.arguments
+  pub variables : Table s.mem top (top + inputs.room) (register s 2) inputs.variables
 
 -- The tables in terms of numbers
 listed : (m : Memory) (low high table : ℕ) (texts : List (List (BitVec 8)))
@@ -300,23 +305,23 @@ count_is x n small is =
 mod _ (program : Program) (signature : ℕ → BitVec 8) (l : Linked program) (slide : Addr)
     (inputs : Inputs) (s : Machine) (top : ℕ)
     (ready : Ready program signature slide inputs s top) where
-  abbrev first_byte : ℕ
+  abbrev pub first_byte : ℕ
   first_byte = toNat slide + base
 
-  abbrev entry : Addr
+  abbrev pub entry : Addr
   entry = (first_byte + code_start) # 64
 
   abbrev world : World
   world = world_of program first_byte top inputs.room
 
-  abbrev bytes : Bytes
+  abbrev pub bytes : Bytes
   bytes a = toNat (s.mem.byte (a # 64))
 
-  is_code : CodeAt s.mem entry (words (program_code program))
+  pub is_code : CodeAt s.mem entry (words (program_code program))
   is_code =
       Loaded.code_loaded program signature l.sizes slide s.mem ready.there ready.whole ready.low
 
-  entry_is : toNat entry ≡ first_byte + code_start
+  pub entry_is : toNat entry ≡ first_byte + code_start
   entry_is = Loaded.entry_is program signature l.sizes slide s.mem ready.there ready.whole ready.low
 
   -- An address in the stack, as `Started` has it
@@ -361,7 +366,7 @@ mod _ (program : Program) (signature : ℕ → BitVec 8) (l : Linked program) (s
     | inr h ↦ let it = one_of_is _ _ a h in inr (it.0, omega (it.1, ready.stack_low.0))
   ]
 
-  begins : Begins program first_byte top inputs (register s) bytes
+  pub begins : Begins program first_byte top inputs (register s) bytes
   begins = record {
     image_whole = omega ready.whole;
     image_low = omega ready.low;
@@ -399,11 +404,11 @@ mod _ (program : Program) (signature : ℕ → BitVec 8) (l : Linked program) (s
           ready.variables;
   }
 
-  code_length : length (functions_code program) + 7 ≡ length (program_code program)
+  pub code_length : length (functions_code program) + 15 ≡ length (program_code program)
   code_length = l.sizes.functions_fit
 
   -- Where a function is in the code
-  found : (k : ℕ) (f : Function)
+  pub found : (k : ℕ) (f : Function)
       → get? program.functions k ≡ some f
       → Found
           (places_of program)
@@ -415,7 +420,7 @@ mod _ (program : Program) (signature : ℕ → BitVec 8) (l : Linked program) (s
   unfolding functions_code
   found = found_at (places_of program) program.functions (functions_code program) refl l.laid
 
-  may_touch : (a : ℕ)
+  pub may_touch : (a : ℕ)
       → (world.rights []).may_read a ≡ true
       → (a < 2 ^ 56) × (s.mem.perm (a # 64) ≡ record { read = true; write = true; exec = false })
   may_touch a may = elim (mine a may) [
@@ -434,7 +439,7 @@ mod _ (program : Program) (signature : ℕ → BitVec 8) (l : Linked program) (s
         ])
   ]
 
-  not_code : (a : ℕ)
+  pub not_code : (a : ℕ)
       → (world.rights []).may_read a ≡ true
       → (a < toNat entry) ⊎ (toNat entry + 4 * length (program_code program) ≤ a)
   not_code a may = elim (mine a may) [
@@ -456,7 +461,7 @@ mod _ (program : Program) (signature : ℕ → BitVec 8) (l : Linked program) (s
     ]
   ]
 
-  abbrev kept : ℕ → ℕ
+  abbrev pub kept : ℕ → ℕ
   kept q =
       cond (eqb q 26) (top - stack_size)
         (cond (eqb q 27) first_byte (cond (eqb q 28) 0 (register s q)))
@@ -473,13 +478,13 @@ mod _ (program : Program) (signature : ℕ → BitVec 8) (l : Linked program) (s
       differ : (n m : ℕ) → n ≢ m → eqb n m ≡ false
       differ n m other = grind
 
-  in_all : {part : Code} {i : ℕ}
+  pub in_all : {part : Code} {i : ℕ}
       → Lies (functions_code program) i part
       → Lies (program_code program) i part
   unfolding program_code
   in_all lies = record { each = λ k x h. in_first (functions_code program) _ _ x (lies.each k x h) }
 
-  short : length (functions_code program) + 7 < 8388608
+  pub short : length (functions_code program) + 15 < 8388608
   short = omega (code_length, l.sizes.code_fits)
 
   static_low : (all : List ℕ) (i offset : ℕ)
@@ -493,7 +498,7 @@ mod _ (program : Program) (signature : ℕ → BitVec 8) (l : Linked program) (s
       below h is = grind
   static_low (_ ∷ all) (suc i) offset ok is = static_low all i offset (both ok).1 is
 
-  places_fit : (item : Item) (offset : ℕ)
+  pub places_fit : (item : Item) (offset : ℕ)
       → places_of program item ≡ some offset
       → (offset < 2 ^ 31) × (first_byte + offset < 2 ^ 47)
   places_fit (Item.static_item i) offset is = go (get? program.statics i) refl is
@@ -512,29 +517,79 @@ mod _ (program : Program) (signature : ℕ → BitVec 8) (l : Linked program) (s
   places_fit (Item.local_item _) offset is = absurd (none-ne-some offset is)
   places_fit (Item.routine_item _) offset is = absurd (none-ne-some offset is)
 
-  abbrev placed : Placed world
-  placed = record {
+  -- The program as one of its threads has it. `limit` and `high` are the ends of its stack.
+  pub record Sight (rights : List Event → Rights) (perm : List Event → Addr → Perm)
+      (limit high thread : ℕ) : Type 0 where
+    pub steady : (out : List Event) (e : Event) → outside e ≡ true → perm (out ++ [ e ]) ≡ perm out
+    pub reads : (out : List Event) (a : ℕ)
+        → (rights out).may_read a ≡ true
+        → (is_mine first_byte program.size top inputs.room a ≡ true)
+          × ((perm out (a # 64)).read ≡ true)
+    pub writes : (out : List Event) (a : ℕ)
+        → (rights out).may_write a ≡ true
+        → (is_mine first_byte program.size top inputs.room a ≡ true)
+          × ((perm out (a # 64)).write ≡ true)
+    pub low : high < 2 ^ 47
+    pub thread_small : thread < 2 ^ 64
+    pub stack_reads : (out : List Event) → AllIn (rights out).may_read limit (high - limit)
+    pub stack_writes : (out : List Event) → AllIn (rights out).may_write limit (high - limit)
+
+  abbrev pub world_with : (rights : List Event → Rights) (cells : Cells) (limit thread : ℕ) → World
+  world_with rights cells limit thread = record {
+    functions = program.functions;
+    places = places_of program;
+    image = first_byte;
+    thread = thread;
+    limit = limit;
+    rights = rights;
+    cells = cells;
+    may_ask = true;
+  }
+
+  pub last_function :
+      start_of (places_of program) program.functions (length program.functions)
+      ≡ length (functions_code program)
+  unfolding functions_code
+  last_function =
+      let it =
+        last_ends (places_of program) (start_of (places_of program) program.functions)
+          (length program.functions) program.functions 0 l.laid in
+      omega (it, zero_first (places_of program) program.functions,
+        ap (start_of (places_of program) program.functions)
+          (none_before (length program.functions)))
+    where
+      none_before : (n : ℕ) → 0 + n ≡ n
+      none_before n = omega
+
+  abbrev pub placed_with :
+      (rights : List Event → Rights) (cells : Cells) (perm : List Event → Addr → Perm)
+      (limit high thread : ℕ) (sight : Sight rights perm limit high thread) (kept : ℕ → ℕ)
+      → kept limit_register ≡ limit
+      → kept thread_register ≡ thread
+      → kept image_register ≡ first_byte
+      → Placed (world_with rights cells limit thread)
+  placed_with rights cells perm limit high thread sight kept is_limit is_thread is_image = record {
     code = program_code program;
     starts = start_of (places_of program) program.functions;
     count = length program.functions;
     entry = entry;
-    perm = λ _. s.mem.perm;
-    steady = λ _ _ _. refl;
+    perm = perm;
+    steady = sight.steady;
     decodes = λ i x is. survives_decodes x (each_survives (program_code program) l.survive i x is);
-    reads = λ _ a may. let it = may_touch a may in (it.0, ap (λ p. p.read) it.1);
-    writes = λ _ a may. let it = may_touch a may in (it.0, ap (λ p. p.write) it.1, not_code a may);
-    fits = record { pointer = omega; thread = omega; places = places_fit };
+    reads = λ out a may. let it = sight.reads out a may in ((may_touch a it.0).0, it.1);
+    writes = λ out a may.
+        let it = sight.writes out a may in ((may_touch a it.0).0, it.1, not_code a it.0);
+    fits = record { pointer = omega; thread = sight.thread_small; places = places_fit };
     kept = kept;
-    limit = refl;
-    thread = refl;
-    image = refl;
-    top = top;
-    low = ready.stack_low.1;
-    stack_reads =
-        λ _ a above under. second _ (is_one_of _ _ a above (omega (under, ready.stack_low.0)));
-    stack_writes =
-        λ _ a above under. second _ (is_one_of _ _ a above (omega (under, ready.stack_low.0)));
+    limit = is_limit;
+    thread = is_thread;
+    image = is_image;
+    top = high;
+    low = sight.low;
+    stack_reads = sight.stack_reads;
+    stack_writes = sight.stack_writes;
     short = omega (code_length, short);
+    threaded = λ _. (sym entry_is, omega (code_length, last_function));
     ends = λ k f is. omega ((found k f is).before, code_length);
     is_there = λ k f is. in_all (found k f is).is_there;
     sized = λ k f is. (found k f is).sized;
@@ -542,14 +597,27 @@ mod _ (program : Program) (signature : ℕ → BitVec 8) (l : Linked program) (s
   }
 
   -- What `start_code` does before it calls the first function
-  mod _ {P : Machine → Type 0} where
-    abbrev n : ℕ
+  mod _ (rights : List Event → Rights) (cells : Cells) (perm : List Event → Addr → Perm)
+      (sight : Sight rights perm (top - stack_size) top 0)
+      (there : CodeAt
+        (record { byte = s.mem.byte; perm = perm [] })
+        entry
+        (words (program_code program)))
+      {P : Machine → Type 0} where
+    abbrev pub placed : Placed (world_with rights cells (top - stack_size) 0)
+    placed = placed_with rights cells perm (top - stack_size) top 0 sight kept refl refl refl
+
+    -- The first thread sees the same bytes.
+    abbrev pub mine_first : Machine
+    mine_first = record { regs = s.regs; mem = record { byte = s.mem.byte; perm = perm [] } }
+
+    abbrev pub n : ℕ
     n = length (functions_code program)
 
-    abbrev at : Setting
+    abbrev pub at : Setting
     at = setting_at placed [] 0 top none omega
 
-    start_lies : Lies (program_code program) n (start_code n)
+    pub start_lies : Lies (program_code program) n (start_code n)
     unfolding program_code
     start_lies = record { each = λ k x h. in_second (functions_code program) (start_code n) k ∙ h }
 
@@ -561,26 +629,26 @@ mod _ (program : Program) (signature : ℕ → BitVec 8) (l : Linked program) (s
     unfolding BitVec.add BitVec.ofNat BitVec.toNat
     at_is = omega (ready.low, short)
 
-    sets_up :
+    pub sets_up :
         ((t : Machine)
           → Stands at (n + 4) bytes t
           → ((q : ℕ) → q < 3 → register t q ≡ register s q)
           → Goes P t)
-        → Goes P s
+        → Goes P mine_first
     unfolding start_code
     sets_up rest =
         let lies = start_lies in
         let l1 = lies_tail lies in
         let l2 = lies_tail l1 in
         let l3 = lies_tail l2 in
-        let b0 : Bare at n bytes s = record {
+        let b0 : Bare at n bytes mine_first = record {
           place = ready.place ∙ sym at_start;
-          loaded = is_code;
+          loaded = there;
           perms = refl;
           has = λ a _. refl;
         } in
         let (v, runs, v_is) =
-          finds_image s first_byte n (omega ready.whole) (omega ready.low) (omega short)
+          finds_image mine_first first_byte n (omega ready.whole) (omega ready.low) (omega short)
             (ap toNat ready.place ∙ at_is) in
         put_any at 27 omega omega b0 (lies_head lies) runs λ t1 b1 v1 k1.
           let (w, runs2, w_is) =
@@ -643,78 +711,182 @@ mod _ (program : Program) (signature : ℕ → BitVec 8) (l : Linked program) (s
 
 -- ---- The theorem
 
-few_registers : (n : ℕ) → n ≤ 3 → spilled_count n ≤ 3
+pub few_registers : (n : ℕ) → n ≤ 3 → spilled_count n ≤ 3
 unfolding spilled_count
 few_registers n few = grind
 
-one : toNat (Bits.zext 64 (1 # 16)) ≡ 1
+pub one : toNat (Bits.zext 64 (1 # 16)) ≡ 1
 unfolding Bits.zext BitVec.setWidth BitVec.ofNat BitVec.toNat
 one = refl
 
-mod _ (program : Program) (posts : Inputs → Post) (signature : ℕ → BitVec 8) (l : Linked program)
-    (means : Means program posts) (slide : Addr) (inputs : Inputs) (s : Machine) (top : ℕ)
-    (ready : Ready program signature slide inputs s top) where
-  abbrev post : Post
-  post = posts inputs
+-- From the start to the exit, for the first thread. `P` says what is wanted of so many steps.
+mod _ (program : Program) (signature : ℕ → BitVec 8) (l : Linked program) (slide : Addr)
+    (inputs : Inputs) (s : Machine) (top : ℕ) (ready : Ready program signature slide inputs s top)
+    (rights : List Event → Rights) (cells : Cells) (perm : List Event → Addr → Perm)
+    (sight : Sight program signature l slide inputs s top ready rights perm
+      (top - stack_size)
+      top 0)
+    (there : CodeAt
+      (record { byte = s.mem.byte; perm = perm [] })
+      (entry program signature l slide inputs s top ready)
+      (words (program_code program)))
+    {P : ℕ → List Event → Machine → Type 0} {stops : Status → List Event → Type 0} where
+  abbrev this :
+      Placed
+        (world_with program signature l slide inputs s top ready rights cells (top - stack_size) 0)
+  this =
+      placed program signature l slide inputs s top ready rights cells perm sight there {P = P 0 []}
 
-  from_start : Goes (Ends post []) s
+  pub from_start :
+      ((n : ℕ) (out : List Event) (t : Machine)
+        → stops Status.trapped out
+        → Trapped t
+        → Goes (P n out) t)
+      → ((n : ℕ) → Asked (P n) stops cells.may_tell)
+      → ((n : ℕ) → Shares cells perm this.entry this.code (P n))
+      → (cells.threads ≡ true
+          → Threaded
+              (world_with program signature l slide inputs s top ready rights cells
+                (top - stack_size)
+                0)
+              this.starts
+              (this.starts this.count + start_length)
+              this.entry this.code perm P)
+      → Called
+          (world_with program signature l slide inputs s top ready rights cells
+            (top - stack_size)
+            0)
+          stops l.first top 0
+          (register s)
+          []
+          (bytes program signature l slide inputs s top ready)
+          (λ result out _. stops (Status.exited (result # 8)) out)
+      → (fuel : ℕ)
+      → Goes (P fuel []) (
+          mine_first program signature l slide inputs s top ready rights cells perm sight there
+            {P = P 0 []})
   unfolding start_code
-  from_start =
-      let this = placed program signature l slide inputs s top ready in
+  from_start trapped asked shares threads called fuel =
       let entry = this.entry in
       let n = length (functions_code program) in
-      let lies = start_lies program signature l slide inputs s top ready {P = Ends post []} in
+      let lies =
+        start_lies program signature l slide inputs s top ready rights cells perm sight there
+          {P = P fuel []} in
       let l4 = lies_tail (lies_tail (lies_tail (lies_tail lies))) in
       let l5 = lies_tail l4 in
       let zero : 0 < 2 ^ 47 = omega in
       let f = l.first in
       let link = toNat (wordAt entry (suc (n + 4))) in
-      let called =
-        means (toNat slide + base) top inputs (register s) _ f
-          (begins program signature l slide inputs s top ready) l.is_first in
-      sets_up program signature l slide inputs s top ready λ t1 it1 same1.
-        runs_bl this [] 0 top zero 0 {i = n + 4} omega omega it1
-          (ap (get? (program_code program)) omega ∙ lies_head l4)
-          λ t2 it2 same2.
-            runs_function this {Q = Ends post} [] 0 f 0 top link zero (register s)
-              (λ result out _. post (Status.exited (result # 8)) out)
-              (λ none_left t it. trapped_ends post [] t (called.0 none_left) it) l.is_first omega
-              omega
-              (λ q less.
-                let few = few_registers f.parameters l.few_given in
-                same2 q (omega (less, few)) ∙ same1 q (omega (less, few)))
-              (stands_at (setting_at this [] 0 top (some link) zero)
-                (zero_first (places_of program) program.functions) it2)
-              (λ sits room t i it lies ok ends_there leave.
-                runs_statement this {P = Ends post} (trapped_ends post) (λ _. answers_all post)
-                  (alone_shares this refl)
-                  (called.1 room link (toNat_lt (wordAt entry (suc (n + 4))))) sits [] 0 _ ok
-                  (this.ends 0 f l.is_first) (omega ends_there) it lies
-                  (record {
-                    onward = λ _ _ _ never _. absurd never;
-                    leaving = λ _ _ _ _ _ _ never _. absurd never;
-                    returning = λ result out last u n wants is_result it5 lies5.
-                        leave result out last u n wants is_result it5 lies5;
-                  }))
-              λ result out last t wants left.
-                put_any (at program signature l slide inputs s top ready {P = Ends post []}) 16
-                  omega omega
-                  (record {
-                    place = BitVec.ext _ _ (left.place ∙ ap (λ k. toNat (wordAt entry k)) omega);
-                    loaded = left.loaded;
-                    perms = left.perms;
-                    has = left.has;
-                  })
-                  (lies_head l5) (run_movz t (1 # 16) (16 # 5) (differs 16 31 omega omega omega))
-                  λ t3 b3 v3 k3. Goes.here (1,
-                    Safe-exit post 0 t3 out
-                      (step_bare
-                          (at program signature l slide inputs s top ready {P = Ends post []}) b3
-                          (lies_head (lies_tail l5))
-                        ∙ run_svc t3)
-                      (sym (number_address (t3.regs.x (16 # 5))) ∙ ap (◌# 64) (v3 ∙ one))
-                      (subst (λ b. post (Status.exited b) out)
-                        (sym (low_byte _ result (k3 0 omega omega omega ∙ left.value))) wants))
+      sets_up program signature l slide inputs s top ready rights cells perm sight there
+        λ t1 it1 same1.
+          runs_bl this [] 0 top zero 0 {i = n + 4} omega omega it1
+            (ap (get? (program_code program)) omega ∙ lies_head l4)
+            λ t2 it2 same2.
+              runs_function this {Q = P fuel} [] 0 f 0 top link zero (register s)
+                (λ result out _. stops (Status.exited (result # 8)) out)
+                (λ none_left t it. trapped fuel [] t (called.0 none_left) it) l.is_first omega omega
+                (λ q less.
+                  let few = few_registers f.parameters l.few_given in
+                  same2 q (omega (less, few)) ∙ same1 q (omega (less, few)))
+                (stands_at (setting_at this [] 0 top (some link) zero)
+                  (zero_first (places_of program) program.functions) it2)
+                (λ sits room t i it lies ok ends_there leave.
+                  runs_statement this {P = P} trapped (λ _. asked) shares threads
+                    (called.1 room link (toNat_lt (wordAt entry (suc (n + 4))))) fuel sits [] 0 _ ok
+                    (this.ends 0 f l.is_first) (omega ends_there) it lies
+                    (record {
+                      onward = λ _ _ _ never _. absurd never;
+                      leaving = λ _ _ _ _ _ _ never _. absurd never;
+                      returning = λ result out last u n wants is_result it5 lies5.
+                          leave result out last u n wants is_result it5 lies5;
+                    }))
+                λ result out last t wants left.
+                  put_any (setting_at this out 0 top none zero) 16 omega omega
+                    (record {
+                      place = BitVec.ext _ _ (left.place ∙ ap (λ k. toNat (wordAt entry k)) omega);
+                      loaded = left.loaded;
+                      perms = left.perms;
+                      has = left.has;
+                    })
+                    (lies_head l5) (run_movz t (1 # 16) (16 # 5) (differs 16 31 omega omega omega))
+                    λ t3 b3 v3 k3.
+                      (asked fuel).ends out t3
+                        (step_bare (setting_at this out 0 top none zero) b3
+                            (lies_head (lies_tail l5))
+                          ∙ run_svc t3)
+                        (sym (number_address (t3.regs.x (16 # 5))) ∙ ap (◌# 64) (v3 ∙ one))
+                        (subst (λ b. stops (Status.exited b) out)
+                          (sym (low_byte _ result (k3 0 omega omega omega ∙ left.value))) wants)
+
+-- With one thread
+alone_start :
+    (program : Program) (posts : Inputs → Post) (signature : ℕ → BitVec 8) (l : Linked program)
+    (means : Means program posts) (slide : Addr) (inputs : Inputs) (s : Machine) (top : ℕ)
+    (ready : Ready program signature slide inputs s top)
+    → Goes (Ends (posts inputs) []) s
+alone_start program posts signature l means slide inputs s top ready =
+    let post = posts inputs in
+    let image_at = first_byte program signature l slide inputs s top ready in
+    let mine = is_mine image_at program.size top inputs.room in
+    let rights : List Event → Rights = λ _. record { may_read = mine; may_write = mine } in
+    let perm : List Event → Addr → Perm = λ _. s.mem.perm in
+    let touch = may_touch program signature l slide inputs s top ready in
+    let sight : Sight program signature l slide inputs s top ready rights perm (top - stack_size)
+        top 0 =
+      record {
+        steady = λ _ _ _. refl;
+        reads = λ _ a may. (may, ap (λ p. p.read) (touch a may).1);
+        writes = λ _ a may. (may, ap (λ p. p.write) (touch a may).1);
+        low = ready.stack_low.1;
+        thread_small = omega;
+        stack_reads =
+            λ _ a above under. second _ (is_one_of _ _ a above (omega (under, ready.stack_low.0)));
+        stack_writes =
+            λ _ a above under. second _ (is_one_of _ _ a above (omega (under, ready.stack_low.0)));
+      } in
+    from_start program signature l slide inputs s top ready rights (alone rights) perm sight
+      (is_code program signature l slide inputs s top ready) {P = λ _. Ends post} {stops = post}
+      (λ _. trapped_ends post) (λ _. answers_all post)
+      (λ _.
+        alone_shares
+          (placed program signature l slide inputs s top ready rights (alone rights) perm sight
+            (is_code program signature l slide inputs s top ready) {P = Ends post []})
+          refl)
+      (λ may. absurd (false≢true may))
+      (means image_at top inputs (register s) _ l.first
+        (begins program signature l slide inputs s top ready) l.is_first)
+      0
+
+-- What macOS leaves when it starts a program
+pub ready_from :
+    (program : Program) (signature : ℕ → BitVec 8) (slide : Addr) (inputs : Inputs) (p : Process)
+    (found : Arm64.MacOS.MachO.Image)
+    → found ≡ image program
+    → Started (file program signature) found slide inputs p
+    → Ready program signature slide inputs p.machine (register p.machine 31)
+unfolding image
+ready_from program signature slide inputs p found same start =
+    let s = p.machine in
+    record {
+      there = subst (λ i. In i (file program signature) slide s.mem) same start.loaded;
+      whole = start.slideAligned;
+      low = start.slideLow;
+      place = start.pc ∙ ap (λ i. slide + i.entry # 64) same;
+      stack_is = refl;
+      stack_whole = start.stackAligned;
+      stack_low = start.stackLow;
+      stack_perm = start.stack;
+      stack_apart = λ i a less there.
+          start.apart i a less (ap (λ i. Option.isSome (segmentAt i a)) same ∙ there);
+      room_low = start.roomLow;
+      room_perm = start.room;
+      room_apart = λ i a less there.
+          start.roomApart i a less (ap (λ i. Option.isSome (segmentAt i a)) same ∙ there);
+      few = start.few;
+      count = start.count;
+      arguments = start.arguments;
+      variables = start.variables;
+    }
 
 -- The executable file of a program is correct if the program means what `post` says. It holds of every
 -- signature, so nothing depends on who signs the file, or how.
@@ -730,28 +902,9 @@ programs_correct program post ok means signature =
       λ found slide inputs p start.
         let same : found ≡ image program = some-injective _ _ (sym start.parsed ∙ read) in
         let s = p.machine in
-        let ready : Ready program signature slide inputs s (register s 31) = record {
-          there = subst (λ i. In i (file program signature) slide s.mem) same start.loaded;
-          whole = start.slideAligned;
-          low = start.slideLow;
-          place = start.pc ∙ ap (λ i. slide + i.entry # 64) same;
-          stack_is = refl;
-          stack_whole = start.stackAligned;
-          stack_low = start.stackLow;
-          stack_perm = start.stack;
-          stack_apart = λ i a less there.
-              start.apart i a less (ap (λ i. Option.isSome (segmentAt i a)) same ∙ there);
-          room_low = start.roomLow;
-          room_perm = start.room;
-          room_apart = λ i a less there.
-              start.roomApart i a less (ap (λ i. Option.isSome (segmentAt i a)) same ∙ there);
-          few = start.few;
-          count = start.count;
-          arguments = start.arguments;
-          variables = start.variables;
-        } in
+        let ready = ready_from program signature slide inputs p found same start in
         subst
           (λ status. (n : ℕ) × Safe (post inputs) n (record { machine = s; status = status }) [])
           (sym start.running)
           (ends (post inputs)
-            (from_start program post signature l means slide inputs s (register s 31) ready))
+            (alone_start program post signature l means slide inputs s (register s 31) ready))

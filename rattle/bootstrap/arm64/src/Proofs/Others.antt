@@ -1,0 +1,226 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the code of a thread needs of the threads around it. A write, a call and the end of the program do
+-- for it what they do for a program with one thread, as long as it keeps to the rules.
+
+from Arm64.MacOS.Calls use callOf
+from Arm64.MacOS.Own use Quiet, own_step
+from Arm64.MacOS.Process use Event, Process, Status, event
+from Arm64.MacOS.Safe use Next, Next-call, Next-exit, Next-trap, Next-write, append_nil, going
+from Arm64.MacOS.Share use Good, Here, put_here
+from Arm64.MacOS.Threads use Threads
+from Arm64.Machine use Machine
+from Arm64.State use Memory, put
+from Prim.Native.Nat use suc, zero, ℕ, ◌<◌, ◌^◌, ◌≤◌
+from RattleArm64.Assembly use both
+from RattleArm64.Meaning use outside
+from RattleArm64.Proofs.Among use
+    Does, does_goes, numbers, perm_of, read_write, settled, shared, situation_of
+from RattleArm64.Proofs.Asking use Asked, AskedCall, AskedEnd, AskedWrite, Came, well_formed
+from RattleArm64.Proofs.Frames use Trapped
+from RattleArm64.Proofs.Memory use address_number, number_address
+from RattleArm64.Proofs.Scene use Goes, goes_map
+from RattleArm64.Rules use Laws, Logs, Rules, Situation, cells_of, logged, stops_of
+use X86.Base.Bits
+from X86.Init use BitVec, addNat, eqBits, eqNat, inl, inr, !◌, if◌then◌else◌, ◌#◌, ◌==◌, ◌⊎◌
+from X86.Proofs.Basics use beq_false_of_ne
+from X86.Std.BitVec use toNat
+from native.Bool use eqb, ltb
+from std.Bool use Bool, false, true, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use ◌≢◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub logged_else : (logs : Logs) (i j : ℕ) (log : List Event) → j ≢ i → logged logs i log j ≡ logs j
+unfolding put
+logged_else logs i j log other = ap (λ b. if b then log else logs j) (beq_false_of_ne j i other)
+
+mod _ (mine : ℕ → Bool) (rules : Rules) (laws : Laws mine rules) (task : BitVec 32) (first : Memory)
+    (owned : (a : ℕ) → mine a ≡ true → (a < 2 ^ 56) × (first.perm (a # 64) ≡ read_write))
+    (post : Status → List Event → Type 0) (me : ℕ) where
+  abbrev pub all : Arm64.MacOS.Share.Sharing
+  all = shared mine rules laws task first owned
+
+  -- The thread does so many steps well.
+  abbrev pub Runs_on : ℕ → List Event → Machine → Type 0
+  Runs_on = Does mine rules laws task first owned post me
+
+  -- It does so for every number of steps up to `k`, and up to `most`.
+  abbrev pub Upto : (most k : ℕ) → List Event → Machine → Type 0
+  Upto most k log s = (j : ℕ) → j ≤ k → j ≤ most → Runs_on j log s
+
+  abbrev pub stops : Status → List Event → Type 0
+  stops = stops_of rules post me
+
+  abbrev pub tells : List Event → Event → Type 0
+  tells = (cells_of rules me).may_tell
+
+  pub upto_step : {most k : ℕ} {log : List Event} {s : Machine}
+      → ((i : ℕ) → suc i ≤ k → suc i ≤ most → Runs_on (suc i) log s)
+      → Upto most k log s
+  unfolding Good
+  upto_step each zero _ _ = tt
+  upto_step each (suc i) small few = each i small few
+
+  pub upto_goes :
+      {most k : ℕ} {log : List Event} {s : Machine} → Goes (Upto most k log) s → Upto most k log s
+  upto_goes goes j small few =
+      does_goes mine rules laws task first owned post me (goes_map (λ t it. it j small few) goes)
+
+  -- What a step may lead to
+  abbrev After :
+      ℕ → List Event → Machine → Threads → Logs → List Event → Process → List Event → Type 0
+  After n log s p logs trace q e =
+      Quiet all post (Good all post n) me log s.mem p logs trace e q
+      ⊎ ((q.status ≢ Status.running) × post q.status (trace ++ e))
+
+  does_next : {n : ℕ} {log : List Event} {s : Machine}
+      → ((p : Threads) (logs : Logs) (trace : List Event)
+          → Here all post me log s.regs s.mem p logs trace
+          → Next (After n log s p logs trace) (going s) [])
+      → Runs_on (suc n) log s
+  unfolding Good Arm64.MacOS.Views.live
+  does_next {n} {log} {s} next p logs trace here =
+      let it = next p logs trace here in
+      own_step all post (Good all post n) me log s.regs s.mem p logs trace here it.0
+        λ c e q is. it.1 c e q is
+
+  -- ---- After an event that others see outside of the program
+
+  mod _ {log : List Event} {s : Machine} {p : Threads} {logs : Logs} {trace : List Event}
+      (here : Here all post me log s.regs s.mem p logs trace) (event : Event)
+      (out_there : outside event ≡ true) (told : tells log event) where
+    now_fine :
+        rules.Fine p.count (logged logs me (log ++ [ event ])) (trace ++ [ event ]) (numbers p.mem)
+    now_fine =
+        told (numbers s.mem)
+          (situation_of mine rules laws task first owned post me (numbers s.mem) here λ _ _. refl)
+
+    after_situation : Situation rules me (log ++ [ event ]) (numbers s.mem)
+    after_situation =
+        let before =
+          situation_of mine rules laws task first owned post me (numbers s.mem) here λ _ _. refl in
+        record {
+          count = p.count;
+          logs = logged logs me (log ++ [ event ]);
+          trace = trace ++ [ event ];
+          memory = numbers p.mem;
+          inside = here.inside;
+          is_log = put_here all post logs me (log ++ [ event ]);
+          fresh = λ j past.
+              logged_else logs me j _ (λ is. absurd (omega (here.inside, past, is)))
+              ∙ here.fresh j past;
+          fine = now_fine;
+          seen = λ a small may.
+              before.seen a small
+                (ap (λ r. r.may_read a) (sym (laws.steady me log event out_there)) ∙ may);
+          are_bytes = before.are_bytes;
+        }
+
+    after_event : {n : ℕ} (t : Machine)
+        → Runs_on n (log ++ [ event ]) t
+        → After n log s p logs trace (going t) [ event ]
+    after_event t good =
+        let same : perm_of mine rules laws task first owned me (log ++ [ event ])
+            ≡ perm_of mine rules laws task first owned me log =
+          ap
+            (λ r a. record {
+              read = r.may_read (toNat a);
+              write = r.may_write (toNat a);
+              exec = (first.perm a).exec;
+            })
+            (laws.steady me log event out_there) in
+        inl (record {
+          running = refl;
+          keeps = same;
+          fine = λ m within _.
+              settled mine rules laws task first owned (here.fine.0, here.fine.1, now_fine) me
+                here.inside m within.perms
+                λ a not. within.others a (
+                  ap (λ f. (f a).write)
+                    (here.perms
+                      ∙ sym same
+                      ∙ ap (perm_of mine rules laws task first owned me)
+                          (sym (put_here all post logs me (log ++ [ event ]))))
+                  ∙ not);
+          good = good;
+        })
+
+  mod _ (most k : ℕ) where
+    writes : AskedWrite (Upto most k) stops tells
+    unfolding outside after_situation
+    writes log s from count is_svc number from_is count_is few low readable rest = Goes.here (
+        upto_step λ i small few_. does_next λ p logs trace here.
+          Next-write (After i log s p logs trace) count s [] is_svc number
+            (sym (number_address (s.regs.x (2 # 5))) ∙ ap (◌# 64) count_is) few
+            (omega (from_is, low)) readable
+            λ sent less.
+              let (told, killed, goes) = rest sent _ less refl in
+              let then_ = after_event here _ refl told in
+              (λ c. then_ _ (upto_goes (goes c _ _ Came.wrote_all) i omega omega),
+                λ c error other tiny.
+                  then_ _ (upto_goes (goes c _ _ (Came.failed error other tiny)) i omega omega),
+                inr (dead, killed _ (after_situation here _ refl told))))
+      where
+        dead : Status.killed ≡ Status.running → ⊥
+        dead e = grind
+
+    asks : AskedCall (Upto most k) tells
+    unfolding outside well_formed event
+    asks log s kind is_svc number wf known readable got answer fit right rest =
+        let ok = both (both wf).0 in
+        let tiny = below kind.number (2 ^ 16) ok.0 in
+        let others = other_number kind.number ok.1 in
+        Goes.here (
+          upto_step λ i small few. does_next λ p logs trace here.
+            Next-call (After i log s p logs trace) s [] kind is_svc number
+              (ap callOf (address_number kind.number omega) ∙ known)
+              (differ kind.number 1 tiny omega others.0) (differ kind.number 4 tiny omega others.1)
+              readable got answer fit right
+              λ c x0 failed fit' came.
+                let (told, goes) = rest c.got c x0 failed fit' came in
+                after_event here _ ok.0 told _ (upto_goes goes i omega omega))
+      where
+        below : (n m : ℕ) → ltb n m ≡ true → n < m
+        below n m h = grind
+
+        other_number : (n : ℕ) → (! (eqb n 1 || eqb n 4)) ≡ true → (n ≢ 1) × (n ≢ 4)
+        other_number n h = (grind, grind)
+
+        differ : (n m : ℕ) → n < 2 ^ 16 → m < 2 ^ 16 → n ≢ m → (n # 64 == m # 64) ≡ false
+        differ n m small small' other =
+            beq_false_of_ne (n # 64) (m # 64)
+              λ same. other (sym (address_number n omega) ∙ ap toNat same ∙ address_number m omega)
+
+    -- The program's end, when this thread ends it
+    ends : AskedEnd (Upto most k) stops
+    ends log s is_svc number wanted = Goes.here (
+        upto_step λ i small few. does_next λ p logs trace here.
+          Next-exit (After i log s p logs trace) s [] is_svc number (
+            inr (over,
+              subst (post (Status.exited (Bits.zext 8 (s.regs.x (0 # 5))))) (sym (append_nil trace))
+                (wanted (numbers s.mem) (
+                  situation_of mine rules laws task first owned post me (numbers s.mem) here
+                    λ _ _. refl)))))
+      where
+        over : {b : BitVec 8} → Status.exited b ≡ Status.running → ⊥
+        over e = grind
+
+    pub asked_among : Asked (Upto most k) stops tells
+    asked_among = record { writes = writes; calls = asks; ends = ends }
+
+    pub trapped_among : (log : List Event) (t : Machine)
+        → stops Status.trapped log
+        → Trapped t
+        → Goes (Upto most k log) t
+    trapped_among log t wanted stopped = Goes.here (
+        upto_step λ i small few. does_next λ p logs trace here.
+          Next-trap (After i log t p logs trace) t [] stopped (
+            inr (over,
+              subst (post Status.trapped) (sym (append_nil trace)) (
+                wanted (numbers t.mem) (
+                  situation_of mine rules laws task first owned post me (numbers t.mem) here
+                    λ _ _. refl)))))
+      where
+        over : Status.trapped ≡ Status.running → ⊥
+        over e = grind

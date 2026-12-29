@@ -35,7 +35,7 @@ from std.Bool use Bool, false, true, ◌&&◌, ◌||◌
 from std.List use List, [], ◌++◌, ◌∷◌
 from std.Logic use ◌≢◌
 from std.Option use none, none-ne-some, some, some-injective
-from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 
 -- What macOS leaves in X0 and the carry flag after it wrote `sent` bytes
 pub data Came (sent : ℕ) : (x0 : BitVec 64) (failed : Bool) → Type 0 where
@@ -84,10 +84,12 @@ pub known_call :
 unfolding callOf
 known_call n kind is = found_in calls n kind all_well is
 
--- What the process has to say about a write
+-- What the process has to say about a write. `tells` says which events the others are ready for.
 abbrev pub AskedWrite :
-    (P : List Event → Machine → Type 0) (stops : Status → List Event → Type 0) → Type 0
-AskedWrite P stops =
+    (P : List Event → Machine → Type 0) (stops : Status → List Event → Type 0)
+    (tells : List Event → Event → Type 0)
+    → Type 0
+AskedWrite P stops tells =
     (out : List Event) (s : Machine) (from count : ℕ)
     → step s ≡ Result.error (Stop.exit (Exit.svc (0x80 # 16)))
     → s.regs.x (16 # 5) ≡ 4 # 64
@@ -101,15 +103,18 @@ AskedWrite P stops =
         → out' ≡ out
             ++ [ Event.wrote (Bits.zext 32 (s.regs.x (0 # 5)))
                   (bytesAt s.mem (s.regs.x (1 # 5)) sent) ]
-        → stops Status.killed out'
+        → tells out
+            (Event.wrote (Bits.zext 32 (s.regs.x (0 # 5))) (bytesAt s.mem (s.regs.x (1 # 5)) sent))
+          × stops Status.killed out'
           × ((c : Choice) (x0 : BitVec 64) (failed : Bool)
               → Came sent x0 failed
               → Goes (P out') (returned s c x0 failed)))
     → Goes (P out) s
 
 -- The same for the other calls. `got` and `answer` are there to show that something is possible.
-abbrev pub AskedCall : (P : List Event → Machine → Type 0) → Type 0
-AskedCall P =
+abbrev pub AskedCall :
+    (P : List Event → Machine → Type 0) (tells : List Event → Event → Type 0) → Type 0
+AskedCall P tells =
     (out : List Event) (s : Machine) (kind : Call)
     → step s ≡ Result.error (Stop.exit (Exit.svc (0x80 # 16)))
     → s.regs.x (16 # 5) ≡ kind.number # 64
@@ -121,8 +126,9 @@ AskedCall P =
     → ((got : List (BitVec 8)) (c : Choice) (x0 : BitVec 64) (failed : Bool)
         → fits s got kind.fills ≡ true
         → Safe.Answered kind got x0 failed
-        → Goes (P (out ++ [ event s kind got x0 failed ]))
-            (returned (record s { mem = Process.filled s got kind.fills }) c x0 failed))
+        → tells out (event s kind got x0 failed)
+          × Goes (P (out ++ [ event s kind got x0 failed ]))
+              (returned (record s { mem = Process.filled s got kind.fills }) c x0 failed))
     → Goes (P out) s
 
 -- And for the end
@@ -136,9 +142,9 @@ AskedEnd P stops =
     → Goes (P out) s
 
 pub record Asked (P : List Event → Machine → Type 0) (stops : Status → List Event → Type 0)
-    : Type 0 where
-  pub writes : AskedWrite P stops
-  pub calls : AskedCall P
+    (tells : List Event → Event → Type 0) : Type 0 where
+  pub writes : AskedWrite P stops tells
+  pub calls : AskedCall P tells
   pub ends : AskedEnd P stops
 
 pub small_event : (x : BitVec 64) (n : ℕ) → toNat x ≡ n → Bits.zext 32 x ≡ n # 32
@@ -242,7 +248,7 @@ chosen sent _ _ flags (Came.failed error other few) =
     ∙ negated error other
 
 mod _ {P : List Event → Machine → Type 0} {stops : Status → List Event → Type 0}
-    (asked : Asked P stops) (at : Setting) where
+    {tells : List Event → Event → Type 0} (asked : Asked P stops tells) (at : Setting) where
   pub runs_ask : {i : ℕ} {out : List Event} {bytes : ℕ → ℕ} {s : Machine} (file from count : ℕ)
       → Stands at i bytes s
       → Lies at.code i (ask_code write_number)
@@ -255,7 +261,8 @@ mod _ {P : List Event → Machine → Type 0} {stops : Status → List Event →
       → ((sent : ℕ) (out' : List Event)
           → sent ≤ count
           → out' ≡ out ++ [ written_to file from sent bytes ]
-          → stops Status.killed out'
+          → tells out (written_to file from sent bytes)
+            × stops Status.killed out'
             × ((answer : ℕ) (t : Machine)
                 → Answers sent answer
                 → Stands at (i + 3) bytes t
@@ -278,13 +285,14 @@ mod _ {P : List Event → Machine → Type 0} {stops : Status → List Event →
                     ap (λ perm. (perm ((from + k) # 64)).read) it1.perms
                     ∙ (at.reads (from + k) (may (from + k) omega omega)).1)
             λ sent out' less events.
-              let ready = rest sent out' less (
-                events ∙ λ j.
-                out
-                ++ [ Event.wrote (small_event _ file (same 0 omega omega ∙ file_is) j) (
-                      bytes_are t.mem bytes (t.regs.x (1 # 5)) from sent it1.has from_is1 omega
-                        j) ]) in
-              (ready.0,
+              let event_is : Event.wrote (Bits.zext 32 (t.regs.x (0 # 5)))
+                    (bytesAt t.mem (t.regs.x (1 # 5)) sent)
+                  ≡ written_to file from sent bytes =
+                λ j.
+                  Event.wrote (small_event _ file (same 0 omega omega ∙ file_is) j)
+                    (bytes_are t.mem bytes (t.regs.x (1 # 5)) from sent it1.has from_is1 omega j) in
+              let ready = rest sent out' less (events ∙ λ j. out ++ [ event_is j ]) in
+              (subst (tells out) (sym event_is) ready.0, ready.1,
                 λ c x0 failed came.
                   let r = returned t c x0 failed in
                   let it2 : Stands at (suc (suc i)) bytes r =
@@ -294,7 +302,7 @@ mod _ {P : List Event → Machine → Type 0} {stops : Status → List Event →
                   put_register at 0 omega it2 (lies_head (lies_tail l2))
                     (run_negate_unless r (3 # 4) (0 # 5) (0 # 5) (0 # 5) nonzero nonzero nonzero)
                     λ u it3 value _.
-                      ready.1 (answer_of x0 failed) u (answers sent x0 failed omega came)
+                      ready.2 (answer_of x0 failed) u (answers sent x0 failed omega came)
                         (stands_at at omega it3)
                         (value
                           ∙ ap

@@ -21,7 +21,7 @@ from RattleMiniProof.Machine.Meaning use after, value
 from X86.Init use BitVec, addNat, inl, inr, ◌#◌, ◌+◌
 from X86.Std.List use get?, length
 from native.Bool use eqb, leb, ltb
-from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.Bool use Bool, cond, false, false≢true, true, ◌&&◌
 from std.List use List, [], ◌++◌, ◌∷◌
 from std.Option use Option, none, some
 from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
@@ -204,6 +204,10 @@ mod _ (world : World) (host : Host) (link : ℕ) where
         (Outcome.onward out
           (stored 8 (value (frame_at world here.pointer) now to) (Atomics.gives op given old) now))
         Outcome.unfinished
+  -- These are for several threads.
+  evaluate (suc fuel) here (Statement.wait _ _ _ _) out bytes = Outcome.unfinished
+  evaluate (suc fuel) here (Statement.wake _ _ _) out bytes = Outcome.unfinished
+  evaluate (suc fuel) here (Statement.start _ _ _) out bytes = Outcome.unfinished
 
 -- ---- It agrees with `Meaning`
 
@@ -304,6 +308,9 @@ mod _ (stops : Status → List Event → Type 0) where
 
   mod _ (world : World) (host : Host) (link : ℕ) (small : link < 2 ^ 64)
       (one_thread : world.cells ≡ alone world.rights) where
+    only_one : world.cells.threads ≡ true → ⊥
+    only_one several = false≢true (sym (ap (λ (c : Cells). c.threads) one_thread) ∙ several)
+
     pub evaluates :
         (fuel : ℕ) {here : Activation} {a : Statement} {out : List Event} {bytes : Bytes}
         {wanted : Wanted}
@@ -331,6 +338,10 @@ mod _ (stops : Status → List Event → Type 0) where
         loop_meets wanted between (evaluate world host link fuel here a out bytes)
           (evaluate world host link fuel here (Statement.loop a)) (evaluates fuel inner)
           λ out' now it. evaluates fuel (next out' now it)
+    evaluates (suc fuel) (Runs.spin between several _ _) = absurd (only_one several)
+    evaluates (suc fuel) (Runs.wait _ _ _ _ _ _ _ _ _) = tt
+    evaluates (suc fuel) (Runs.wake _ _ _ _ _) = tt
+    evaluates (suc fuel) (Runs.start _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _) = tt
     evaluates (suc fuel) (Runs.exit done) = done
     evaluates (suc fuel) (Runs.return can done) = done
     evaluates (suc fuel) (Runs.compute can can_store writable done) = done
@@ -394,14 +405,14 @@ mod _ (stops : Status → List Event → Type 0) where
             (check_meets wanted _ _ λ ok.
               (rest it.got it.x0 it.failed _ _
                 (gives_right given bytes kind.fills it.got (both ok).0)
-                (returns_right kind.fills it.got it.x0 it.failed (both ok).1) refl refl).2))
+                (returns_right kind.fills it.got it.x0 it.failed (both ok).1) refl refl).3))
     evaluates (suc fuel) {here = here} {wanted = wanted}
           (Runs.write {file = file} {address = address} {size = size} {to = to} {out = out}
             {bytes = bytes} from count may from_is count_is can few low readable rest) =
         let is = value (frame_at world here.pointer) bytes in
         let possible = host.is_possible (is file) (is size) in
         ((rest (host.sent (is file) (is size)) _ (omega (count_is, possible.0)) λ j.
-            out ++ [ written_to (is file) (from_is j) (host.sent (is file) (is size)) bytes ]).1
+            out ++ [ written_to (is file) (from_is j) (host.sent (is file) (is size)) bytes ]).2
           (host.answer (is file) (is size)) possible.1).2
     evaluates (suc fuel) {here = here} {wanted = wanted}
           (Runs.call {k = k} {arguments = arguments} {to = to} {out = out} {bytes = bytes} f found

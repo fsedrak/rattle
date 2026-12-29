@@ -194,7 +194,7 @@ means image top inputs given bytes f begins is =
               × Intact pointer 0 link now)
             (Runs.write from 26 refl refl refl (tt, (tt, (tt, tt))) omega (omega begins.image_low)
               (λ a above under. data_is_mine image 26 top inputs.room a above under)
-              λ sent out' less events. ((sent, less, printed_it sent out' less events),
+              λ sent out' less events. (tt, (sent, less, printed_it sent out' less events),
                 λ answer came. (omega begins.stack,
                   λ a above under.
                     stack_is_mine image 26 top inputs.room a begins.stack

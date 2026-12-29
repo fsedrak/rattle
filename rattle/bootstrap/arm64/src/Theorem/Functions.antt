@@ -99,6 +99,33 @@ mod _ (places : Places) (starts : ℕ → ℕ) (count : ℕ) (whole : Code) wher
       length_is : (a b : ℕ) (x y : Code) → a + length x ≡ b → b + length y ≡ a + length (x ++ y)
       length_is a b x y is = omega (is, length-append x y)
 
+-- After the last function comes nothing else.
+pub last_ends :
+    (places : Places) (starts : ℕ → ℕ) (count : ℕ) (functions : List Function) (from : ℕ)
+    → are_laid places starts count functions from ≡ true
+    → starts from + length (lay places starts count functions from)
+      ≡ starts (from + length functions)
+unfolding are_laid lay
+last_ends places starts count [] from laid = omega (ap starts (none_more from))
+  where
+    none_more : (n : ℕ) → n ≡ n + 0
+    none_more n = omega
+last_ends places starts count (g ∷ rest) from laid =
+    let own = function_code places starts count g (starts (suc from)) in
+    let others = lay places starts count rest (suc from) in
+    let sized : starts from + length own ≡ starts (suc from) =
+      let test =
+        (both
+          {b = function_compiles places starts count g (starts (suc from))
+            && are_laid places starts count rest (suc from)}
+          laid).0 in
+      grind in
+    let after = last_ends places starts count rest (suc from) (both (both laid).1).1 in
+    omega (length-append own others, sized, after, ap starts (one_more from (length rest)))
+  where
+    one_more : (a b : ℕ) → suc a + b ≡ a + suc b
+    one_more a b = omega
+
 pub zero_first : (places : Places) (functions : List Function) → start_of places functions 0 ≡ 0
 unfolding start_of sum_of
 zero_first places functions = refl
@@ -240,6 +267,8 @@ mod _ (world : World) (code : List (BitVec 32)) (entry : Addr) (k : ℕ) (f : Fu
       let starts = start_of world.places world.functions in
       let count = length world.functions in
       let same : length whole ≡ length code = sym (words_length whole) ∙ ap length is_code in
+      let one_only : world.cells.threads ≡ true → ⊥ =
+        λ may. false≢true (sym (ap (λ c. c.threads) calls.one_thread) ∙ may) in
       let stack = register s stack_register in
       let old = register s frame_register in
       let link = register s link_register in
@@ -268,6 +297,7 @@ mod _ (world : World) (code : List (BitVec 32)) (entry : Addr) (k : ℕ) (f : Fu
         stack_reads = calls.stack_reads;
         stack_writes = calls.stack_writes;
         short = short;
+        threaded = λ may. absurd (one_only may);
         ends = λ k f is. (found k f is).before;
         is_there = λ k f is. (found k f is).is_there;
         sized = λ k f is. (found k f is).sized;
@@ -289,10 +319,11 @@ mod _ (world : World) (code : List (BitVec 32)) (entry : Addr) (k : ℕ) (f : Fu
       runs_function this {Q = After} [] k f old stack link calls.old given (λ result _. ends result)
         (λ _ t it. Goes.here (inr it)) calls.is_function calls.above omega calls.arguments stands
         (λ sits room t i it lies ok ends_there leave.
-          runs_statement this {P = After} (λ _ t _ it. Goes.here (inr it))
-            (λ may. absurd (false≢true (sym silent ∙ may))) (alone_shares this calls.one_thread)
-            (means.1 room link (toNat_lt (s.regs.x (link_register # 5)))) sits [] 0 (starts (suc k))
-            ok (this.ends k f calls.is_function) (omega ends_there) it lies
+          runs_statement this {P = λ _. After} (λ _ _ t _ it. Goes.here (inr it))
+            (λ may. absurd (false≢true (sym silent ∙ may)))
+            (λ _. alone_shares this calls.one_thread) (λ may. absurd (one_only may))
+            (means.1 room link (toNat_lt (s.regs.x (link_register # 5)))) 0 sits [] 0
+            (starts (suc k)) ok (this.ends k f calls.is_function) (omega ends_there) it lies
             (record {
               onward = λ _ _ _ never _. absurd never;
               leaving = λ _ _ _ _ _ _ never _. absurd never;

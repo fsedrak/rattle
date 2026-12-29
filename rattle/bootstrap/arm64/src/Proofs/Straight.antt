@@ -1,0 +1,388 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The straight code of `Launch`: what it leaves in registers, and in the message.
+
+from Arm64.Machine use Machine
+from Arm64.Proofs.Run use run_addImm
+from Arm64.State use read
+from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌*◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Instructions use Bits32, Bits64
+from Rattle.assembler.specs.Machine use load, stored, wrap
+from RattleArm64.Assembly use both
+from RattleArm64.Code use binary_code, image_register
+from RattleArm64.Launch use Move, message_size, move_code, moves_code
+from RattleArm64.Meaning use Bytes
+from RattleArm64.Proofs.Arguments use load_apart, load_stored, stored_apart
+from RattleArm64.Proofs.Instructions use run_load
+from RattleArm64.Proofs.Memory use allows_all, read_load, untagged_address
+from RattleArm64.Proofs.Numbers use of_add
+from RattleArm64.Proofs.Operators use is_single, not_none, one_only, runs_equal_only, runs_only
+from RattleArm64.Proofs.Pieces use runs_number_only, runs_wide, widened
+from RattleArm64.Proofs.Scene use
+    Goes, Lies, Setting, Stands, length-append, lies_first, lies_head, lies_second, register,
+    stands_at
+from RattleArm64.Proofs.Steps use twelve
+from RattleArm64.Proofs.Stores use runs_store, scaled, stands_with
+from RattleMini.Words use Binary
+from RattleMiniProof.Machine.Meaning use AllIn, apply
+use X86.Base.Bits
+from X86.Init use addBits, addNat, !◌, ◌#◌, ◌+◌, ◌⊎◌
+use X86.Std.BitVec
+from X86.Std.BitVec use toNat, toNat_lt
+from X86.Std.List use length
+from native.Bool use eqb, ltb
+from native.Decide use ℕ_discrete
+from std.Bool use Bool, cond, false, false≢true, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Logic use ◌≢◌
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, ap₂, refl, sym, ◌∙◌, ◌≡◌
+
+-- ---- What a move leaves
+
+abbrev pub Values : Type 0
+Values = ℕ → ℕ
+
+abbrev pub set : (d v : ℕ) → Values → Values
+set d v regs q = cond (eqb q d) v (regs q)
+
+-- These registers have these values.
+abbrev pub Holds : Values → Machine → Type 0
+Holds regs s = (q : ℕ) → q < 17 → register s q ≡ regs q
+
+-- What has been put into the message, the last first: 8 bytes after `8 * offset`
+abbrev pub Saved : Type 0
+Saved = List (ℕ × ℕ)
+
+unfoldable pub with_saved : (message : ℕ) → Saved → Bytes → Bytes
+with_saved message [] bytes = bytes
+with_saved message ((offset, v) ∷ rest) bytes =
+    stored 8 (message + 8 * offset) v (with_saved message rest bytes)
+
+unfoldable pub find_saved : (offset : ℕ) → Saved → Option ℕ
+find_saved offset [] = none
+find_saved offset ((o, v) ∷ rest) = cond (eqb offset o) (some v) (find_saved offset rest)
+
+mod _ (image message : ℕ) (bytes : Bytes) where
+  unfoldable pub values_after : Move → Values → Values
+  values_after (Move.number d n) regs = set d (wrap n) regs
+  values_after (Move.wide d n) regs = set d (n % 2 ^ 32) regs
+  values_after (Move.copy d from) regs =
+      set d (cond (eqb from image_register) image (regs from)) regs
+  values_after (Move.both op d) regs = set d (apply op (regs d) (regs (suc d))) regs
+  values_after (Move.save from offset) regs = regs
+  values_after (Move.fetch d offset) regs = set d (load 4 (message + 4 * offset) bytes) regs
+
+  unfoldable pub all_values : List Move → Values → Values
+  all_values [] regs = regs
+  all_values (first ∷ rest) regs = all_values rest (values_after first regs)
+
+  unfoldable pub saved_after : Move → Values → Saved → Saved
+  saved_after (Move.save from offset) regs saved = (offset, regs from) ∷ saved
+  saved_after _ regs saved = saved
+
+  unfoldable pub all_saved : List Move → Values → Saved → Saved
+  all_saved [] regs saved = saved
+  all_saved (first ∷ rest) regs saved =
+      all_saved rest (values_after first regs) (saved_after first regs saved)
+
+-- Whether this is one that the proof below covers. `writes` is whether the code may write the message, and
+-- else it may read it. X8 has its address, and stays the same.
+unfoldable pub is_good : (writes : Bool) → Move → Bool
+is_good writes (Move.number d n) = ltb d 17 && ! (eqb d 8)
+is_good writes (Move.wide d n) = ltb d 16 && ! (eqb d 8)
+is_good writes (Move.copy d from) = (ltb d 17 && ! (eqb d 8)) && (ltb from 17 || eqb from 27)
+is_good writes (Move.both op d) =
+    (ltb d 15 && ! (eqb d 8)) && (is_single op || elim op [ Binary.is_equal ↦ true | _ ↦ false ])
+is_good writes (Move.save from offset) = writes && (ltb from 17 && ltb offset 64)
+is_good writes (Move.fetch d offset) = ! writes && ((ltb d 17 && ! (eqb d 8)) && ltb offset 128)
+
+unfoldable pub are_good : (writes : Bool) → List Move → Bool
+are_good writes [] = true
+are_good writes (first ∷ rest) = is_good writes first && are_good writes rest
+
+ltb_true : (a b : ℕ) → ltb a b ≡ true → a < b
+ltb_true a b h = grind
+
+-- ---- The message
+
+pub found_saved : (message : ℕ) (bytes : Bytes) (offset v : ℕ) (saved : Saved)
+    → find_saved offset saved ≡ some v
+    → v < 2 ^ 64
+    → load 8 (message + 8 * offset) (with_saved message saved bytes) ≡ v
+unfolding find_saved with_saved
+found_saved message bytes offset v [] is small = absurd (none-ne-some v is)
+found_saved message bytes offset v ((o, w) ∷ rest) is small = elim (ℕ_discrete offset o) [
+  | yes same ↦
+      let value : w ≡ v = some-injective _ _ (here o w (find_saved offset rest) same ∙ is) in
+      ap (λ o. load 8 (message + 8 * o) (stored 8 (message + 8 * o') w under)) same
+      ∙ load_stored 8 (message + 8 * o) w under (omega (value, small))
+      ∙ value
+  | no other ↦
+      load_apart 8 (message + 8 * offset) 8 (message + 8 * o) w under (omega other)
+      ∙ found_saved message bytes offset v rest (there o w (find_saved offset rest) other ∙ is)
+          small
+]
+  where
+    o' : ℕ
+    o' = o
+
+    under : Bytes
+    under = with_saved message rest bytes
+
+    here : (o w : ℕ) (x : Option ℕ) → offset ≡ o → some w ≡ cond (eqb offset o) (some w) x
+    here o w x same = grind
+
+    there : (o w : ℕ) (x : Option ℕ) → offset ≢ o → x ≡ cond (eqb offset o) (some w) x
+    there o w x other = grind
+
+unfoldable pub all_inside : Saved → Bool
+all_inside [] = true
+all_inside ((o, _) ∷ rest) = ltb o 64 && all_inside rest
+
+pub saved_apart : (message : ℕ) (bytes : Bytes) (saved : Saved) (a : ℕ)
+    → all_inside saved ≡ true
+    → (a < message) ⊎ (message + message_size ≤ a)
+    → with_saved message saved bytes a ≡ bytes a
+unfolding with_saved all_inside
+saved_apart message bytes [] a ok apart = refl
+saved_apart message bytes ((o, w) ∷ rest) a ok apart =
+    let small = ltb_true o 64 (both ok).0 in
+    stored_apart 8 (message + 8 * o) w (with_saved message rest bytes) a (omega (small, apart))
+    ∙ saved_apart message bytes rest a (both ok).1 apart
+
+-- ---- The code does so
+
+not_eight : (d : ℕ) → (! (eqb d 8)) ≡ true → d ≢ 8
+not_eight d h = grind
+
+set_there : (d v : ℕ) (regs : Values) (q : ℕ) → q ≡ d → v ≡ set d v regs q
+set_there d v regs q is = grind
+
+set_other : (d v : ℕ) (regs : Values) (q : ℕ) → q ≢ d → regs q ≡ set d v regs q
+set_other d v regs q other = grind
+
+kept : (d v : ℕ) (regs : Values) → (! (eqb d 8)) ≡ true → set d v regs 8 ≡ regs 8
+kept d v regs h = grind
+
+-- X8 stays the same.
+still : (image message : ℕ) (bytes : Bytes) (writes : Bool) (move : Move) (regs : Values)
+    → is_good writes move ≡ true
+    → values_after image message bytes move regs 8 ≡ regs 8
+unfolding values_after is_good
+still image message bytes writes (Move.number d n) regs good = kept d _ regs (both good).1
+still image message bytes writes (Move.wide d n) regs good = kept d _ regs (both good).1
+still image message bytes writes (Move.copy d from) regs good = kept d _ regs (both (both good).0).1
+still image message bytes writes (Move.both op d) regs good = kept d _ regs (both (both good).0).1
+still image message bytes writes (Move.save from offset) regs good = refl
+still image message bytes writes (Move.fetch d offset) regs good =
+    kept d _ regs (both (both (both good).1).0).1
+
+-- One register gets a value.
+put_value : (d v : ℕ) (regs : Values) (s t : Machine)
+    → Holds regs s
+    → register t d ≡ v
+    → ((q : ℕ) → q < 17 → q ≢ d → register t q ≡ register s q)
+    → Holds (set d v regs) t
+put_value d v regs s t holds is same q small = elim (ℕ_discrete q d) [
+  | yes here ↦ ap (register t) here ∙ is ∙ set_there d v regs q here
+  | no other ↦ same q small other ∙ holds q small ∙ set_other d v regs q other
+]
+
+copied : (a b : ℕ) → b ≡ 0 → a < 2 ^ 64 → wrap (a + b) ≡ a
+copied a b none_there small = omega (none_there, small)
+
+is_image : (from a b : ℕ) → from ≡ 27 → a ≡ cond (eqb from 27) a b
+is_image from a b h = grind
+
+not_image : (from a b : ℕ) → from ≢ 27 → b ≡ cond (eqb from 27) a b
+not_image from a b h = grind
+
+low : (from : ℕ) → (ltb from 17 || eqb from 27) ≡ true → from ≢ 27 → from < 17
+low from h other = grind
+
+pub runs_copy :
+    {P : Machine → Type 0} (at : Setting) (message : ℕ) (saved : Saved) (bytes : Bytes) (d from : ℕ)
+    (regs : Values) {i : ℕ} {s : Machine}
+    → d < 17
+    → (ltb from 17 || eqb from 27) ≡ true
+    → Stands at i (with_saved message saved bytes) s
+    → Holds regs s
+    → Lies at.code i (move_code (Move.copy d from))
+    → ((t : Machine)
+        → Stands at (i + 1) (with_saved message saved bytes) t
+        → Holds (values_after at.frame.image message bytes (Move.copy d from) regs) t
+        → Goes P t)
+    → Goes P s
+unfolding move_code values_after
+runs_copy at message saved bytes d from regs {s = s} small known it holds lies rest =
+    one_only at d small it (lies_head lies) (run_addImm s (0 # 12) (from # 5) (d # 5))
+      (of_add (s.regs.x (from # 5)) (Bits.zext 64 (0 # 12))
+        ∙ copied (register s from) _ (twelve 0 omega) (toNat_lt (s.regs.x (from # 5)))
+        ∙ comes)
+      λ t it' v same. rest t it' (put_value d _ regs s t holds v same)
+  where
+    comes : register s from ≡ cond (eqb from image_register) at.frame.image (regs from)
+    comes = elim (ℕ_discrete from 27) [
+      | yes same ↦ ap (register s) same ∙ it.image ∙ is_image from at.frame.image (regs from) same
+      | no other ↦
+          holds from (low from known other) ∙ not_image from at.frame.image (regs from) other
+    ]
+
+mod _ {P : Machine → Type 0} (at : Setting) (message : ℕ) (bytes : Bytes) (writes : Bool)
+    (may_write : writes ≡ true → AllIn at.rights.may_write message message_size)
+    (may_read : writes ≡ false → AllIn at.rights.may_read message message_size) where
+  abbrev Next : ℕ → Saved → Values → Type 0
+  Next k saved regs =
+      (t : Machine) → Stands at k (with_saved message saved bytes) t → Holds regs t → Goes P t
+
+  pub runs_move : (move : Move) (regs : Values) (saved : Saved) {i : ℕ} {s : Machine}
+      → is_good writes move ≡ true
+      → regs 8 ≡ message
+      → (writes ≡ false → saved ≡ [])
+      → Stands at i (with_saved message saved bytes) s
+      → Holds regs s
+      → Lies at.code i (move_code move)
+      → Next
+          (i + length (move_code move))
+          (saved_after at.frame.image message bytes move regs saved)
+          (values_after at.frame.image message bytes move regs)
+      → Goes P s
+  unfolding move_code values_after saved_after is_good with_saved is_single binary_code toNat
+      BitVec.ofNat
+  runs_move (Move.number d n) regs saved {s = s} good is none_saved it holds lies rest =
+      runs_number_only at d n (ltb_true d 17 (both good).0) it lies
+        λ t it' v same. rest t it' (put_value d _ regs s t holds v same)
+  runs_move (Move.wide d n) regs saved {s = s} good is none_saved it holds lies rest =
+      runs_wide at d n (ltb_true d 16 (both good).0) it lies
+        λ t it' v same. rest t it' (put_value d _ regs s t holds v same)
+  runs_move (Move.copy d from) regs saved good is none_saved it holds lies rest =
+      runs_copy at message saved bytes d from regs (ltb_true d 17 (both (both good).0).0)
+        (both good).1 it holds lies rest
+  runs_move (Move.both op d) regs saved {i} {s} good is none_saved it holds lies rest =
+      which op (both good).1 lies rest
+    where
+      below : d < 15
+      below = ltb_true d 15 (both (both good).0).0
+
+      then_ : (op : Binary) (k : ℕ)
+          → Next (i + k) saved (set d (apply op (regs d) (regs (suc d))) regs)
+          → d < 15
+          → (t : Machine) → Stands at (i + k) (with_saved message saved bytes) t
+          → register t d ≡ apply op (register s d) (register s (suc d))
+          → ((q : ℕ) → q < 17 → q ≢ d → register t q ≡ register s q)
+          → Goes P t
+      then_ op k rest small t it' v same = rest t it' (
+          put_value d _ regs s t holds (v ∙ ap₂ (apply op) (holds d omega) (holds (suc d) omega))
+            same)
+
+      which : (op : Binary)
+          → (is_single op || elim op [ Binary.is_equal ↦ true | _ ↦ false ]) ≡ true
+          → Lies at.code i (binary_code op d)
+          → Next
+              (i + length (binary_code op d))
+              saved
+              (set d (apply op (regs d) (regs (suc d))) regs)
+          → Goes P s
+      which Binary.add known lies rest =
+          runs_only at Binary.add d refl (omega below) it lies (then_ Binary.add 1 rest below)
+      which Binary.multiply known lies rest =
+          runs_only at Binary.multiply d refl (omega below) it lies
+            (then_ Binary.multiply 1 rest below)
+      which Binary.shift_left known lies rest =
+          runs_only at Binary.shift_left d refl (omega below) it lies
+            (then_ Binary.shift_left 1 rest below)
+      which Binary.shift_right known lies rest =
+          runs_only at Binary.shift_right d refl (omega below) it lies
+            (then_ Binary.shift_right 1 rest below)
+      which Binary.is_equal known lies rest =
+          runs_equal_only at d (omega below) it lies (then_ Binary.is_equal 2 rest below)
+      which Binary.subtract never _ _ = absurd (false≢true never)
+      which Binary.multiply_high never _ _ = absurd (false≢true never)
+      which Binary.divide never _ _ = absurd (false≢true never)
+      which Binary.remainder never _ _ = absurd (false≢true never)
+      which Binary.and never _ _ = absurd (false≢true never)
+      which Binary.or never _ _ = absurd (false≢true never)
+      which Binary.xor never _ _ = absurd (false≢true never)
+      which Binary.shift_right_signed never _ _ = absurd (false≢true never)
+      which Binary.is_below never _ _ = absurd (false≢true never)
+      which Binary.is_less never _ _ = absurd (false≢true never)
+  runs_move (Move.save from offset) regs saved {i} {s} good is none_saved it holds lies rest =
+      let ok = both (both good).1 in
+      let small = ltb_true from 17 ok.0 in
+      let few = ltb_true offset 64 ok.1 in
+      runs_store at Bits64 from 8 offset (message + 8 * offset) omega omega omega it
+        (lies_head lies) (omega (holds 8 omega, is))
+        (λ a above under. may_write (both good).0 a omega (omega (under, few)))
+        λ t it' same.
+          rest t
+            (stands_with at
+              (ap (λ v. stored 8 (message + 8 * offset) v (with_saved message saved bytes))
+                (holds from small))
+              it')
+            λ q less. same q less ∙ holds q less
+  runs_move (Move.fetch d offset) regs saved {i} {s} good is none_saved it holds lies rest =
+      let ok = both (both good).1 in
+      let small = ltb_true d 17 (both ok.0).0 in
+      let few = ltb_true offset 128 ok.1 in
+      let a = message + 4 * offset in
+      let it0 : Stands at i bytes s =
+        stands_with at (ap (λ l. with_saved message l bytes) (none_saved (no_writes (both good).0)))
+          it in
+      let can = λ (k : ℕ) (less : k < 4).
+        at.reads (a + k) (may_read (no_writes (both good).0) (a + k) omega (omega (few, less))) in
+      one_only at d small it (lies_head lies)
+        (run_load s (2 # 2) (offset # 12) (8 # 5) (d # 5) (a # 64) (not_none 8 omega)
+          (not_none d omega)
+          (scaled Bits32 (s.regs.x (8 # 5)) offset a (omega few) (omega (holds 8 omega, is))
+            (omega (can 0 omega).0))
+          (untagged_address a (omega (can 0 omega).0))
+          (allows_all s.mem (λ p. p.read) a 4
+            λ k less. ap (λ f. (f ((a + k) # 64)).read) it.perms ∙ (can k less).1))
+        (widened Bits32 (read s.mem (a # 64) 4)
+          ∙ read_load 4 a s.mem bytes it0.has (omega (can 0 omega).0))
+        λ t it' v same. rest t it' (put_value d _ regs s t holds v same)
+    where
+      no_writes : {b : Bool} → (! b) ≡ true → b ≡ false
+      no_writes {b = true} h = absurd (false≢true h)
+      no_writes {b = false} h = refl
+
+  -- Many of them
+  pub runs_moves : (all : List Move) (regs : Values) (saved : Saved) {i : ℕ} {s : Machine}
+      → are_good writes all ≡ true
+      → regs 8 ≡ message
+      → (writes ≡ false → saved ≡ [])
+      → Stands at i (with_saved message saved bytes) s
+      → Holds regs s
+      → Lies at.code i (moves_code all)
+      → Next
+          (i + length (moves_code all))
+          (all_saved at.frame.image message bytes all regs saved)
+          (all_values at.frame.image message bytes all regs)
+      → Goes P s
+  unfolding moves_code are_good all_values all_saved saved_after is_good
+  runs_moves [] regs saved {s = s} good is none_saved it holds lies rest =
+      rest s (stands_at at omega it) holds
+  runs_moves (first ∷ all) regs saved {i} good is none_saved it holds lies rest =
+      runs_move first regs saved (both good).0 is none_saved it holds (lies_first lies)
+        λ t it1 holds1.
+          runs_moves all _ _ (both good).1
+            (still at.frame.image message bytes writes first regs (both good).0 ∙ is)
+            (λ reads. none_yet first reads (both good).0 (none_saved reads)) it1 holds1
+            (lies_second lies)
+            λ t2 it2 holds2.
+              rest t2 (stands_at at (omega (length-append (move_code first) (moves_code all))) it2)
+                holds2
+    where
+      none_yet : (move : Move)
+          → writes ≡ false
+          → is_good writes move ≡ true
+          → saved ≡ []
+          → saved_after at.frame.image message bytes move regs saved ≡ []
+      none_yet (Move.save from offset) reads good is =
+          absurd (false≢true (sym reads ∙ (both good).0))
+      none_yet (Move.number _ _) reads good is = is
+      none_yet (Move.wide _ _) reads good is = is
+      none_yet (Move.copy _ _) reads good is = is
+      none_yet (Move.both _ _) reads good is = is
+      none_yet (Move.fetch _ _) reads good is = is

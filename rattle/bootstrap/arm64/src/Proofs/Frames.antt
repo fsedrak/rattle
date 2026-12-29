@@ -85,7 +85,7 @@ mod _ {P : Machine → Type 0} (at : Setting) {i : ℕ} {bytes : ℕ → ℕ} {s
   sum_is a n result few is small =
       of_add (s.regs.x (a # 5)) (Bits.zext 64 (n # 12)) ∙ omega (twelve n few, is, small)
 
-  adds_to : (d a n result : ℕ)
+  pub adds_to : (d a n result : ℕ)
       → d < 17
       → n < 4096
       → Stands at i bytes s

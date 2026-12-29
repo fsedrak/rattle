@@ -24,9 +24,11 @@ unfolding Arm64.Unfold.all RattleArm64.Code.put_part RattleArm64.Code.put_number
     RattleArm64.Functions.lay RattleArm64.Functions.are_laid RattleArm64.Functions.sum_of
     RattleArm64.Functions.sizes RattleArm64.Functions.start_of RattleArm64.Assembly.same
     RattleArm64.Assembly.survives RattleArm64.Assembly.compile RattleArm64.Assembly.compile_program
-    RattleArm64.Program.start_code RattleArm64.Program.functions_code
-    RattleArm64.Program.program_code RattleArm64.Program.paged RattleArm64.Program.text_size
-    RattleArm64.Program.data_in_file RattleArm64.Program.data_size
+    RattleArm64.Program.start_code RattleArm64.Launch.move_code RattleArm64.Launch.moves_code
+    RattleArm64.Launch.fills_message RattleArm64.Launch.takes_task RattleArm64.Launch.sends_message
+    RattleArm64.Launch.reads_answer RattleArm64.Launch.launch_code RattleArm64.Launch.park_code
+    RattleArm64.Program.functions_code RattleArm64.Program.program_code RattleArm64.Program.paged
+    RattleArm64.Program.text_size RattleArm64.Program.data_in_file RattleArm64.Program.data_size
     RattleArm64.Program.signature_start RattleArm64.Program.signature_size
     RattleArm64.Program.bytes_of RattleArm64.Program.text_of RattleArm64.Program.numbers
     RattleArm64.Program.segment_command RattleArm64.Program.header RattleArm64.Program.byte_at

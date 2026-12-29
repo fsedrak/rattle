@@ -1,0 +1,1268 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A whole program with two threads, and a proof about its executable file.
+--
+-- The first thread starts the second and waits for a flag. The second writes a text into memory that both
+-- can reach, sets the flag and wakes the first, which then prints the text.
+
+from Arm64.MacOS.Process use Event, Inputs, Status
+from Arm64.MacOS.Safe use Post
+from Arm64.MacOS.Threads use CorrectThreads
+from Prim.Native.Nat use bit_xor, suc, zero, ℕ, ◌%◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Instructions use Bits32, Bits64
+from Rattle.assembler.specs.Machine use bit, load, stored
+from RattleArm64.Atomics use Atomic, arity, gives, leaves
+from RattleArm64.Example.Hello use byte_again, one_by_one
+from RattleArm64.Functions use Function, Statement, spilled_count
+from RattleArm64.Meaning use
+    Activation, Answers, Bytes, Called, CanPass, Intact, Runs, Wanted, World, entered, finishing,
+    frame_at, given_by, leaving_block, outside, spilled, written_to
+from RattleArm64.Program use Program, data_start, file, links, places_of, stack_size
+from RattleArm64.Proofs.Arguments use load_apart, load_same, load_stored, stored_apart
+from RattleArm64.Proofs.Asking use in_range
+from RattleArm64.Rules use Laws, Logs, Rules, Situation, left_in, logged, stops_of, world_among
+from RattleArm64.Theorem.Programs use
+    Begins, data_is_mine, is_mine, is_one_of, one_of, one_of_is, stack_is_mine
+from RattleArm64.Theorem.Threads use MeansThreads, threads_correct
+from RattleMini.Item use Item
+from RattleMini.Words use Binary, Command, Word
+from RattleMiniProof.Machine.Meaning use AllIn, CanCompute, CanRun, Rights, after, apply, value
+from X86.Init use BitVec, addNat, inl, inr, ◌#◌, ◌+◌, ◌⊎◌
+from X86.Proofs.Basics use map_congr_left
+use X86.Std.BitVec
+from X86.Std.BitVec use toNat
+use X86.Std.List
+from X86.Std.List use get?, length
+from native.Bool use eqb
+from native.Decide use dec_lt, ℕ_discrete
+from std.Bool use Bool, cond, false, false≢true, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use ◌≢◌
+from std.Option use Option, none, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- "From thread two" and a newline
+abbrev pub text : List (BitVec 8)
+text = [ 70 # 8, 114 # 8, 111 # 8, 109 # 8, 32 # 8, 116 # 8, 104 # 8, 114 # 8, 101 # 8, 97 # 8,
+    100 # 8, 32 # 8, 116 # 8, 119 # 8, 111 # 8, 10 # 8 ]
+
+-- The same as two words
+abbrev pub first_half : ℕ
+first_half = 8243966800525488710
+
+abbrev pub second_half : ℕ
+second_half = 751951003437523301
+
+flag : Word
+flag = Word.address_of (Item.static_item 0)
+
+shown : Word
+shown = Word.address_of (Item.static_item 1)
+
+shown_later : Word
+shown_later = Word.address_of (Item.static_item 2)
+
+answer : Word
+answer = Word.below 8
+
+-- Looks at the flag, and sleeps while it is 0.
+look : Statement
+look = Statement.then (Statement.share Atomic.load Bits32 [ flag ] answer) (
+    Statement.branch (Word.load Bits64 answer) (Statement.exit 0)
+      (Statement.wait flag (Word.number 0) (Word.number 0) answer))
+
+-- Gives 0 if the whole text is out, 1 if not, and 2 if macOS starts no thread.
+pub main : Function
+main = record {
+  parameters = 0;
+  size = 528;
+  body =
+      Statement.then
+        (Statement.start 1 [ Word.number 0, Word.address_of (Item.static_item 3),
+            Word.address_of (Item.static_item 4), Word.number 0, Word.below 528 ]
+          answer)
+        (Statement.branch (Word.load Bits64 answer)
+          (Statement.then (Statement.loop look) (
+            Statement.then (Statement.write (Word.number 1) shown (Word.number 16) answer) (
+              Statement.return (
+                Word.binary Binary.xor
+                  (Word.binary Binary.is_equal (Word.load Bits64 answer) (Word.number 16))
+                  (Word.number 1)))))
+          (Statement.return (Word.number 2)));
+}
+
+pub second : Function
+second = record {
+  parameters = 0;
+  size = 16;
+  body = Statement.then (Statement.run (Command.store Bits64 shown (Word.number first_half))) (
+      Statement.then (Statement.run (Command.store Bits64 shown_later (Word.number second_half))) (
+        Statement.then (Statement.share Atomic.store Bits32 [ Word.number 1, flag ] answer)
+          (Statement.then (Statement.wake false flag answer) (Statement.return (Word.number 0)))));
+}
+
+-- The flag, the text, and the stack of the second thread
+pub handoff : Program
+handoff = record {
+  functions = [ main, second ];
+  initial = [];
+  size = 12288;
+  statics = [ 0, 16, 24, 4096, 12288 ];
+}
+
+pub handoff_links : links handoff ≡ true
+unfolding RattleArm64.Unfold.all handoff main second look answer flag shown shown_later
+handoff_links = refl
+
+-- ---- What the threads note for each other, and what they may use
+
+pub note : ℕ → Event
+note number = Event.asked number [] [] [] (0 # 64) false
+
+-- The first thread has started the second, and has found the flag set.
+abbrev started : ℕ
+started = 65536
+
+abbrev taken : ℕ
+taken = 65537
+
+-- The second has set the flag.
+abbrev given : ℕ
+given = 65538
+
+is_note : ℕ → Event → Bool
+is_note number (Event.wrote _ _) = false
+is_note number (Event.asked k _ _ _ _ _) = eqb k number
+
+noted : ℕ → List Event → Bool
+noted number [] = false
+noted number (e ∷ rest) = is_note number e || noted number rest
+
+noted_more : (number : ℕ) (log : List Event) (e : Event)
+    → is_note number e ≡ false
+    → noted number (log ++ [ e ]) ≡ noted number log
+unfolding noted
+noted_more number [] e no_note = ap (λ b. b || false) no_note
+noted_more number (x ∷ rest) e no_note =
+    ap (λ b. is_note number x || b) (noted_more number rest e no_note)
+
+no_file_is :
+    (number : ℕ) (e : Event) → 2 ^ 16 ≤ number → outside e ≡ true → is_note number e ≡ false
+unfolding is_note outside
+no_file_is number (Event.wrote _ _) high is = refl
+no_file_is number (Event.asked k _ _ _ _ _) high is = grind
+
+not_so : (b : Bool) → (b ≡ true → ⊥) → b ≡ false
+not_so false _ = refl
+not_so true never = absurd (never refl)
+
+either_one : (a b : Bool) → (a || b) ≡ true → (a ≡ true) ⊎ (b ≡ true)
+either_one true b is = inl refl
+either_one false b is = inr is
+
+both_true : (a b : Bool) → (a && b) ≡ true → (a ≡ true) × (b ≡ true)
+both_true true b is = (refl, is)
+both_true false b is = absurd (false≢true is)
+
+mod _ (image top room : ℕ) where
+  -- Where the program's data starts, with the flag
+  abbrev base : ℕ
+  base = image + data_start
+
+  -- After the thread has noted `found`
+  abbrev first_rights : (found : Bool) → Rights
+  first_rights found = record {
+    may_read = λ a. one_of (top - stack_size) stack_size a || (found && one_of (base + 16) 16 a);
+    may_write = one_of (top - stack_size) stack_size;
+  }
+
+  abbrev second_rights : (done : Bool) → Rights
+  second_rights done = record {
+    may_read = λ a. one_of (base + 4096) 8192 a || (not done && one_of (base + 16) 16 a);
+    may_write = λ a. one_of (base + 4096) 8192 a || (not done && one_of (base + 16) 16 a);
+  }
+
+  rights_of : (me : ℕ) → List Event → Rights
+  rights_of zero log = first_rights (noted taken log)
+  rights_of (suc zero) log = second_rights (noted given log)
+  rights_of _ _ = record { may_read = λ _. false; may_write = λ _. false }
+
+  abbrev Flag : (value : ℕ) → Bytes → Type 0
+  Flag n bytes = load 4 base bytes ≡ n
+
+  abbrev Shown : Bytes → Type 0
+  Shown bytes = (i : ℕ) → i < 16 → bytes (base + 16 + i) ≡ toNat (List.getD text i (0 # 8))
+
+  -- The states that the program goes through
+  data State (count : ℕ) (logs : Logs) (trace : List Event) (bytes : Bytes) : Type 0 where
+    before : count ≡ 1 → logs 0 ≡ [] → trace ≡ [] → Flag 0 bytes → State count logs trace bytes
+    running :
+        count ≡ 2
+        → logs 0 ≡ [ note started ]
+        → logs 1 ≡ []
+        → trace ≡ []
+        → Flag 0 bytes
+        → State count logs trace bytes
+    ready :
+        count ≡ 2
+        → logs 0 ≡ [ note started ]
+        → logs 1 ≡ [ note given ]
+        → trace ≡ []
+        → Flag 1 bytes
+        → Shown bytes
+        → State count logs trace bytes
+    seen :
+        count ≡ 2
+        → logs 0 ≡ [ note started, note taken ]
+        → logs 1 ≡ [ note given ]
+        → trace ≡ []
+        → Flag 1 bytes
+        → Shown bytes
+        → State count logs trace bytes
+    printed : (sent : ℕ)
+        → sent ≤ 16
+        → count ≡ 2
+        → logs 0 ≡ [ note started, note taken, Event.wrote (1 # 32) (List.take sent text) ]
+        → logs 1 ≡ [ note given ]
+        → trace ≡ [ Event.wrote (1 # 32) (List.take sent text) ]
+        → Flag 1 bytes
+        → Shown bytes
+        → State count logs trace bytes
+
+  -- Whoever sets the flag notes that, and who finds it set.
+  notes_of : (old : ℕ) (left : Option ℕ) → List Event
+  notes_of old (some new) = [ note given ]
+  notes_of zero none = []
+  notes_of (suc _) none = [ note taken ]
+
+  pub rules : Rules
+  rules = record {
+    rights = rights_of;
+    is_cell = λ a n. (a ≡ base) × (n ≡ 4);
+    Fine = State;
+    notes = λ _ _. notes_of;
+    start_notes = λ _ _ _ _ _. [ note started ];
+    Begun = λ me function argument low high thread _.
+        (me ≡ 1) × (function ≡ 1) × (low ≡ base + 4096) × (high ≡ base + 12288) × (thread ≡ 0);
+  }
+
+  mod _ (inside : base + 12288 < 2 ^ 47) (top_low : top < 2 ^ 47) (enough : stack_size ≤ top)
+      (apart : (a : ℕ)
+        → top - stack_size ≤ a
+        → a < top + room
+        → (a < base) ⊎ (base + 12288 ≤ a)) where
+    abbrev OnStack : ℕ → Type 0
+    OnStack a = (top - stack_size ≤ a) × (a < top)
+
+    abbrev InText : ℕ → Type 0
+    InText a = (base + 16 ≤ a) × (a < base + 32)
+
+    abbrev OnSecond : ℕ → Type 0
+    OnSecond a = (base + 4096 ≤ a) × (a < base + 12288)
+
+    first_reads : (found : Bool) (a : ℕ)
+        → (first_rights found).may_read a ≡ true
+        → OnStack a ⊎ ((found ≡ true) × InText a)
+    first_reads found a may = elim (either_one _ _ may) [
+      | inl on ↦ let it = one_of_is _ _ a on in inl (it.0, omega (it.1, enough))
+      | inr shown_ ↦
+          let both_ = both_true _ _ shown_ in
+          let it = one_of_is _ _ a both_.1 in inr (both_.0, (it.0, omega it.1))
+    ]
+
+    first_writes : (found : Bool) (a : ℕ) → (first_rights found).may_write a ≡ true → OnStack a
+    first_writes found a may =
+        let it = one_of_is (top - stack_size) stack_size a may in (it.0, omega (it.1, enough))
+
+    second_uses : (done : Bool) (a : ℕ)
+        → (second_rights done).may_read a ≡ true
+        → OnSecond a ⊎ ((done ≡ false) × InText a)
+    second_uses done a may = elim (either_one _ _ may) [
+      | inl on ↦ let it = one_of_is _ _ a on in inl (it.0, omega it.1)
+      | inr shown_ ↦
+          let both_ = both_true _ _ shown_ in
+          let it = one_of_is _ _ a both_.1 in inr (not_not done both_.0, (it.0, omega it.1))
+    ]
+      where
+        not_not : (b : Bool) → not b ≡ true → b ≡ false
+        not_not true is = absurd (false≢true is)
+        not_not false is = refl
+
+    stack_apart : (a : ℕ) → OnStack a → (a < base) ⊎ (base + 12288 ≤ a)
+    stack_apart a on = apart a on.0 (omega on.1)
+
+    -- No thread has a right to the flag.
+    flag_closed : (me : ℕ) (log : List Event) (a : ℕ)
+        → base ≤ a
+        → a < base + 4
+        → ((rights_of me log).may_read a ≡ false) × ((rights_of me log).may_write a ≡ false)
+    unfolding rights_of
+    flag_closed zero log a from to =
+        (not_so _ λ may. elim (first_reads _ a may) [
+          | inl on ↦ elim (stack_apart a on) [
+            | inl low ↦ omega (low, from)
+            | inr high ↦ omega (high, to)
+          ]
+          | inr shown_ ↦ omega (shown_.1.0, to)
+        ],
+          not_so _ λ may. elim (stack_apart a (first_writes (noted taken log) a may)) [
+            | inl low ↦ omega (low, from)
+            | inr high ↦ omega (high, to)
+          ])
+    flag_closed (suc zero) log a from to =
+        let closed = not_so ((second_rights (noted given log)).may_read a) λ may.
+          elim (second_uses _ a may) [
+            | inl on ↦ omega (on.0, to)
+            | inr shown_ ↦ omega (shown_.1.0, to)
+          ] in
+        (closed, closed)
+    flag_closed (suc (suc _)) log a from to = (refl, refl)
+
+    -- Nor may anybody write the text once the flag is set.
+    text_closed : (me : ℕ) (log : List Event)
+        → (me ≡ 1 → noted given log ≡ true)
+        → (a : ℕ) → InText a
+        → (rights_of me log).may_write a ≡ false
+    unfolding rights_of
+    text_closed zero log done a on = not_so _ λ may.
+        elim (stack_apart a (first_writes (noted taken log) a may)) [
+          | inl low ↦ omega (low, on.0)
+          | inr high ↦ omega (high, on.1)
+        ]
+    text_closed (suc zero) log done a on = not_so _ λ may. elim (second_uses _ a may) [
+      | inl second_ ↦ omega (second_.0, on.1)
+      | inr open_ ↦ absurd (false≢true (sym open_.0 ∙ done refl))
+    ]
+    text_closed (suc (suc _)) log done a on = refl
+
+    -- Whoever has found the flag set, somebody has set it.
+    once : {count : ℕ} {logs : Logs} {trace : List Event} {bytes : Bytes}
+        → State count logs trace bytes
+        → noted taken (logs 0) ≡ true
+        → noted given (logs 1) ≡ true
+    unfolding noted is_note note
+    once (State.before _ first _ _) is = absurd (false≢true (sym (ap (noted taken) first) ∙ is))
+    once (State.running _ first _ _ _) is = absurd (false≢true (sym (ap (noted taken) first) ∙ is))
+    once (State.ready _ _ other _ _ _) is = ap (noted given) other
+    once (State.seen _ _ other _ _ _) is = ap (noted given) other
+    once (State.printed _ _ _ _ other _ _ _) is = ap (noted given) other
+
+    at_most : {count : ℕ} {logs : Logs} {trace : List Event} {bytes : Bytes}
+        → State count logs trace bytes
+        → count ≤ 2
+    at_most (State.before is _ _ _) = omega is
+    at_most (State.running is _ _ _ _) = omega is
+    at_most (State.ready is _ _ _ _ _) = omega is
+    at_most (State.seen is _ _ _ _ _) = omega is
+    at_most (State.printed _ _ is _ _ _ _ _) = omega is
+
+    apart_01 : (found done : Bool) (a : ℕ)
+        → (found ≡ true → done ≡ true)
+        → (first_rights found).may_read a ≡ true
+        → (second_rights done).may_read a ≡ true
+        → ⊥
+    apart_01 found done a after first_ second_ = elim (first_reads found a first_) [
+      | inl on ↦ elim (stack_apart a on) [
+        | inl low ↦ elim (second_uses done a second_) [
+          | inl there ↦ omega (low, there.0)
+          | inr there ↦ omega (low, there.1.0)
+        ]
+        | inr high ↦ elim (second_uses done a second_) [
+          | inl there ↦ omega (high, there.1)
+          | inr there ↦ omega (high, there.1.1)
+        ]
+      ]
+      | inr there ↦ elim (second_uses done a second_) [
+        | inl on ↦ omega (on.0, there.1.1)
+        | inr open_ ↦ false≢true (sym open_.0 ∙ after there.0)
+      ]
+    ]
+
+    first_reads_own : (found : Bool) (a : ℕ)
+        → (first_rights found).may_write a ≡ true
+        → (first_rights found).may_read a ≡ true
+    first_reads_own found a may = ap (λ b. b || (found && one_of (base + 16) 16 a)) may
+
+    laws_apart : {count : ℕ} {logs : Logs} {trace : List Event} {bytes : Bytes}
+        → State count logs trace bytes
+        → (i j : ℕ) → i < count
+        → j < count
+        → i ≢ j
+        → (a : ℕ) → (rights_of i (logs i)).may_write a ≡ true
+        → ((rights_of j (logs j)).may_read a ≡ false) × ((rights_of j (logs j)).may_write a ≡ false)
+    unfolding rights_of
+    laws_apart fine zero zero _ _ other a may = absurd (other refl)
+    laws_apart {logs = logs} fine zero (suc zero) _ _ other a may =
+        let no =
+          not_so ((second_rights (noted given (logs 1))).may_read a)
+            (apart_01 (noted taken (logs 0)) _ a (once fine) (first_reads_own _ a may)) in
+        (no, no)
+    laws_apart {logs = logs} fine (suc zero) zero _ _ other a may =
+        let no : (first_rights (noted taken (logs 0))).may_read a ≡ true → ⊥ = λ first_.
+          apart_01 (noted taken (logs 0)) (noted given (logs 1)) a (once fine) first_ may in
+        (not_so _ no, not_so _ λ w. no (first_reads_own _ a w))
+    laws_apart fine (suc zero) (suc zero) _ _ other a may = absurd (other refl)
+    laws_apart fine (suc (suc i)) j less _ other a may = absurd (omega (at_most fine, less))
+    laws_apart fine i (suc (suc j)) _ less other a may = absurd (omega (at_most fine, less))
+
+    laws_quiet : {count : ℕ} {logs : Logs} {trace : List Event} {bytes : Bytes}
+        → State count logs trace bytes
+        → (me : ℕ) → me < count
+        → (now : Bytes)
+        → ((a : ℕ) → a < 2 ^ 64 → (rights_of me (logs me)).may_write a ≡ false → now a ≡ bytes a)
+        → State count logs trace now
+    unfolding noted is_note note
+    laws_quiet {count = count} {logs = logs} {trace = trace} {bytes = bytes} fine me less now same =
+        go fine
+      where
+        flag_kept : (n : ℕ) → Flag n bytes → Flag n now
+        flag_kept n is =
+            load_same 4 base now bytes
+              (λ a from to. same a omega (flag_closed me (logs me) a from to).1)
+            ∙ is
+
+        done : logs 1 ≡ [ note given ] → me ≡ 1 → noted given (logs me) ≡ true
+        done other is = ap (λ j. noted given (logs j)) is ∙ ap (noted given) other
+
+        text_kept : logs 1 ≡ [ note given ] → Shown bytes → Shown now
+        text_kept other is i small =
+            same (base + 16 + i) omega
+              (text_closed me (logs me) (done other) (base + 16 + i) (omega, omega))
+            ∙ is i small
+
+        go : State count logs trace bytes → State count logs trace now
+        go (State.before c first t f) = State.before c first t (flag_kept 0 f)
+        go (State.running c first other t f) = State.running c first other t (flag_kept 0 f)
+        go (State.ready c first other t f x) =
+            State.ready c first other t (flag_kept 1 f) (text_kept other x)
+        go (State.seen c first other t f x) =
+            State.seen c first other t (flag_kept 1 f) (text_kept other x)
+        go (State.printed n few c first other t f x) =
+            State.printed n few c first other t (flag_kept 1 f) (text_kept other x)
+
+    laws_steady : (me : ℕ) (log : List Event) (event : Event)
+        → outside event ≡ true
+        → rights_of me (log ++ [ event ]) ≡ rights_of me log
+    unfolding rights_of
+    laws_steady zero log event is =
+        ap first_rights (noted_more taken log event (no_file_is taken event omega is))
+    laws_steady (suc zero) log event is =
+        ap second_rights (noted_more given log event (no_file_is given event omega is))
+    laws_steady (suc (suc _)) log event is = refl
+
+    -- Starting a thread changes no rights here.
+    start_same :
+        (me : ℕ) (log : List Event) → rights_of me (log ++ [ note started ]) ≡ rights_of me log
+    unfolding rights_of is_note note
+    start_same zero log = ap first_rights (noted_more taken log (note started) refl)
+    start_same (suc zero) log = ap second_rights (noted_more given log (note started) refl)
+    start_same (suc (suc _)) log = refl
+
+    second_owns : (log : List Event) (a : ℕ) → OnSecond a → (rights_of 1 log).may_read a ≡ true
+    unfolding rights_of
+    second_owns log a on =
+        ap (λ b. b || (not (noted given log) && one_of (base + 16) 16 a))
+          (is_one_of (base + 4096) 8192 a on.0 (omega on.1))
+
+    abbrev mine : ℕ → Bool
+    mine = is_mine image 12288 top room
+
+    all_mine :
+        (me : ℕ) (log : List Event) (a : ℕ) → (rights_of me log).may_read a ≡ true → mine a ≡ true
+    unfolding rights_of
+    all_mine zero log a may = elim (first_reads _ a may) [
+      | inl on ↦ stack_is_mine image 12288 top room a enough on.0 (omega on.1)
+      | inr shown_ ↦ data_is_mine image 12288 top room a (omega shown_.1.0) (omega shown_.1.1)
+    ]
+    all_mine (suc zero) log a may = elim (second_uses _ a may) [
+      | inl on ↦ data_is_mine image 12288 top room a (omega on.0) (omega on.1)
+      | inr shown_ ↦ data_is_mine image 12288 top room a (omega shown_.1.0) (omega shown_.1.1)
+    ]
+    all_mine (suc (suc _)) log a may = absurd (false≢true may)
+
+    all_mine_too :
+        (me : ℕ) (log : List Event) (a : ℕ) → (rights_of me log).may_write a ≡ true → mine a ≡ true
+    unfolding rights_of
+    all_mine_too zero log a may = all_mine zero log a (first_reads_own _ a may)
+    all_mine_too (suc zero) log a may = all_mine 1 log a may
+    all_mine_too (suc (suc _)) log a may = absurd (false≢true may)
+
+    second_owns_too : (log : List Event) (a : ℕ) → OnSecond a → (rights_of 1 log).may_write a ≡ true
+    unfolding rights_of
+    second_owns_too log a on = second_owns log a on
+
+    pub laws : Laws mine rules
+    unfolding rules
+    laws = record {
+      apart = λ fine i j less less' other a may. laws_apart fine i j less less' other a may;
+      hidden = λ {count} {logs} fine i less address size k is small.
+          flag_closed i (logs i) (address + k) (omega is.0) (omega (is.0, is.1, small));
+      cells = λ a b n l i j one other _ _ _. (one.0 ∙ sym other.0, one.1 ∙ sym other.1);
+      cells_mine = λ address size k is small.
+          data_is_mine image 12288 top room (address + k) (omega is.0) (omega (is.0, is.1, small));
+      reads_mine = all_mine;
+      writes_mine = all_mine_too;
+      quiet = λ fine me less now same. laws_quiet fine me less now same;
+      steady = laws_steady;
+      starting = λ me log _ _ _ _ _ a may. ap (λ r. r.may_read a) (sym (start_same me log)) ∙ may;
+      begun = λ {me} {function} {argument} {low} {high} is. (omega (is.2, is.3),
+          omega (is.3, inside),
+          λ log.
+            (λ a above under.
+                ap (λ me. (rights_of me log).may_read a) is.0
+                ∙ second_owns log a (omega (is.2, above), omega (is.2, is.3, under)),
+              λ a above under.
+                ap (λ me. (rights_of me log).may_write a) is.0
+                ∙ second_owns_too log a (omega (is.2, above), omega (is.2, is.3, under))));
+    }
+
+-- ---- What the program does with the outside
+
+-- So many bytes of the text went to standard output.
+abbrev pub Printed : ℕ → List Event → Type 0
+Printed sent out = out ≡ [ Event.wrote (1 # 32) (List.take sent text) ]
+
+-- It exits with 0 and has printed the text, or with 1 and has printed a beginning of it, or with 2 and has
+-- printed nothing, or it was killed because nobody reads what it prints. It never runs out of stack.
+abbrev pub tells_it : Status → List Event → Type 0
+tells_it (Status.exited code) out =
+    ((code ≡ 0 # 8) × Printed 16 out)
+    ⊎ (((code ≡ 1 # 8) × (sent : ℕ) × (sent ≤ 16) × Printed sent out)
+        ⊎ ((code ≡ 2 # 8) × (out ≡ [])))
+tells_it Status.killed out = (sent : ℕ) × (sent ≤ 16) × Printed sent out
+tells_it _ out = ⊥
+
+-- ---- The text in memory
+
+digit : (word index : ℕ) → ℕ
+digit word zero = word % 256
+digit word (suc index) = digit (word / 256) index
+
+stored_digit : (n a word : ℕ) (bytes : Bytes) (index : ℕ)
+    → index < n
+    → stored n a word bytes (a + index) ≡ digit word index
+unfolding stored digit
+stored_digit zero a word bytes index less = absurd omega
+stored_digit (suc n) a word bytes zero less = grind
+stored_digit (suc n) a word bytes (suc index) less =
+    let later = stored_digit n (a + 1) (word / 256) bytes index omega in grind
+
+first_digits : (i : ℕ) → i < 8 → digit first_half i ≡ toNat (List.getD text i (0 # 8))
+unfolding digit toNat BitVec.ofNat
+first_digits zero less = refl
+first_digits (suc zero) less = refl
+first_digits (suc (suc zero)) less = refl
+first_digits (suc (suc (suc zero))) less = refl
+first_digits (suc (suc (suc (suc zero)))) less = refl
+first_digits (suc (suc (suc (suc (suc zero))))) less = refl
+first_digits (suc (suc (suc (suc (suc (suc zero)))))) less = refl
+first_digits (suc (suc (suc (suc (suc (suc (suc zero))))))) less = refl
+first_digits (suc (suc (suc (suc (suc (suc (suc (suc _)))))))) less = absurd omega
+
+second_digits : (i : ℕ) → i < 8 → digit second_half i ≡ toNat (List.getD text (8 + i) (0 # 8))
+unfolding digit toNat BitVec.ofNat
+second_digits zero less = refl
+second_digits (suc zero) less = refl
+second_digits (suc (suc zero)) less = refl
+second_digits (suc (suc (suc zero))) less = refl
+second_digits (suc (suc (suc (suc zero)))) less = refl
+second_digits (suc (suc (suc (suc (suc zero))))) less = refl
+second_digits (suc (suc (suc (suc (suc (suc zero)))))) less = refl
+second_digits (suc (suc (suc (suc (suc (suc (suc zero))))))) less = refl
+second_digits (suc (suc (suc (suc (suc (suc (suc (suc _)))))))) less = absurd omega
+
+abbrev wrote_it : ℕ → Event
+wrote_it sent = Event.wrote (1 # 32) (List.take sent text)
+
+mod _ (image top room : ℕ) where
+  abbrev base2 : ℕ
+  base2 = image + data_start
+
+  written_shown : (sent : ℕ) (bytes : Bytes)
+      → sent ≤ 16
+      → Shown image top room bytes
+      → written_to 1 (base2 + 16) sent bytes ≡ wrote_it sent
+  written_shown sent bytes less shown_ = ap (Event.wrote (1 # 32)) (
+      map_congr_left _ _ (List.range sent) (λ i there.
+        ap (◌# 8) (shown_ i (omega ((in_range 0 sent i there).1, less)))
+        ∙ byte_again (List.getD text i (0 # 8)))
+      ∙ one_by_one text 0 sent (omega less))
+
+  mod _ {count : ℕ} {logs : Logs} {trace : List Event} {bytes : Bytes}
+      (fine : State image top room count logs trace bytes) where
+    -- What the first thread knows of the state, from what it has noted
+    record Alone : Type 0 where
+      pub one : count ≡ 1
+      pub nothing : trace ≡ []
+      pub unset : load 4 base2 bytes ≡ 0
+
+    is_alone : logs 0 ≡ [] → Alone
+    is_alone log = go fine
+      where
+        go : State image top room count logs trace bytes → Alone
+        go (State.before c first t f) = record { one = c; nothing = t; unset = f }
+        go (State.running _ first _ _ _) = absurd (omega (ap length (sym log ∙ first)))
+        go (State.ready _ first _ _ _ _) = absurd (omega (ap length (sym log ∙ first)))
+        go (State.seen _ first _ _ _ _) = absurd (omega (ap length (sym log ∙ first)))
+        go (State.printed _ _ _ first _ _ _ _) = absurd (omega (ap length (sym log ∙ first)))
+
+    abbrev NotYet : Type 0
+    NotYet = (count ≡ 2) × (logs 1 ≡ []) × (trace ≡ []) × (load 4 base2 bytes ≡ 0)
+
+    abbrev Already : Type 0
+    Already =
+        (count ≡ 2)
+        × (logs 1 ≡ [ note given ])
+        × (trace ≡ [])
+        × (load 4 base2 bytes ≡ 1)
+        × Shown image top room bytes
+
+    waits : logs 0 ≡ [ note started ] → NotYet ⊎ Already
+    waits log = go fine
+      where
+        go : State image top room count logs trace bytes → NotYet ⊎ Already
+        go (State.before _ first _ _) = absurd (omega (ap length (sym log ∙ first)))
+        go (State.running c first other t f) = inl (c, other, t, f)
+        go (State.ready c first other t f x) = inr (c, other, t, f, x)
+        go (State.seen _ first _ _ _ _) = absurd (omega (ap length (sym log ∙ first)))
+        go (State.printed _ _ _ first _ _ _ _) = absurd (omega (ap length (sym log ∙ first)))
+
+    has_seen : logs 0 ≡ [ note started, note taken ] → Already
+    has_seen log = go fine
+      where
+        go : State image top room count logs trace bytes → Already
+        go (State.before _ first _ _) = absurd (omega (ap length (sym log ∙ first)))
+        go (State.running _ first _ _ _) = absurd (omega (ap length (sym log ∙ first)))
+        go (State.ready _ first _ _ _ _) = absurd (omega (ap length (sym log ∙ first)))
+        go (State.seen c first other t f x) = (c, other, t, f, x)
+        go (State.printed _ _ _ first _ _ _ _) = absurd (omega (ap length (sym log ∙ first)))
+
+    has_printed : (e : Event) → logs 0 ≡ [ note started, note taken, e ] → trace ≡ [ e ]
+    has_printed e log = go fine
+      where
+        go : State image top room count logs trace bytes → trace ≡ [ e ]
+        go (State.before _ first _ _) = absurd (omega (ap length (sym log ∙ first)))
+        go (State.running _ first _ _ _) = absurd (omega (ap length (sym log ∙ first)))
+        go (State.ready _ first _ _ _ _) = absurd (omega (ap length (sym log ∙ first)))
+        go (State.seen _ first _ _ _ _) = absurd (omega (ap length (sym log ∙ first)))
+        go (State.printed _ _ _ first _ t _ _) = t ∙ ap (List.drop 2) (sym first ∙ log)
+
+    -- And the second, which has done nothing yet
+    is_running : 1 < count → logs 1 ≡ [] → (count ≡ 2) × (logs 0 ≡ [ note started ]) × (trace ≡ [])
+    is_running two log = go fine
+      where
+        go :
+            State image top room count logs trace bytes
+            → (count ≡ 2) × (logs 0 ≡ [ note started ]) × (trace ≡ [])
+        go (State.before c _ _ _) = absurd (omega (two, c))
+        go (State.running c first _ t _) = (c, first, t)
+        go (State.ready _ _ other _ _ _) = absurd (omega (ap length (sym log ∙ other)))
+        go (State.seen _ _ other _ _ _) = absurd (omega (ap length (sym log ∙ other)))
+        go (State.printed _ _ _ _ other _ _ _) = absurd (omega (ap length (sym log ∙ other)))
+
+    -- ---- What each step makes of it
+
+    starts_it :
+        logs 0 ≡ []
+        → ((j : ℕ) → count ≤ j → logs j ≡ [])
+        → State image top room (suc count) (logged logs 0 [ note started ]) trace bytes
+    unfolding Arm64.State.put
+    starts_it log fresh =
+        let it = is_alone log in
+        State.running (omega it.one) refl (fresh 1 (omega it.one)) it.nothing it.unset
+
+    looks : (old : ℕ)
+        → logs 0 ≡ [ note started ]
+        → load 4 base2 bytes ≡ old
+        → State image top room count
+            (logged logs 0 (note started ∷ notes_of image top room old none))
+            trace bytes
+    unfolding Arm64.State.put notes_of
+    looks old log is = elim (waits log) [
+      | inl it ↦
+          subst
+            (λ old.
+              State image top room count
+                (logged logs 0 (note started ∷ notes_of image top room old none)) trace bytes)
+            (sym it.3 ∙ is) (State.running it.0 refl it.1 it.2 it.3)
+      | inr it ↦
+          subst
+            (λ old.
+              State image top room count
+                (logged logs 0 (note started ∷ notes_of image top room old none)) trace bytes)
+            (sym it.3 ∙ is) (State.seen it.0 refl it.1 it.2 it.3 it.4)
+    ]
+
+    prints : (sent : ℕ)
+        → sent ≤ 16
+        → logs 0 ≡ [ note started, note taken ]
+        → State image top room count
+            (logged logs 0 [ note started, note taken, wrote_it sent ])
+            (trace ++ [ wrote_it sent ])
+            bytes
+    unfolding Arm64.State.put
+    prints sent less log =
+        let it = has_seen log in
+        State.printed sent less it.0 refl it.1 (ap (◌++ [ wrote_it sent ]) it.2) it.3 it.4
+
+    sets :
+        1 < count
+        → logs 1 ≡ []
+        → Shown image top room bytes
+        → State image top room count (logged logs 1 [ note given ]) trace (stored 4 base2 1 bytes)
+    unfolding Arm64.State.put
+    sets two log shown_ =
+        let it = is_running two log in
+        State.ready it.0 it.1 refl it.2 (load_stored 4 base2 1 bytes omega)
+          λ i small. stored_apart 4 base2 1 bytes (base2 + 16 + i) (inr omega) ∙ shown_ i small
+
+-- ---- What the functions do
+
+mod _ (image top room link : ℕ) (whole : image % 16384 ≡ 0) (image_low : image + 2 ^ 31 < 2 ^ 47)
+    (enough : stack_size ≤ top) (top_low : top < 2 ^ 47)
+    (apart : (a : ℕ)
+      → top - stack_size ≤ a
+      → a < top + room
+      → (a < image + data_start) ⊎ (image + data_start + 12288 ≤ a))
+    (link_small : link < 2 ^ 64) where
+  abbrev flag_at : ℕ
+  flag_at = image + data_start
+
+  abbrev agree : Rules
+  agree = rules image top room
+
+  abbrev p : ℕ
+  p = top - 16
+
+  -- ---- The first thread
+
+  abbrev world : World
+  world = world_among agree handoff.functions (places_of handoff) image 0 (top - stack_size) 0
+
+  abbrev here : Activation
+  here = record { pointer = p; size = 528 }
+
+  abbrev Main : Statement → List Event → Bytes → Wanted → Type 1
+  Main = Runs world (stops_of agree tells_it 0) here
+
+  abbrev at_end : Wanted
+  at_end =
+      finishing p 0 link λ result log _. stops_of agree tells_it 0 (Status.exited (result # 8)) log
+
+  abbrev Kept : Bytes → Type 0
+  Kept = Intact p 0 link
+
+  own_stack : (log : List Event) (a : ℕ)
+      → top - stack_size ≤ a
+      → a < top
+      → (((agree.rights 0 log).may_read a) ≡ true) × (((agree.rights 0 log).may_write a) ≡ true)
+  unfolding rules rights_of
+  own_stack log a above under =
+      let on = is_one_of (top - stack_size) stack_size a above (omega (under, enough)) in
+      (first_reads_own image top room (omega image_low) top_low enough apart (noted taken log) a on,
+        on)
+
+  own_answer : (log : List Event) (bytes : Bytes)
+      → CanCompute (frame_at world p) (world.rights log) bytes answer
+  unfolding CanCompute answer
+  own_answer log bytes = omega
+
+  answer_goes : (log : List Event) → AllIn (world.rights log).may_write (p - 8) 8
+  answer_goes log a above under =
+      (own_stack log a (omega (above, enough)) (omega (under, enough))).1
+
+  answer_reads : (log : List Event) → AllIn (world.rights log).may_read (p - 8) 8
+  answer_reads log a above under =
+      (own_stack log a (omega (above, enough)) (omega (under, enough))).0
+
+  put_answer : (n : ℕ) (bytes : Bytes) → Kept bytes → Kept (stored 8 (p - 8) n bytes)
+  put_answer n bytes kept = (load_apart 8 p 8 (p - 8) n bytes omega ∙ kept.0,
+      load_apart 8 (p + 8) 8 (p - 8) n bytes omega ∙ kept.1)
+
+  -- The rest of the program can't tell that the answer is written.
+  answer_apart : (n : ℕ) (bytes : Bytes) (a : ℕ)
+      → flag_at ≤ a
+      → a < flag_at + 12288
+      → stored 8 (p - 8) n bytes a ≡ bytes a
+  answer_apart n bytes a from to = stored_apart 8 (p - 8) n bytes a (elim (dec_lt a (p - 8)) [
+    | yes low ↦ inl low
+    | no not_low ↦ elim (dec_lt a p) [
+      | no high ↦ inr (omega high)
+      | yes under ↦ elim (apart a (omega (not_low, enough)) (omega (under, enough))) [
+        | inl before_ ↦ absurd (omega (before_, from))
+        | inr after_ ↦ absurd (omega (after_, to))
+      ]
+    ]
+  ])
+
+  -- After the flag was looked at
+  abbrev Looked : List Event → Bytes → Type 0
+  Looked out now =
+      ((out ≡ [ note started ]) × (load 8 (p - 8) now ≡ 0) × Kept now)
+      ⊎ ((out ≡ [ note started, note taken ])
+          × (load 8 (p - 8) now ≡ 1)
+          × Kept now
+          × Shown image top room now)
+
+  abbrev Found : List Event → Bytes → Type 0
+  Found out now = (out ≡ [ note started, note taken ]) × Kept now × Shown image top room now
+
+  abbrev Between : List Event → Bytes → Type 0
+  Between out now = (out ≡ [ note started ]) × Kept now
+
+  abbrev rounds : Wanted
+  rounds = record at_end {
+    onward = Between;
+    leaving = leaving_block (record at_end { onward = Found });
+  }
+
+  -- What the first thread has of its own stays as it was.
+  same_stack : (log : List Event) (bytes later : Bytes) (it : Situation agree 0 log bytes)
+      → ((a : ℕ) → a < 2 ^ 64 → later a ≡ it.memory a)
+      → Kept bytes
+      → Kept later
+  same_stack log bytes later it is kept =
+      let same = λ (a : ℕ) (above : p ≤ a) (under : a < top).
+        is a omega ∙ sym (it.seen a omega (own_stack log a (omega (above, enough)) under).0) in
+      (load_same 8 p later bytes (λ b from to. same b from (omega (to, enough))) ∙ kept.0,
+        load_same 8 (p + 8) later bytes (λ b from to. same b (omega from) (omega (to, enough)))
+          ∙ kept.1)
+
+  found_what : (old : ℕ) (bytes later : Bytes) (it : Situation agree 0 [ note started ] bytes)
+      → load 4 flag_at it.memory ≡ old
+      → ((a : ℕ) → a < 2 ^ 64 → later a ≡ it.memory a)
+      → Kept bytes
+      → Looked (note started ∷ notes_of image top room old none) (stored 8 (p - 8) old later)
+  unfolding rules notes_of
+  found_what old bytes later it is same kept =
+      let kept' = put_answer old later (same_stack _ bytes later it same kept) in
+      elim (waits image top room it.fine it.is_log) [
+        | inl no_ ↦
+            let zero_ : old ≡ 0 = sym is ∙ no_.3 in
+            inl (ap (λ n. note started ∷ notes_of image top room n none) zero_,
+              load_stored 8 (p - 8) old later (omega zero_) ∙ zero_, kept')
+        | inr yes_ ↦
+            let one_ : old ≡ 1 = sym is ∙ yes_.3 in
+            inr (ap (λ n. note started ∷ notes_of image top room n none) one_,
+              load_stored 8 (p - 8) old later (omega one_) ∙ one_, kept',
+              λ i small.
+                answer_apart old later (flag_at + 16 + i) omega omega
+                ∙ same (flag_at + 16 + i) omega
+                ∙ yes_.4 i small)
+      ]
+
+  one_look : (now : Bytes) → Kept now → Main look [ note started ] now rounds
+  unfolding look handoff flag answer value CanCompute CanPass CanRun given_by leaves gives arity
+      rules leaving_block
+  one_look now kept =
+      Runs.then Looked
+        (Runs.share _ flag_at refl refl (tt, tt) (omega whole) (omega image_low) (refl, refl)
+          λ old left small leaves_ found.
+            (λ it is.
+                subst
+                  (λ left.
+                    State image top room it.count
+                      (logged it.logs 0 (note started ∷ notes_of image top room old left)) it.trace
+                      (left_in flag_at 4 left it.memory))
+                  (sym leaves_) (looks image top room it.fine old it.is_log is),
+              λ out' later log_is then_. (own_answer out' later, answer_goes out',
+                subst (λ log. Looked log (stored 8 (p - 8) old later))
+                  (ap (λ left. note started ∷ notes_of image top room old left) (sym leaves_)
+                    ∙ sym log_is)
+                  (found_what old now later then_.0 then_.1
+                    (λ a low.
+                      then_.2 a low ∙ ap (λ left. left_in flag_at 4 left then_.0.memory a) leaves_)
+                    kept))))
+        λ out later so. elim so [
+          | inl no_ ↦
+              Runs.branch (own_answer out later, answer_reads out) (λ set. absurd (set no_.1))
+                λ _.
+                  Runs.wait flag_at refl refl (tt, (tt, (tt, tt))) (omega image_low) (refl, refl)
+                    (own_answer out later) (answer_goes out)
+                    λ n small. (no_.0, put_answer n later no_.2)
+          | inr yes_ ↦
+              Runs.branch (own_answer out later, answer_reads out)
+                (λ _. Runs.exit (yes_.0, yes_.2, yes_.3)) λ unset. absurd (omega (unset, yes_.1))
+        ]
+
+  -- After the text was printed
+  abbrev Wrote : List Event → Bytes → Type 0
+  Wrote out now =
+      (sent : ℕ) × (n : ℕ) × (sent ≤ 16)
+      × Answers sent n
+      × (out ≡ [ note started, note taken, wrote_it sent ])
+      × (load 8 (p - 8) now ≡ n)
+      × Kept now
+
+  text_reads : AllIn (world.rights [ note started, note taken ]).may_read (flag_at + 16) 16
+  unfolding rules rights_of noted is_note note
+  text_reads a above under =
+      second_one (one_of (top - stack_size) stack_size a)
+        (is_one_of (flag_at + 16) 16 a above under)
+    where
+      second_one : (b : Bool) {c : Bool} → c ≡ true → (b || c) ≡ true
+      second_one true is = refl
+      second_one false is = is
+
+  small_answer : (sent n : ℕ) → sent ≤ 16 → Answers sent n → n < 2 ^ 64
+  small_answer sent n less (inl is) = omega (is, less)
+  small_answer sent n less (inr (error, some_error, few, is)) = omega (is, some_error)
+
+  ends_well : (sent n now : ℕ) (trace : List Event)
+      → sent ≤ 16
+      → Answers sent n
+      → trace ≡ [ wrote_it sent ]
+      → now ≡ n
+      → tells_it (Status.exited (apply Binary.xor (apply Binary.is_equal now 16) 1 # 8)) trace
+  ends_well sent n now trace less came shown_ is = go came (ℕ_discrete now 16)
+    where
+      all_out : now ≡ 16 → eqb now 16 ≡ true
+      all_out h = grind
+
+      not_all : now ≢ 16 → eqb now 16 ≡ false
+      not_all h = grind
+
+      go :
+          Answers sent n
+          → Dec (now ≡ 16)
+          → tells_it (Status.exited (apply Binary.xor (apply Binary.is_equal now 16) 1 # 8)) trace
+      go (inl same) (yes h) = inl (ap (λ b. bit_xor (bit b) 1 # 8) (all_out h),
+          subst (λ n. Printed n trace) {x = sent} {y = 16} (omega (same, h, is)) shown_)
+      go (inr (error, some_error, few, same)) (yes h) =
+          absurd (omega (some_error, few, same, h, is))
+      go _ (no h) = inr (inl (ap (λ b. bit_xor (bit b) 1 # 8) (not_all h), sent, less, shown_))
+
+  -- What it does once the second thread runs
+  prints_it : (now : Bytes)
+      → Kept now
+      → Shown image top room now
+      → Main
+          (Statement.then (Statement.write (Word.number 1) shown (Word.number 16) answer) (
+            Statement.return (
+              Word.binary Binary.xor
+                (Word.binary Binary.is_equal (Word.load Bits64 answer) (Word.number 16))
+                (Word.number 1))))
+          [ note started, note taken ]
+          now at_end
+  unfolding handoff shown answer value CanCompute CanPass rules
+  prints_it now kept shown_ =
+      Runs.then Wrote
+        (Runs.write (flag_at + 16) 16 refl omega refl (tt, (tt, (tt, tt))) omega (omega image_low)
+          text_reads
+          λ sent out' less events.
+            let e = written_shown image top room sent now less shown_ in
+            let log : out' ≡ [ note started, note taken, wrote_it sent ] =
+              events ∙ ap (λ e. [ note started, note taken, e ]) e in
+            (λ bytes it.
+                subst
+                  (λ e.
+                    State image top room it.count (logged it.logs 0 [ note started, note taken, e ])
+                      (it.trace ++ [ e ]) it.memory)
+                  (sym e) (prints image top room it.fine sent less it.is_log),
+              λ bytes it. (sent, less, has_printed image top room it.fine _ (it.is_log ∙ log)),
+              λ n came. (own_answer out' now, answer_goes out', (sent, n, less, came, log,
+                load_stored 8 (p - 8) n now (small_answer sent n less came),
+                put_answer n now kept))))
+        λ out now facts.
+          let (sent, n, less, came, log, is_n, kept) = facts in
+          Runs.return (((own_answer out now, answer_reads out), tt, tt), tt, tt) (kept,
+              λ bytes it.
+                ends_well sent n (load 8 (p - 8) now) it.trace less came
+                  (has_printed image top room it.fine _ (it.is_log ∙ log)) is_n)
+
+  buffer_goes : (log : List Event)
+      → AllIn (world.rights log).may_read (p - 528) 512
+        × AllIn (world.rights log).may_write (p - 528) 512
+  buffer_goes log =
+      (λ a above under. (own_stack log a (omega (above, enough)) (omega (under, enough))).0,
+        λ a above under. (own_stack log a (omega (above, enough)) (omega (under, enough))).1)
+
+  -- Whether there is a second thread
+  abbrev Began : List Event → Bytes → Type 0
+  Began out now =
+      ((out ≡ []) × (load 8 (p - 8) now ≡ 0) × Kept now)
+      ⊎ ((out ≡ [ note started ]) × (load 8 (p - 8) now ≡ 1) × Kept now)
+
+  pub main_does : (bytes : Bytes) → Kept bytes → Main main.body [] bytes at_end
+  unfolding main handoff answer value CanCompute CanPass given_by rules second
+  main_does bytes kept =
+      Runs.then Began
+        (Runs.start second 0 (flag_at + 4096) (flag_at + 12288) 0 (p - 528) refl refl omega
+          (omega whole) (λ k small. passes k small) (tt, (tt, (tt, (tt, (omega enough, tt)))))
+          (omega top_low) (buffer_goes []).0 (buffer_goes []).1
+          (λ later same. (own_answer [] later, answer_goes [],
+            inl
+              (refl, load_stored 8 (p - 8) 0 later omega, put_answer 0 later (kept_by later same))))
+          λ later out' same log_is.
+            (λ it.
+                let alone_ = is_alone image top room it.fine it.is_log in
+                (starts_it image top room it.fine it.is_log it.fresh, (alone_.one, refl, refl, refl,
+                  refl)),
+              (buffer_goes out').0, own_answer out' later, answer_goes out',
+              inr (log_is, load_stored 8 (p - 8) 1 later omega,
+                put_answer 1 later (kept_by later same))))
+        λ out now so. elim so [
+          | inl no_ ↦
+              Runs.branch (own_answer out now, answer_reads out) (λ set. absurd (set no_.1))
+                λ _. Runs.return tt (no_.2,
+                  λ bytes it.
+                    inr (inr (refl, (is_alone image top room it.fine (it.is_log ∙ no_.0)).nothing)))
+          | inr yes_ ↦
+              Runs.branch (own_answer out now, answer_reads out)
+                (λ _.
+                  Runs.then Found
+                    (Runs.spin Between refl (yes_.0, yes_.2)
+                      λ out' now' b.
+                        subst (λ o. Main look o now' rounds) (sym b.0) (one_look now' b.1))
+                    λ out' now' f.
+                      subst (λ o. Main _ o now' at_end) (sym f.0) (prints_it now' f.1 f.2))
+                λ unset. absurd (omega (unset, yes_.1))
+        ]
+    where
+      kept_by : (later : Bytes)
+          → ((a : ℕ) → (a < p - 528) ⊎ (p - 528 + 512 ≤ a) → later a ≡ bytes a)
+          → Kept later
+      kept_by later same =
+          (load_same 8 p later bytes (λ b from to. same b (inr (omega (from, enough)))) ∙ kept.0,
+            load_same 8 (p + 8) later bytes (λ b from to. same b (inr (omega (from, enough))))
+              ∙ kept.1)
+
+      passes : (k : ℕ)
+          → k < 5
+          → given_by world p bytes
+              [ Word.number 0, Word.address_of (Item.static_item 3),
+                Word.address_of (Item.static_item 4), Word.number 0, Word.below 528 ]
+              k
+            ≡ cond (eqb k 0) 0 (
+                cond
+                  (eqb k 1)
+                  (flag_at + 4096)
+                  (cond (eqb k 2) (flag_at + 12288) (cond (eqb k 3) 0 (p - 528))))
+      passes zero small = refl
+      passes (suc zero) small = omega
+      passes (suc (suc zero)) small = omega
+      passes (suc (suc (suc zero))) small = refl
+      passes (suc (suc (suc (suc zero)))) small = refl
+      passes (suc (suc (suc (suc (suc _))))) small = absurd omega
+
+  -- ---- The second thread
+
+  abbrev q : ℕ
+  q = flag_at + 12288 - 16
+
+  abbrev world_too : World
+  world_too = world_among agree handoff.functions (places_of handoff) image 1 (flag_at + 4096) 0
+
+  abbrev here_too : Activation
+  here_too = record { pointer = q; size = 16 }
+
+  abbrev Second : Statement → List Event → Bytes → Wanted → Type 1
+  Second = Runs world_too (stops_of agree tells_it 1) here_too
+
+  abbrev at_its_end : Wanted
+  at_its_end = finishing q 0 link λ _ _ _. Unit
+
+  abbrev Kept_too : Bytes → Type 0
+  Kept_too = Intact q 0 link
+
+  its_stack : (log : List Event) (a : ℕ)
+      → flag_at + 4096 ≤ a
+      → a < flag_at + 12288
+      → (((agree.rights 1 log).may_read a) ≡ true) × (((agree.rights 1 log).may_write a) ≡ true)
+  unfolding rules
+  its_stack log a above under =
+      (second_owns image top room (omega image_low) top_low enough apart log a (above, under),
+        second_owns_too image top room (omega image_low) top_low enough apart log a (above, under))
+
+  its_answer : (log : List Event) (bytes : Bytes)
+      → CanCompute (frame_at world_too q) (world_too.rights log) bytes answer
+  unfolding CanCompute answer
+  its_answer log bytes = omega
+
+  its_answer_goes : (log : List Event) → AllIn (world_too.rights log).may_write (q - 8) 8
+  its_answer_goes log a above under = (its_stack log a omega omega).1
+
+  put_too : (n a : ℕ) (bytes : Bytes) → a + 8 ≤ q → Kept_too bytes → Kept_too (stored 8 a n bytes)
+  put_too n a bytes below kept =
+      (load_apart 8 q 8 a n bytes omega ∙ kept.0, load_apart 8 (q + 8) 8 a n bytes omega ∙ kept.1)
+
+  -- Before the flag is set, the text is the second thread's.
+  its_text : (a : ℕ)
+      → flag_at + 16 ≤ a
+      → a < flag_at + 32
+      → (((agree.rights 1 []).may_read a) ≡ true) × (((agree.rights 1 []).may_write a) ≡ true)
+  unfolding rules rights_of noted
+  its_text a above under =
+      let is =
+        second_one (one_of (flag_at + 4096) 8192 a)
+          (is_one_of (flag_at + 16) 16 a above (omega under)) in
+      (is, is)
+    where
+      second_one : (b : Bool) {c : Bool} → c ≡ true → (b || c) ≡ true
+      second_one true is = refl
+      second_one false is = is
+
+  text_there : (bytes : Bytes)
+      → Shown image top room
+          (stored 8 (flag_at + 24) second_half (stored 8 (flag_at + 16) first_half bytes))
+  text_there bytes i small = elim (dec_lt i 8) [
+    | yes low ↦
+        stored_apart 8 (flag_at + 24) second_half (stored 8 (flag_at + 16) first_half bytes)
+          (flag_at + 16 + i) (inl omega)
+        ∙ stored_digit 8 (flag_at + 16) first_half bytes i low
+        ∙ first_digits i low
+    | no high ↦
+        ap (stored 8 (flag_at + 24) second_half (stored 8 (flag_at + 16) first_half bytes))
+          (omega high)
+        ∙ stored_digit 8 (flag_at + 24) second_half (stored 8 (flag_at + 16) first_half bytes)
+            (i - 8) (omega (small, high))
+        ∙ second_digits (i - 8) (omega (small, high))
+        ∙ ap (λ i. toNat (List.getD text i (0 # 8))) (omega high)
+  ]
+
+  abbrev Written : List Event → Bytes → Type 0
+  Written out now = (out ≡ []) × Shown image top room now × Kept_too now
+
+  abbrev Set : List Event → Bytes → Type 0
+  Set out now = Kept_too now
+
+  sets_it : (now : Bytes)
+      → Shown image top room now
+      → Kept_too now
+      → Second
+          (Statement.share Atomic.store Bits32 [ Word.number 1, flag ] answer)
+          [] now
+          (record at_its_end { onward = Set })
+  unfolding handoff flag answer value CanCompute CanPass given_by leaves gives arity rules notes_of
+  sets_it now shown_ kept =
+      Runs.share _ flag_at refl refl (tt, (tt, tt)) (omega whole) (omega image_low) (refl, refl)
+        λ old left small leaves_ found.
+          (λ it is.
+              subst
+                (λ left.
+                  State image top room it.count
+                    (logged it.logs 1 (notes_of image top room old left)) it.trace
+                    (left_in flag_at 4 left it.memory))
+                (sym leaves_)
+                (sets image top room it.fine it.inside it.is_log λ i few.
+                  sym (it.seen (flag_at + 16 + i) omega (its_text (flag_at + 16 + i) omega omega).0)
+                  ∙ shown_ i few),
+            λ out' later log_is then_.
+              let it = then_.0 in
+              let same : (a : ℕ) → q ≤ a → a < q + 16 → later a ≡ now a = λ a above under.
+                then_.2 a omega
+                ∙ ap (λ left. left_in flag_at 4 left it.memory a) leaves_
+                ∙ stored_apart 4 flag_at 1 it.memory a (inr omega)
+                ∙ sym (it.seen a omega (its_stack [] a omega omega).0) in
+              (its_answer out' later, its_answer_goes out',
+                put_too 1 (q - 8) later omega
+                  (load_same 8 q later now (λ b from to. same b from omega) ∙ kept.0,
+                    load_same 8 (q + 8) later now (λ b from to. same b omega omega) ∙ kept.1)))
+
+  pub second_does : (bytes : Bytes) → Kept_too bytes → Second second.body [] bytes at_its_end
+  unfolding second handoff shown shown_later flag answer value CanCompute CanPass CanRun after rules
+  second_does bytes kept =
+      let at_first : image + (data_start + 16) ≡ flag_at + 16 = omega in
+      let at_second : image + (data_start + 24) ≡ flag_at + 24 = omega in
+      let half = stored 8 (flag_at + 16) first_half bytes in
+      Runs.then (λ out now. (out ≡ []) × (now ≡ half))
+        (Runs.run (tt, tt, λ a above under. (its_text a omega omega).1)
+          (refl, ap (λ a. stored 8 a first_half bytes) at_first))
+        λ out1 now1 first_.
+          subst (λ o. Second _ o now1 at_its_end) (sym first_.0)
+            (subst (λ now. Second _ [] now at_its_end) (sym first_.1)
+              (Runs.then (λ out now. (out ≡ []) × (now ≡ stored 8 (flag_at + 24) second_half half))
+                (Runs.run (tt, tt, λ a above under. (its_text a omega omega).1)
+                  (refl, ap (λ a. stored 8 a second_half half) at_second))
+                λ out2 now2 there.
+                  subst (λ o. Second _ o now2 at_its_end) (sym there.0)
+                    (Runs.then Set
+                      (sets_it now2 (subst (Shown image top room) (sym there.1) (text_there bytes))
+                        (subst Kept_too (sym there.1) (
+                          put_too second_half (flag_at + 24) half omega
+                            (put_too first_half (flag_at + 16) bytes omega kept))))
+                      λ out3 now3 kept3.
+                        Runs.then Set
+                          (Runs.wake refl (tt, tt) (its_answer out3 now3) (its_answer_goes out3)
+                            λ n small. put_too n (q - 8) now3 omega kept3)
+                          λ out4 now4 kept4. Runs.return tt (kept4, tt))))
+
+-- ---- The theorem
+
+abbrev pub tells : Inputs → Post
+tells _ = tells_it
+
+unset_flag : (image top : ℕ) (inputs : Inputs) (given : ℕ → ℕ) (bytes : Bytes)
+    → Begins handoff image top inputs given bytes
+    → load 4 (image + data_start) bytes ≡ 0
+unfolding handoff load toNat BitVec.ofNat
+unset_flag image top inputs given bytes begins =
+    load_same 4 (image + data_start) bytes (λ _. 0)
+      λ b from to.
+        ap bytes (omega from)
+        ∙ begins.initial (b - (image + data_start)) (omega (from, to))
+        ∙ nothing (b - (image + data_start))
+  where
+    nothing : (i : ℕ) → toNat (List.getD {A = BitVec 8} [] i (0 # 8)) ≡ 0
+    nothing i = refl
+
+means : MeansThreads handoff tells
+unfolding handoff main second entered spilled spilled_count rules
+means image top inputs given bytes f begins is =
+    let room = inputs.room in
+    let own =
+      laws image top room (omega begins.image_low) begins.top_low begins.stack begins.apart in
+    let stack =
+      own_stack image top room 0 begins.image_whole begins.image_low begins.stack begins.top_low
+        begins.apart omega in
+    record {
+      rules = rules image top room;
+      laws = own;
+      at_start = State.before refl refl refl (unset_flag image top inputs given bytes begins);
+      stack_reads = λ log a above under. (stack log a above (omega (under, begins.stack))).0;
+      stack_writes = λ log a above under. (stack log a above (omega (under, begins.stack))).1;
+      main =
+          subst
+            (λ f.
+              Called
+                (world_among (rules image top room) handoff.functions (places_of handoff) image 0
+                  (top - stack_size) 0)
+                (stops_of (rules image top room) tells_it 0) f top 0 given [] bytes
+                λ result log _.
+                  stops_of (rules image top room) tells_it 0 (Status.exited (result # 8)) log)
+            (some-injective _ _ is) (λ none_left. absurd (none_left (omega begins.stack)),
+              λ enough link small.
+                main_does image top room link begins.image_whole begins.image_low begins.stack
+                  begins.top_low begins.apart small _
+                  (load_apart 8 (top - 16) 8 (top - 16 + 8) link (stored 8 (top - 16) 0 bytes) omega
+                      ∙ load_stored 8 (top - 16) 0 bytes omega,
+                    load_stored 8 (top - 16 + 8) link (stored 8 (top - 16) 0 bytes) small));
+      others = λ me function argument low high thread now g begun found.
+          let Goal : (me low high thread : ℕ) (g : Function) → Type 1 = λ me low high thread g.
+            Called
+              (world_among (rules image top room) handoff.functions (places_of handoff) image me low
+                thread)
+              (stops_of (rules image top room) tells_it me) g high 0 (λ _. argument) [] now
+              λ _ _ _. Unit in
+          let start = image + data_start in
+          let is_second : second ≡ g =
+            some-injective _ _ (ap (get? handoff.functions) (sym begun.1) ∙ found) in
+          subst (λ me. Goal me low high thread g) (sym begun.0)
+            (subst (λ low. Goal 1 low high thread g) (sym begun.2)
+              (subst (λ high. Goal 1 (start + 4096) high thread g) (sym begun.3)
+                (subst (λ thread. Goal 1 (start + 4096) (start + 12288) thread g) (sym begun.4)
+                  (subst (λ g. Goal 1 (start + 4096) (start + 12288) 0 g) is_second
+                    (λ none_left. absurd (none_left omega),
+                      λ enough link small.
+                        let q = start + 12288 - 16 in
+                        second_does image top room link begins.image_whole begins.image_low
+                          begins.stack begins.top_low begins.apart small _
+                          (load_apart 8 q 8 (q + 8) link (stored 8 q 0 now) omega
+                              ∙ load_stored 8 q 0 now omega,
+                            load_stored 8 (q + 8) link (stored 8 q 0 now) small))))));
+    }
+
+-- Whatever the signature is, wherever macOS loads it, whatever it answers, and whichever thread goes first
+-- at each step. No two threads ever race.
+pub handoff_correct : (signature : ℕ → BitVec 8) → CorrectThreads (file handoff signature) tells
+handoff_correct = threads_correct handoff tells handoff_links means

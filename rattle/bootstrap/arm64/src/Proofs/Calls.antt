@@ -138,7 +138,7 @@ address_is t bytes given count it are fine =
 
 -- ---- What macOS may use
 
-usable_is : (m : Memory) (right : Perm → Bool) (a : BitVec 64) (from n : ℕ)
+pub usable_is : (m : Memory) (right : Perm → Bool) (a : BitVec 64) (from n : ℕ)
     → a ≡ from # 64
     → n < 2 ^ 31
     → from + n ≤ 2 ^ 47
@@ -261,7 +261,7 @@ is_there m got a from is under above =
     ap (λ k. Option.getD (get? got k) (m.byte (a # 64))) is
     ∙ something_there got (a - from) (m.byte (a # 64)) (omega (under, above))
 
-has_filled : (m : Memory) (bytes : Bytes) (got : List (BitVec 8)) (from : ℕ)
+pub has_filled : (m : Memory) (bytes : Bytes) (got : List (BitVec 8)) (from : ℕ)
     → from + length got ≤ 2 ^ 47
     → Has m bytes
     → Has (fill m (from # 64) got) (filled_at from got bytes)
@@ -310,6 +310,21 @@ has_filled m bytes got from low has a small = elim (dec_lt a from) [
     there above under =
         is_there m got a from (further a from small omega ∙ omega (small, above, low)) under above
 
+pub filled_apart : (from : ℕ) (got : List (BitVec 8)) (bytes : Bytes) (a : ℕ)
+    → (a < from) ⊎ (from + length got ≤ a)
+    → filled_at from got bytes a ≡ bytes a
+unfolding filled_at
+filled_apart from got bytes a away = go (leb from a && ltb a (from + length got)) refl
+  where
+    go : (b : Bool)
+        → (leb from a && ltb a (from + length got)) ≡ b
+        → cond b (toNat (List.getD got (a - from) (0 # 8))) (bytes a) ≡ bytes a
+    go false _ = refl
+    go true is =
+        let above = leb_true from a (both {a = leb from a} is).0 in
+        let under = ltb_true a (from + length got) (both {a = leb from a} is).1 in
+        absurd (omega (above, under, away))
+
 mod _ (at : Setting) where
   -- Code is where nothing may be written.
   fill_keeps_code : (m : Memory) (got : List (BitVec 8)) (from : ℕ)
@@ -353,7 +368,7 @@ mod _ (at : Setting) where
         ]
       ]
 
-  stands_filled : {i : ℕ} {bytes : Bytes} {t : Machine} (got : List (BitVec 8)) (from : ℕ)
+  pub stands_filled : {i : ℕ} {bytes : Bytes} {t : Machine} (got : List (BitVec 8)) (from : ℕ)
       → from + length got ≤ 2 ^ 47
       → AllIn at.rights.may_write from (length got)
       → Stands at i bytes t
@@ -503,7 +518,7 @@ unfolding Bits.zext BitVec.setWidth BitVec.ofNat BitVec.toNat
 low_byte x n is = BitVec.ext _ _ (omega is)
 
 mod _ {P : List Event → Machine → Type 0} {stops : Status → List Event → Type 0}
-    (asked : Asked P stops) (at : Setting) where
+    {tells : List Event → Event → Type 0} (asked : Asked P stops tells) (at : Setting) where
   pub runs_call :
       {i : ℕ} {out : List Event} {bytes : Bytes} {s : Machine} (kind : Call) (given : ℕ → ℕ)
       → well_formed kind ≡ true
@@ -517,9 +532,11 @@ mod _ {P : List Event → Machine → Type 0} {stops : Status → List Event →
           → Gives given bytes kind.fills got
           → Returns kind.fills got x0 failed
           → out' ≡ out ++ [ asked_for kind given bytes got x0 failed ]
-          → (t : Machine) → Stands at (i + 3) (filled given kind.fills got bytes) t
-          → register t 0 ≡ answer_of x0 failed
-          → Goes (P out') t)
+          → tells out (asked_for kind given bytes got x0 failed)
+            × ((t : Machine)
+                → Stands at (i + 3) (filled given kind.fills got bytes) t
+                → register t 0 ≡ answer_of x0 failed
+                → Goes (P out') t))
       → Goes (P out) s
   unfolding ask_code returned readable event taken asked_for well_formed Safe.Answered
   runs_call {i} {out} {bytes} {s} kind given wf known it lies are can_read can_fill rest =
@@ -551,22 +568,25 @@ mod _ {P : List Event → Machine → Type 0} {stops : Status → List Event →
                 stands_on at (suc (suc i)) r.regs
                   (stands_after at it1 given count are1 kind.fills got ok3.1 can_fill gives)
                   (wordAt_next at.entry (suc i) t.regs.pc it1.place) (others_stay t' c x0 failed) in
-              put_register at 0 omega it2 (lies_head (lies_tail l2))
-                (run_negate_unless r (3 # 4) (0 # 5) (0 # 5) (0 # 5) nonzero nonzero nonzero)
-                λ u it3 value _.
-                  rest got (toNat x0) failed _ gives
-                    (returns_is given bytes kind at.rights.may_write got x0 failed can_fill gives
-                      came)
-                    (λ j.
-                      out
-                      ++ [ Event.asked kind.number (arguments_are at it1 given count are1 few j)
-                            (taken_all at it1 given count are1 kind.reads ok3.0 can_read j) got
-                            (sym (number_address x0) j) failed ])
-                    u (stands_at at omega it3)
-                    (value
-                      ∙ ap (λ x. toNat (if holds (3 # 4) r.regs.flags then x else ~~~ x + 1 # 64))
-                          (answer_there t' c x0 failed)
-                      ∙ chosen x0 failed c.flags (is_not_zero got x0 failed came))
+              let event_is : event t kind got x0 failed
+                  ≡ asked_for kind given bytes got (toNat x0) failed =
+                λ j.
+                  Event.asked kind.number (arguments_are at it1 given count are1 few j)
+                    (taken_all at it1 given count are1 kind.reads ok3.0 can_read j) got
+                    (sym (number_address x0) j) failed in
+              let next =
+                rest got (toNat x0) failed _ gives
+                  (returns_is given bytes kind at.rights.may_write got x0 failed can_fill gives
+                    came)
+                  λ j. out ++ [ event_is j ] in
+              (subst (tells out) (sym event_is) next.0,
+                put_register at 0 omega it2 (lies_head (lies_tail l2))
+                  (run_negate_unless r (3 # 4) (0 # 5) (0 # 5) (0 # 5) nonzero nonzero nonzero)
+                  λ u it3 value _. next.1 u (stands_at at omega it3) (
+                    value
+                    ∙ ap (λ x. toNat (if holds (3 # 4) r.regs.flags then x else ~~~ x + 1 # 64))
+                        (answer_there t' c x0 failed)
+                    ∙ chosen x0 failed c.flags (is_not_zero got x0 failed came)))
     where
       is_not_zero : (got : List (BitVec 8)) (x0 : BitVec 64) (failed : Bool)
           → Safe.Answered kind got x0 failed

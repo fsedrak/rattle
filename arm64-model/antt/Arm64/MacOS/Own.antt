@@ -151,6 +151,7 @@ mod _ (S : Sharing) (post : Status → List Event → Type 0)
             regs = q.machine.regs;
             view = q.machine.mem;
             running = shows.status ∙ quiet.running;
+            task = refl;
             mine = put_same p.regs me _ ∙ ap some shows.regs;
             sees = shows.sees;
             perms = shows.perms ∙ here.perms ∙ sym quiet.keeps;

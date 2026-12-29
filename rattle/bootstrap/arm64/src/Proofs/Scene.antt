@@ -33,6 +33,11 @@ pub data Goes (P : Machine → Type 0) : Machine → Type 0 where
   next :
       {s t : Machine} → step s ≡ Result.ok t → ((v : BitVec 64) → Goes P (withX18 t v)) → Goes P s
 
+pub goes_map :
+    {P Q : Machine → Type 0} {s : Machine} → ((t : Machine) → P t → Q t) → Goes P s → Goes Q s
+goes_map f (Goes.here it) = Goes.here (f _ it)
+goes_map f (Goes.next first rest) = Goes.next first λ v. goes_map f (rest v)
+
 abbrev pub register : Machine → (r : ℕ) → ℕ
 register s r = toNat (s.regs.x (r # 5))
 
@@ -268,7 +273,20 @@ mod _ (at : Setting) {i : ℕ} {bytes : ℕ → ℕ} {s : Machine} where
         (wrote_it s v u r small free)
         λ q less other apart. wrote_other s v u r q small less other apart
 
-  -- One that only goes elsewhere
+  -- One that only goes elsewhere: the step by itself
+  pub goes_there : {x : Instr} {offset : BitVec 64} (k : ℕ)
+      → Stands at i bytes s
+      → get? at.code i ≡ some x
+      → run s x ≡ Result.ok (jumped s offset)
+      → s.regs.pc + offset ≡ wordAt at.entry k
+      → (step s ≡ Result.ok (jumped s offset))
+        × ((v : BitVec 64) → Stands at k bytes (withX18 (jumped s offset) v))
+  unfolding withX18 jumped
+  goes_there {offset = offset} k it found runs there = (step_bare at (bare at it) found ∙ runs,
+      λ u.
+        stands_on k (withX18 (jumped s offset) u).regs it there
+          λ q high low. set_x18 s u u q low omega)
+
   pub go_to : {P : Machine → Type 0} {x : Instr} {offset : BitVec 64} (k : ℕ)
       → Stands at i bytes s
       → get? at.code i ≡ some x

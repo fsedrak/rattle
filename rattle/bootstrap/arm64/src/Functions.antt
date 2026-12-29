@@ -26,6 +26,7 @@ from RattleArm64.Code use
     in_reach, jump, jump_back, jump_if_zero, limit_register, link_register, load_code, put_number,
     stack_register, store_code, subtract_code, subtract_number, word_code
 from RattleArm64.Floats use Operation, arity, float_code
+from RattleArm64.Launch use launch_code
 from RattleMini.Item use Places
 from RattleMini.Words use Binary, Command, Word
 from X86.Init use addNat, ◌#◌, ◌+◌
@@ -57,6 +58,16 @@ pub data Statement : Type 0 where
   compute : Operation → (arguments : List Word) (to : Word) → Statement
   -- Uses memory that threads share, and stores what this gives at `to`, which is computed after.
   share : Atomic → Width → (arguments : List Word) (to : Word) → Statement
+  -- Lets the thread sleep while the word at `address` is `expected`, until another thread wakes it or so many
+  -- microseconds have passed, where 0 is forever. It may also end for no reason, so one must look again. What
+  -- macOS says is stored at `to`, which is computed after.
+  wait : (address expected microseconds to : Word) → Statement
+  -- Wakes one thread that sleeps at `address`, or all of them.
+  wake : (all : Bool) (address to : Word) → Statement
+  -- Starts a thread that calls the function with this number. The arguments are what it gives the function,
+  -- the lowest address of the thread's stack, its top, the address of the thread's own data, and that of 512
+  -- bytes that macOS may use. Stores 1 at `to` if there is such a thread, and else 0.
+  start : (function : ℕ) (arguments : List Word) (to : Word) → Statement
 
 pub record Function : Type 0 where
   pub parameters : ℕ
@@ -159,6 +170,27 @@ unfoldable pub ask_code : (number : ℕ) → Code
 ask_code number = [ call_number number, svc (0x80 # 16),
     condSelect (1 # 1) (1 # 1) (0 # 5) (3 # 4) (1 # 1) (0 # 5) (0 # 5) ]
 
+-- `ulock_wait` and `ulock_wake`. X0 is the kind of waiting: for a word to differ from an expected one.
+abbrev pub wait_number : ℕ
+wait_number = 515
+
+abbrev pub wake_number : ℕ
+wake_number = 516
+
+abbrev pub wait_words : (address expected microseconds : Word) → List Word
+wait_words address expected microseconds = [ Word.number 1, address, expected, microseconds ]
+
+abbrev pub wake_words : (all : Bool) (address : Word) → List Word
+wake_words all address = [ Word.number (cond all 0x101 1), address, Word.number 0 ]
+
+-- Where a program's code is, after the executable's first byte
+abbrev pub code_offset : ℕ
+code_offset = 4096
+
+-- The code that starts a program is after its functions, and that where threads stay is after that.
+abbrev pub start_length : ℕ
+start_length = 7
+
 unfoldable pub quit_code : Code
 quit_code = [ call_number exit_number, svc (0x80 # 16) ]
 
@@ -204,6 +236,15 @@ mod _ (places : Places) (starts : ℕ → ℕ) (count size stop : ℕ) where
       pass arguments 0 ++ (float_code op ++ keep_code to)
   statement_code (Statement.share op w arguments to) exits later =
       pass arguments 0 ++ (atomic_code op w ∷ keep_code to)
+  statement_code (Statement.wait address expected microseconds to) exits later =
+      pass (wait_words address expected microseconds) 0 ++ (ask_code wait_number ++ keep_code to)
+  statement_code (Statement.wake all address to) exits later =
+      pass (wake_words all address) 0 ++ (ask_code wake_number ++ keep_code to)
+  statement_code (Statement.start function arguments to) exits later =
+      pass arguments 0
+      ++ (launch_code (code_offset + 4 * starts function)
+            (code_offset + 4 * (starts count + start_length))
+          ++ keep_code to)
 
   unfoldable pub can_pass : List Word → (d : ℕ) → Bool
   can_pass [] d = true
@@ -245,6 +286,13 @@ mod _ (places : Places) (starts : ℕ → ℕ) (count size stop : ℕ) where
       eqb (length arguments) (arity op) && (can_pass arguments 0 && compiles places to 1)
   statement_compiles (Statement.share op w arguments to) exits later =
       eqb (length arguments) (Atomics.arity op) && (can_pass arguments 0 && compiles places to 1)
+  statement_compiles (Statement.wait address expected microseconds to) exits later =
+      can_pass (wait_words address expected microseconds) 0 && compiles places to 1
+  statement_compiles (Statement.wake all address to) exits later =
+      can_pass (wake_words all address) 0 && compiles places to 1
+  statement_compiles (Statement.start function arguments to) exits later =
+      (ltb function count && eqb (length arguments) 5)
+      && (can_pass arguments 0 && compiles places to 1)
 
 -- ---- Programs
 

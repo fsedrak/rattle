@@ -1,0 +1,98 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Where a thread stays once its function has returned: it waits for a word of its own stack, again and
+-- again.
+
+from Arm64.MacOS.Cells use Answers
+from Arm64.MacOS.Process use Event
+from Arm64.Machine use Machine, Result
+from Arm64.Proofs.Run use jumped, run_movz, wordAt
+from Arm64.State use allows
+from Prim.Native.Nat use suc, zero, ℕ, ◌-◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Instructions use Bits64
+from RattleArm64.Code use limit_register
+from RattleArm64.Launch use park_code
+from RattleArm64.Meaning use Bytes, World
+from RattleArm64.Proofs.Asking use number_of
+from RattleArm64.Proofs.Frames use adds_to
+from RattleArm64.Proofs.Functions use Placed, setting_at
+from RattleArm64.Proofs.Instructions use run_b
+from RattleArm64.Proofs.Launch use Threaded, runs_answer, wait_is, widened
+from RattleArm64.Proofs.Memory use allows_all
+from RattleArm64.Proofs.Scene use
+    Goes, Lies, Stands, differs, goes_there, lies_head, lies_tail, put_register, register, stands_at
+from RattleArm64.Proofs.Steps use back, backward
+from RattleArm64.Proofs.Stores use runs_store
+from X86.Init use addBits, addNat, inl, ◌#◌, ◌+◌
+from std.Bool use true
+from std.List use List
+from std.Option use none
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+mod _ {world : World} (this : Placed world) {P : ℕ → List Event → Machine → Type 0} (park : ℕ)
+    (threads : Threaded world this.starts park this.entry this.code this.perm P)
+    (there : Lies this.code park park_code) (room : world.limit + 16 ≤ this.top) (log : List Event)
+    (stack : ℕ) where
+  pub runs_park : (n : ℕ) (bytes : Bytes) (s : Machine)
+      → Stands (setting_at this log 0 stack none omega) park bytes s
+      → Goes (P n log) s
+  unfolding park_code
+  runs_park zero bytes s it = Goes.here (threads.enough log s)
+  runs_park (suc n) bytes s it =
+      let at = setting_at this log 0 stack none omega in
+      let low = world.limit in
+      let l1 = lies_tail there in
+      let l2 = lies_tail l1 in
+      let l3 = lies_tail l2 in
+      let l4 = lies_tail l3 in
+      let l5 = lies_tail l4 in
+      let l6 = lies_tail l5 in
+      let l7 = lies_tail l6 in
+      put_register at 2 omega it (lies_head there)
+        (run_movz s (0 # 16) (2 # 5) (differs 2 31 omega omega omega))
+        λ t1 it1 _ _.
+          runs_store at Bits64 2 limit_register 0 low omega omega omega it1 (lies_head l1)
+            (omega (it1.others limit_register omega omega, this.limit))
+            (λ a above below. this.stack_writes log a above (omega (below, room)))
+            λ t2 it2 _.
+              put_register at 0 omega (stands_at at {k = suc (suc park)} omega it2) (lies_head l2)
+                (run_movz t2 (1 # 16) (0 # 5) (differs 0 31 omega omega omega))
+                λ t3 it3 _ _.
+                  adds_to at 1 limit_register 0 low omega omega it3 (lies_head l3)
+                    (omega (it3.others limit_register omega omega, this.limit))
+                    (omega (room, this.low))
+                    λ t4 it4 v4 _.
+                      put_register at 3 omega it4 (lies_head l4)
+                        (run_movz t4 (0 # 16) (3 # 5) (differs 3 31 omega omega omega))
+                        λ t5 it5 _ s5.
+                          put_register at 16 omega it5 (lies_head l5)
+                            (run_movz t5 (515 # 16) (16 # 5) (differs 16 31 omega omega omega))
+                            λ t6 it6 v6 s6.
+                              runs_answer {is_cell = world.cells.is_cell} (threads.answers (suc n))
+                                at Answers.wait (register t6) it6 (λ q _. refl) (lies_head l6)
+                                (v6 ∙ widened 515 omega ∙ sym wait_is)
+                                (λ _. inl (
+                                  reads_low t6 (s6 1 omega omega ∙ s5 1 omega omega ∙ v4)
+                                    it6.perms))
+                                λ _ _ t7 it7 _.
+                                  let (steps, stands) =
+                                    goes_there at park it7 (lies_head l7)
+                                      (run_b t7 ((2 ^ 26 - 7) # 26)
+                                        ∙ ap (λ o. Result.ok (jumped t7 o))
+                                            (backward 7 omega omega))
+                                      (back this.entry t7.regs.pc park 7 omega
+                                        (it7.place ∙ ap (wordAt this.entry) omega)) in
+                                  Goes.here
+                                    (threads.later n log t7 _ steps λ v. runs_park n _ _ (stands v))
+    where
+      reads_low : (t : Machine)
+          → register t 1 ≡ world.limit
+          → t.mem.perm ≡ this.perm log
+          → allows t.mem (λ p. p.read) (t.regs.x (1 # 5)) 4 ≡ true
+      reads_low t is perms =
+          ap (λ a. allows t.mem (λ p. p.read) a 4) (number_of _ _ is)
+          ∙ allows_all t.mem (λ p. p.read) world.limit 4
+              λ k less.
+                ap (λ f. (f ((world.limit + k) # 64)).read) perms
+                ∙ (this.reads log (world.limit + k)
+                    (this.stack_reads log (world.limit + k) omega (omega (room, less)))).1

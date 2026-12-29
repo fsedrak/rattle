@@ -152,7 +152,7 @@ with_segment f at c kind is =
 pub record Sizes (program : Program) : Type 0 where
   pub code_fits : 4096 + 4 * length (Program.program_code program) + 16384 ≤ data_start
   pub functions_fit :
-      length (Program.functions_code program) + 7 ≡ length (Program.program_code program)
+      length (Program.functions_code program) + 15 ≡ length (Program.program_code program)
   pub data_fits : length program.initial ≤ program.size
   pub small : program.size ≤ 2 ^ 30
 

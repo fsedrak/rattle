@@ -182,7 +182,7 @@ mod _ (post : Post) where
       (out : List Event) (t : Machine) → post Status.trapped out → Trapped t → Goes (Ends out) t
   trapped_ends out t wanted stopped = Goes.here (1, Safe-trap post 0 t out stopped wanted)
 
-  writes : AskedWrite Ends post
+  writes : AskedWrite Ends post λ _ _. Unit
   unfolding returned
   writes out s from count stops number from_is count_is few low readable rest =
       let sent_to : ℕ → List Event = λ sent.
@@ -205,7 +205,7 @@ mod _ (post : Post) where
             grows sent (choice x18 x1 n' z v) (sent # 64) false n k le (h x18 x1 n' z v))
           λ sent less.
             for_choices (λ c n. After sent c (sent # 64) false n) (λ c. grows sent c _ _)
-              λ c. ends ((rest sent (sent_to sent) omega refl).1 c _ _ Came.wrote_all) in
+              λ c. ends ((rest sent (sent_to sent) omega refl).2 c _ _ Came.wrote_all) in
       let all_failed =
         below
           (λ sent n.
@@ -227,7 +227,7 @@ mod _ (post : Post) where
               λ e small.
                 for_choices (λ c n. After sent c (suc e # 64) true n) (λ c. grows sent c _ _)
                   λ c. ends (
-                    (rest sent (sent_to sent) omega refl).1 c _ _ (
+                    (rest sent (sent_to sent) omega refl).2 c _ _ (
                       Came.failed (suc e # 64) (not_zero e omega)
                         (omega (small_number (suc e) omega, small)))) in
       let (n, good) = all_sent in
@@ -245,7 +245,7 @@ mod _ (post : Post) where
                 grows sent c error true m (n + m) omega (
                   subst (λ x. After sent c x true m) same
                     (bad sent omega e below_it c.x18 c.x1 c.flags.n c.flags.z c.flags.v)),
-              (rest sent (sent_to sent) less refl).0))
+              (rest sent (sent_to sent) less refl).1))
 
   -- How many bytes a call can put into memory
   abbrev room_for : Machine → Option Passed → ℕ
@@ -276,7 +276,7 @@ mod _ (post : Post) where
       beq_false_of_ne (n # 64) (m # 64)
         λ same. other (sym (address_number n omega) ∙ ap toNat same ∙ address_number m omega)
 
-  asks : AskedCall Ends
+  asks : AskedCall Ends λ _ _. Unit
   unfolding returned well_formed
   asks out s kind stops number wf known readable got answer fit right rest =
       let After : (got : List (BitVec 8)) (x0 : BitVec 64) (failed : Bool) (c : Choice)
@@ -315,7 +315,7 @@ mod _ (post : Post) where
                       (both_ways (is_true (fits s got kind.fills)) (can_be kind got x0 failed))
                       λ it.
                         for_choices (After got x0 failed) (grows got x0 failed)
-                          λ c. ends (rest got c x0 failed it.0 it.1) in
+                          λ c. ends (rest got c x0 failed it.0 it.1).1 in
       let ok = both (both wf).0 in
       let small = ltb_true _ _ ok.0 in
       Goes.here (suc n,
@@ -342,5 +342,5 @@ mod _ (post : Post) where
   quits : AskedEnd Ends post
   quits out s stops number wanted = Goes.here (1, Safe-exit post 0 s out stops number wanted)
 
-  pub answers_all : Asked Ends post
+  pub answers_all : Asked Ends post λ _ _. Unit
   answers_all = record { writes = writes; calls = asks; ends = quits }
