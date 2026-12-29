@@ -1,0 +1,197 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- `Meaning` gives a function its arguments where `parameter` says that they are.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Instructions use Bits64
+from Rattle.assembler.specs.Machine use load, stored
+from RattleArm64.Functions use
+    leave_on_stack, parameter, register_arguments, registered, spilled_count
+from RattleArm64.Meaning use Bytes, entered, spilled
+from RattleMini.Words use Word
+from RattleMiniProof.Machine.Meaning use Frame, after, value
+from X86.Init use addNat, ◌+◌, ◌⊎◌
+from X86.Std.List use get?, length
+from native.Bool use ltb
+from native.Decide use ℕ_discrete
+from native.Nat use pow-add
+from std.Bool use cond, false, true
+from std.List use List, [], ◌∷◌
+from std.Option use none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- Memory
+
+pub stored_apart :
+    (n a w : ℕ) (bytes : Bytes) (b : ℕ) → (b < a) ⊎ (a + n ≤ b) → stored n a w bytes b ≡ bytes b
+unfolding stored
+stored_apart zero a w bytes b apart = refl
+stored_apart (suc n) a w bytes b apart =
+    let later = stored_apart n (a + 1) (w / 256) bytes b (omega apart) in grind (later, apart)
+
+pub load_same : (n a : ℕ) (new old : Bytes)
+    → ((b : ℕ) → a ≤ b → b < a + n → new b ≡ old b)
+    → load n a new ≡ load n a old
+unfolding load
+load_same zero a new old same = refl
+load_same (suc n) a new old same =
+    omega (same a omega omega, load_same n (a + 1) new old λ b low high. same b omega omega)
+
+pub load_apart : (n a m c w : ℕ) (bytes : Bytes)
+    → (a + n ≤ c) ⊎ (c + m ≤ a)
+    → load n a (stored m c w bytes) ≡ load n a bytes
+load_apart n a m c w bytes apart =
+    load_same n a (stored m c w bytes) bytes λ b low high. stored_apart m c w bytes b (omega apart)
+
+pub load_stored : (n a w : ℕ) (bytes : Bytes) → w < 2 ^ (8 * n) → load n a (stored n a w bytes) ≡ w
+unfolding load stored
+load_stored zero a w bytes small = omega
+load_stored (suc n) a w bytes small =
+    let new = stored n (a + 1) (w / 256) bytes in
+    let here : stored (suc n) a w bytes a ≡ w % 256 = grind in
+    let rest = load_same n (a + 1) (stored (suc n) a w bytes) new λ b low high. later b omega in
+    omega (here, rest, load_stored n (a + 1) (w / 256) bytes (shorter n w small))
+  where
+    later : (b : ℕ) → a < b → stored (suc n) a w bytes b ≡ stored n (a + 1) (w / 256) bytes b
+    later b more = grind
+
+    shorter : (n w : ℕ) → w < 2 ^ (8 * suc n) → w / 256 < 2 ^ (8 * n)
+    shorter n w small =
+        let split : 2 ^ (8 * suc n) ≡ 2 ^ (8 * n) * 256 =
+          ap (2 ^◌) {y = 8 * n + 8} omega ∙ pow-add 2 (8 * n) 8 in
+        omega (small, split)
+
+-- ---- The first eight
+
+spilled_there : (count pointer : ℕ) (given : ℕ → ℕ) (bytes : Bytes) (i : ℕ)
+    → 8 * count ≤ pointer
+    → i < count
+    → given i < 2 ^ 64
+    → load 8 (pointer - 8 * suc i) (spilled count pointer given bytes) ≡ given i
+unfolding spilled
+spilled_there zero pointer given bytes i room less small = absurd omega
+spilled_there (suc n) pointer given bytes i room less small = elim (ℕ_discrete i n) [
+  | yes is ↦
+      subst
+        (λ n.
+          load 8 (pointer - 8 * suc i)
+            (stored 8 (pointer - 8 * suc n) (given n) (spilled n pointer given bytes))
+          ≡ given i)
+        is (load_stored 8 (pointer - 8 * suc i) (given i) (spilled i pointer given bytes) small)
+  | no other ↦
+      load_apart 8 (pointer - 8 * suc i) 8 (pointer - 8 * suc n) (given n)
+        (spilled n pointer given bytes) omega
+      ∙ spilled_there n pointer given bytes i omega omega small
+]
+
+pub spilled_above : (count pointer : ℕ) (given : ℕ → ℕ) (bytes : Bytes) (n a : ℕ)
+    → 8 * count ≤ pointer
+    → pointer ≤ a
+    → load n a (spilled count pointer given bytes) ≡ load n a bytes
+unfolding spilled
+spilled_above zero pointer given bytes n a room above = refl
+spilled_above (suc m) pointer given bytes n a room above =
+    load_apart n a 8 (pointer - 8 * suc m) (given m) (spilled m pointer given bytes) omega
+    ∙ spilled_above m pointer given bytes n a omega above
+
+spills_it : (i parameters : ℕ) → i < parameters → i < 8 → i < spilled_count parameters
+unfolding spilled_count
+spills_it i parameters less few = grind
+
+mod _ (frame : Frame) (old link : ℕ) (given : ℕ → ℕ) (bytes : Bytes) (parameters : ℕ)
+    (room : 8 * spilled_count parameters ≤ frame.pointer) where
+  -- A parameter that came in a register
+  pub first_parameters : (i : ℕ)
+      → i < parameters
+      → i < register_arguments
+      → given i < 2 ^ 64
+      → value frame
+          (entered frame.pointer old link (spilled_count parameters) given bytes)
+          (parameter i)
+        ≡ given i
+  unfolding value parameter entered
+  first_parameters i less few small =
+      let count = spilled_count parameters in
+      let memory = entered frame.pointer old link count given bytes in
+      let is : ltb i 8 ≡ true = grind in
+      let there : i < count = spills_it i parameters less few in
+      subst
+        (λ test.
+          value frame memory (
+            cond test (Word.load Bits64 (Word.below (8 * suc i)))
+              (Word.load Bits64 (Word.above (16 + 8 * (i - 8)))))
+          ≡ given i)
+        (sym is)
+        (spilled_there count frame.pointer given
+          (stored 8 (frame.pointer + 8) link (stored 8 frame.pointer old bytes)) i room there small)
+
+  -- One that came on the stack, where the caller's SP was 16 above the pointer
+  pub later_parameters : (i : ℕ)
+      → register_arguments ≤ i
+      → value frame
+          (entered frame.pointer old link (spilled_count parameters) given bytes)
+          (parameter i)
+        ≡ load 8 (frame.pointer + 16 + 8 * (i - register_arguments)) bytes
+  unfolding value parameter entered
+  later_parameters i many =
+      let count = spilled_count parameters in
+      let under = stored 8 frame.pointer old bytes in
+      let memory = entered frame.pointer old link count given bytes in
+      let is : ltb i 8 ≡ false = grind in
+      let a = frame.pointer + 16 + 8 * (i - 8) in
+      subst
+        (λ test.
+          value frame memory (
+            cond test (Word.load Bits64 (Word.below (8 * suc i)))
+              (Word.load Bits64 (Word.above (16 + 8 * (i - 8)))))
+          ≡ load 8 a bytes)
+        (sym is)
+        (ap (λ n. load 8 n memory) {y = a} omega
+          ∙ spilled_above count frame.pointer given (stored 8 (frame.pointer + 8) link under) 8 a
+              room omega
+          ∙ load_apart 8 a 8 (frame.pointer + 8) link under omega
+          ∙ load_apart 8 a 8 frame.pointer old bytes omega)
+
+-- ---- What the caller leaves
+
+stays : (frame : Frame) (size index : ℕ) (all : List Word) (bytes : Bytes) (a : ℕ)
+    → 8 * (index + length all) ≤ size
+    → size ≤ frame.pointer
+    → a + 8 ≤ frame.pointer - size + 8 * index
+    → load 8 a (after frame (leave_on_stack size index all) bytes) ≡ load 8 a bytes
+unfolding after leave_on_stack value
+stays frame size index [] bytes a room in_frame low = refl
+stays frame size index (b ∷ rest) bytes a room in_frame low =
+    stays frame size (suc index) rest _ a omega in_frame omega
+    ∙ load_apart 8 a 8 (frame.pointer - (size - 8 * index)) (value frame bytes b) bytes omega
+
+-- Argument `k` of those on the stack is left there, as it was when those before it had been left.
+pub left_on_stack :
+    (frame : Frame) (size index : ℕ) (all : List Word) (bytes : Bytes) (k : ℕ) (a : Word)
+    → get? all k ≡ some a
+    → 8 * (index + length all) ≤ size
+    → size ≤ frame.pointer
+    → value frame (after frame (leave_on_stack size index (registered k all)) bytes) a < 2 ^ 64
+    → load 8
+        (frame.pointer - size + 8 * (index + k))
+        (after frame (leave_on_stack size index all) bytes)
+      ≡ value frame (after frame (leave_on_stack size index (registered k all)) bytes) a
+unfolding after leave_on_stack registered value
+left_on_stack frame size index [] bytes k a found room in_frame small =
+    absurd (none-ne-some a found)
+left_on_stack frame size index (b ∷ rest) bytes zero a found room in_frame small =
+    let there = frame.pointer - (size - 8 * index) in
+    let same : there ≡ frame.pointer - size + 8 * (index + 0) = omega in
+    let is : b ≡ a = some-injective _ _ found in
+    stays frame size (suc index) rest _ (frame.pointer - size + 8 * (index + 0)) omega in_frame
+      omega
+    ∙ ap (λ n. load 8 n (stored 8 there (value frame bytes b) bytes)) (sym same)
+    ∙ ap (λ v. load 8 there (stored 8 there (value frame bytes v) bytes)) is
+    ∙ load_stored 8 there (value frame bytes a) bytes small
+left_on_stack frame size index (b ∷ rest) bytes (suc k) a found room in_frame small =
+    ap
+      (λ n.
+        load 8 (frame.pointer - size + 8 * n)
+          (after frame (leave_on_stack size index (b ∷ rest)) bytes))
+      {y = suc index + k} omega
+    ∙ left_on_stack frame size (suc index) rest _ k a found omega in_frame small

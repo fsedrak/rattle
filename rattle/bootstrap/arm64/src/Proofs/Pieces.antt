@@ -75,13 +75,13 @@ forward n small =
     let four : (n % 2 ^ 19 * 2 ^ 2 + 0) % 2 ^ 21 ≡ 4 * n = omega in
     positive 21 (BitVec.append (n # 19) (0 # 2)) grind ∙ ap (◌# 64) four
 
-forward26 : (n : ℕ) → n < 2 ^ 18 → Exec.words (n # 26) ≡ (4 * n) # 64
+pub forward26 : (n : ℕ) → n < 2 ^ 24 → Exec.words (n # 26) ≡ (4 * n) # 64
 unfolding Exec.words BitVec.append BitVec.ofNat BitVec.toNat
 forward26 n small =
     let four : (n % 2 ^ 26 * 2 ^ 2 + 0) % 2 ^ 28 ≡ 4 * n = omega in
     positive 28 (BitVec.append (n # 26) (0 # 2)) grind ∙ ap (◌# 64) four
 
-ahead : (entry pc : BitVec 64) (i n : ℕ)
+pub ahead : (entry pc : BitVec 64) (i n : ℕ)
     → pc ≡ wordAt entry i
     → pc + (4 * n) # 64 ≡ wordAt entry (i + n)
 unfolding wordAt
@@ -114,7 +114,7 @@ not_zero : (x : BitVec 64) → ¬ (toNat x ≡ 0) → (x == 0 # 64) ≡ false
 not_zero x filled =
     beq_false_of_ne x (0 # 64) λ same. filled (ap toNat same ∙ address_number 0 omega)
 
-widened :
+pub widened :
     (w : Width) (v : BitVec (8 * 2 ^ toNat (size_of w # 2))) → toNat (Bits.zext 64 v) ≡ toNat v
 unfolding Bits.zext BitVec.setWidth BitVec.ofNat BitVec.toNat
 widened Bits8 v = omega (toNat_lt v)
@@ -201,7 +201,7 @@ mod _ {P : Machine → Type 0} (at : Setting) {bytes : ℕ → ℕ} where
 
   pub runs_load_at : (w : Width) (d r : ℕ) {i : ℕ} {s : Machine}
       → d < 17
-      → r < 17
+      → r < 31
       → Stands at i bytes s
       → get? at.code i ≡ some (load_code w d r 0)
       → AllIn at.rights.may_read (register s r) (byte_count w)
@@ -227,7 +227,7 @@ mod _ {P : Machine → Type 0} (at : Setting) {bytes : ℕ → ℕ} where
         ∙ ap (λ n. load n a bytes) (bytes_of w) in
       put_register at d small it found
         (run_load s (size_of w # 2) (0 # 12) (r # 5) (d # 5) (a # 64) (not_none r small')
-          (not_none d small) (no_offset x (toNat (size_of w # 2)) ∙ sym (number_address x))
+          (not_none d omega) (no_offset x (toNat (size_of w # 2)) ∙ sym (number_address x))
           (untagged_address a (omega (can 0 omega).0))
           (allows_all s.mem (λ p. p.read) a (2 ^ toNat (size_of w # 2))
             λ k less.
@@ -266,7 +266,7 @@ mod _ {P : Machine → Type 0} (at : Setting) {bytes : ℕ → ℕ} where
           → (x == 0 # 64) ≡ c
           → run s (jump_if_zero r n)
             ≡ Result.ok (jumped s (if c then (4 * suc n) # 64 else 4 # 64)) =
-        λ c test. run_cbz s (suc n # 19) (r # 5) (not_none r small) ∙ λ j.
+        λ c test. run_cbz s (suc n # 19) (r # 5) (not_none r omega) ∙ λ j.
         Result.ok (jumped s (if test j then forward (suc n) small_n j else 4 # 64)) in
       elim (ℕ_discrete (register s r) 0) [
         | yes none ↦
@@ -320,7 +320,7 @@ mod _ {P : Machine → Type 0} (at : Setting) {bytes : ℕ → ℕ} where
       let n = suc (length second) in
       let small_n : n < 2 ^ 18 = omega (near_enough second near) in
       go_to at (k + n) (stands_at at omega it) (lies_head (lies_second (lies_tail lies)))
-        (run_b s (n # 26) ∙ ap (λ o. Result.ok (jumped s o)) (forward26 n small_n))
+        (run_b s (n # 26) ∙ ap (λ o. Result.ok (jumped s o)) (forward26 n omega))
         (ahead at.entry s.regs.pc k n (it.place ∙ ap (wordAt at.entry) omega))
         λ t it' same.
           rest t (stands_at at (omega (length-append first (jump (length second) ∷ second))) it')

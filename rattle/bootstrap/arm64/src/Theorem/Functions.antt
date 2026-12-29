@@ -1,0 +1,323 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What is proved of compiled functions: a call of one does what `Meaning` says, and comes back, or the
+-- program stops because the stack has run out.
+
+from Arm64.Machine use Machine
+from Arm64.Proofs.Run use CodeAt, Reaches, wordAt
+from Arm64.State use Addr
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from RattleArm64.Assembly use both, compile_program, survives, survives_decodes, words
+from RattleArm64.Code use
+    Code, frame_register, image_register, limit_register, link_register, stack_register,
+    thread_register
+from RattleArm64.Functions use
+    Function, are_laid, far, function_code, function_compiles, lay, spilled_count, start_of, sum_of
+from RattleArm64.Meaning use Bytes, Called, World, frame_at
+from RattleArm64.Proofs.Frames use Trapped
+from RattleArm64.Proofs.Functions use Placed, runs_function, runs_statement, setting_at
+from RattleArm64.Proofs.Memory use Has
+from RattleArm64.Proofs.Scene use
+    Goes, Lies, Stands, length-append, lies_at, lies_first, lies_second, register
+from RattleArm64.Proofs.Stores use words_length
+from RattleArm64.Theorem use each_survives, undisturbed
+from RattleMini.Item use Places
+from RattleMiniProof.Machine.Meaning use AllIn
+from RattleMiniProof.Machine.Scene use Fits
+from X86.Init use BitVec, addBits, addNat, inl, inr, ◌#◌, ◌+◌, ◌⊎◌
+from X86.Std.BitVec use toNat, toNat_lt
+use X86.Std.List
+from X86.Std.List use get?, length
+from native.Bool use ltb
+from native.Decide use dec_lt, ℕ_discrete
+from std.Bool use Bool, false, true, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use ◌≢◌
+from std.Option use none, none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- The code of each function is where `start_of` says
+
+mod _ (places : Places) (starts : ℕ → ℕ) (count : ℕ) (whole : Code) where
+  record Found (k : ℕ) (f : Function) (end : ℕ) : Type 0 where
+    pub is_there : Lies whole (starts k) (function_code places starts count f (starts (suc k)))
+    pub sized :
+        starts k + length (function_code places starts count f (starts (suc k))) ≡ starts (suc k)
+    pub checked : function_compiles places starts count f (starts (suc k)) ≡ true
+    pub before : starts (suc k) ≤ end
+
+  finds : (functions : List Function) (from j : ℕ) (f : Function)
+      → are_laid places starts count functions from ≡ true
+      → Lies whole (starts from) (lay places starts count functions from)
+      → get? functions j ≡ some f
+      → Found (from + j) f (starts from + length (lay places starts count functions from))
+  unfolding are_laid lay
+  finds [] from j f laid lies found = absurd (none-ne-some f found)
+  finds (g ∷ rest) from zero f laid lies found =
+      let own = function_code places starts count g (starts (suc from)) in
+      let others = lay places starts count rest (suc from) in
+      let sized : starts from + length own ≡ starts (suc from) =
+        let test =
+          (both
+            {b = function_compiles places starts count g (starts (suc from))
+              && are_laid places starts count rest (suc from)}
+            laid).0 in
+        grind in
+      let end = starts from + length (own ++ others) in
+      subst (λ (it : ℕ × Function). Found it.0 it.1 end)
+        (λ j. (add_none from j, some-injective _ _ found j))
+        (record {
+          is_there = lies_first lies;
+          sized = sized;
+          checked = (both (both laid).1).0;
+          before = omega (sized, length-append own others);
+        })
+    where
+      add_none : (n : ℕ) → n ≡ n + 0
+      add_none n = omega
+  finds (g ∷ rest) from (suc j) f laid lies found =
+      let own = function_code places starts count g (starts (suc from)) in
+      let others = lay places starts count rest (suc from) in
+      let sized : starts from + length own ≡ starts (suc from) =
+        let test =
+          (both
+            {b = function_compiles places starts count g (starts (suc from))
+              && are_laid places starts count rest (suc from)}
+            laid).0 in
+        grind in
+      let later =
+        finds rest (suc from) j f (both (both laid).1).1 (lies_at (sym sized) (lies_second lies))
+          found in
+      subst (λ (it : ℕ × ℕ). Found it.0 f it.1)
+        (λ i. (next from j i, length_is (starts from) (starts (suc from)) own others sized i)) later
+    where
+      next : (a b : ℕ) → suc a + b ≡ a + suc b
+      next a b = omega
+
+      length_is : (a b : ℕ) (x y : Code) → a + length x ≡ b → b + length y ≡ a + length (x ++ y)
+      length_is a b x y is = omega (is, length-append x y)
+
+zero_first : (places : Places) (functions : List Function) → start_of places functions 0 ≡ 0
+unfolding start_of sum_of
+zero_first places functions = refl
+
+found_at : (places : Places) (functions : List Function) (whole : Code)
+    → whole ≡ lay places (start_of places functions) (length functions) functions 0
+    → are_laid places (start_of places functions) (length functions) functions 0 ≡ true
+    → (k : ℕ) (f : Function) → get? functions k ≡ some f
+    → Found places (start_of places functions) (length functions) whole k f (length whole)
+found_at places functions whole is laid k f found =
+    let starts = start_of places functions in
+    let count = length functions in
+    let all : Lies whole (starts 0) (lay places starts count functions 0) = record {
+      each = λ n x there.
+          ap (λ c. get? c (starts 0 + n)) is
+          ∙ ap (get? (lay places starts count functions 0)) (omega (zero_first places functions))
+          ∙ there;
+    } in
+    let it = finds places starts count whole functions 0 k f laid all found in
+    subst (λ (n : ℕ × ℕ). Found places starts count whole n.0 f n.1)
+      (λ j. (none_before k j, end_is (starts 0) whole _ (zero_first places functions) is j)) it
+  where
+    none_before : (n : ℕ) → 0 + n ≡ n
+    none_before n = omega
+
+    end_is : (z : ℕ) (x y : Code) → z ≡ 0 → x ≡ y → z + length y ≡ length x
+    end_is z x y none_there same = omega (none_there, ap length same)
+
+-- What `compile_program` checked
+checks : (places : Places) (functions : List Function) (code : List (BitVec 32))
+    → compile_program places functions ≡ some code
+    → (whole : Code) × (whole ≡ lay places
+          (start_of places functions)
+          (length functions)
+          functions 0)
+      × (are_laid places (start_of places functions) (length functions) functions 0 ≡ true)
+      × (length whole < far)
+      × (List.all whole survives ≡ true)
+      × (words whole ≡ code)
+unfolding compile_program
+checks places functions code is =
+    go (are_laid places starts count functions 0) (ltb (length whole) far) (List.all whole survives)
+      refl refl refl is
+  where
+    starts : ℕ → ℕ
+    starts = start_of places functions
+
+    count : ℕ
+    count = length functions
+
+    whole : Code
+    whole = lay places starts count functions 0
+
+    go : (a b c : Bool)
+        → are_laid places starts count functions 0 ≡ a
+        → ltb (length whole) far ≡ b
+        → List.all whole survives ≡ c
+        → elim (a && (b && c)) [ true ↦ some (words whole) | false ↦ none ] ≡ some code
+        → (whole' : Code) × (whole' ≡ whole)
+          × (are_laid places starts count functions 0 ≡ true)
+          × (length whole' < far)
+          × (List.all whole' survives ≡ true)
+          × (words whole' ≡ code)
+    go true true true ea eb ec h = (whole, refl, ea, less _ _ eb, ec, some-injective _ _ h)
+      where
+        less : (a b : ℕ) → ltb a b ≡ true → a < b
+        less a b h = grind
+    go true true false _ _ _ h = absurd (none-ne-some code h)
+    go true false _ _ _ _ h = absurd (none-ne-some code h)
+    go false _ _ _ _ _ h = absurd (none-ne-some code h)
+
+-- ---- The theorem
+
+-- The machine is about to run function `k` of a program, whose code is at `entry`: a call has just jumped
+-- there.
+pub record Calls (world : World) (code : List (BitVec 32)) (entry : Addr) (k : ℕ) (f : Function)
+    (given : ℕ → ℕ) (bytes : Bytes) (s : Machine) : Type 0 where
+  pub is_function : get? world.functions k ≡ some f
+  pub loaded : CodeAt s.mem entry code
+  pub place : s.regs.pc ≡ wordAt entry (start_of world.places world.functions k)
+  pub has : Has s.mem bytes
+  pub arguments : (n : ℕ) → n < spilled_count f.parameters → register s n ≡ given n
+  pub thread : register s thread_register ≡ world.thread
+  pub image : register s image_register ≡ world.image
+  pub limit : register s limit_register ≡ world.limit
+  pub fits : Fits (frame_at world 0)
+  pub old : register s frame_register < 2 ^ 47
+  -- The stack may be read and written from the limit up to SP, and is below 2^47.
+  pub low : register s stack_register < 2 ^ 47
+  pub above : world.limit ≤ register s stack_register
+  pub stack_reads :
+      AllIn world.rights.may_read world.limit (register s stack_register - world.limit)
+  pub stack_writes :
+      AllIn world.rights.may_write world.limit (register s stack_register - world.limit)
+  -- What the functions may touch, the program may touch. It may not write over its code.
+  pub reads :
+      (a : ℕ) → world.rights.may_read a ≡ true → (a < 2 ^ 56) × ((s.mem.perm (a # 64)).read ≡ true)
+  pub writes : (a : ℕ)
+      → world.rights.may_write a ≡ true
+      → (a < 2 ^ 56)
+        × ((s.mem.perm (a # 64)).write ≡ true)
+        × ((a < toNat entry) ⊎ (toNat entry + 4 * length code ≤ a))
+
+-- The function that was called from `s` has returned, and `ends` holds of its result and of memory.
+pub record Returned (ends : (result : ℕ) → Bytes → Type 0) (code : List (BitVec 32)) (entry : Addr)
+    (s t : Machine) : Type 0 where
+  pub result : ℕ
+  pub bytes : Bytes
+  pub as_meant : ends result bytes
+  pub value : register t 0 ≡ result
+  pub has : Has t.mem bytes
+  pub place : toNat t.regs.pc ≡ register s link_register
+  -- X19 to X28, the frame's pointer and SP are as before.
+  pub kept : (q : ℕ) → 18 < q → q < 32 → q ≢ link_register → register t q ≡ register s q
+  pub loaded : CodeAt t.mem entry code
+  pub perms : t.mem.perm ≡ s.mem.perm
+
+mod _ (world : World) (code : List (BitVec 32)) (entry : Addr) (k : ℕ) (f : Function)
+    (given : ℕ → ℕ) (bytes : Bytes) (ends : (result : ℕ) → Bytes → Type 0) (s : Machine) where
+  -- X18 may change after each step, as macOS may change it.
+  pub functions_correct_whatever_x18 :
+      compile_program world.places world.functions ≡ some code
+      → Calls world code entry k f given bytes s
+      → Called world f (register s stack_register) (register s frame_register) given bytes ends
+      → Goes (λ t. Returned ends code entry s t ⊎ Trapped t) s
+  functions_correct_whatever_x18 compiled calls means =
+      let (whole, is_whole, laid, short, all_survive, is_code) =
+        checks world.places world.functions code compiled in
+      let starts = start_of world.places world.functions in
+      let count = length world.functions in
+      let same : length whole ≡ length code = sym (words_length whole) ∙ ap length is_code in
+      let stack = register s stack_register in
+      let old = register s frame_register in
+      let link = register s link_register in
+      let found = λ (k : ℕ) (f : Function) (is : get? world.functions k ≡ some f).
+        found_at world.places world.functions whole is_whole laid k f is in
+      let this : Placed world = record {
+        code = whole;
+        starts = starts;
+        count = count;
+        entry = entry;
+        perm = s.mem.perm;
+        decodes = λ i x is. survives_decodes x (each_survives whole all_survive i x is);
+        reads = calls.reads;
+        writes = λ a may.
+            let it = calls.writes a may in
+            (it.0, it.1,
+              subst (λ n. (a < toNat entry) ⊎ (toNat entry + 4 * n ≤ a)) (sym same) it.2);
+        fits = calls.fits;
+        kept = register s;
+        limit = calls.limit;
+        thread = calls.thread;
+        image = calls.image;
+        top = stack;
+        low = calls.low;
+        stack_reads = calls.stack_reads;
+        stack_writes = calls.stack_writes;
+        short = short;
+        ends = λ k f is. (found k f is).before;
+        is_there = λ k f is. (found k f is).is_there;
+        sized = λ k f is. (found k f is).sized;
+        checked = λ k f is. (found k f is).checked;
+      } in
+      let stands : Stands (setting_at this old stack (some link) calls.old) (starts k) bytes s =
+        record {
+          place = calls.place;
+          pointer = refl;
+          thread = calls.thread;
+          image = calls.image;
+          loaded = subst (CodeAt s.mem entry) (sym is_code) calls.loaded;
+          perms = refl;
+          has = calls.has;
+          stack = refl;
+          others = λ q _ _. refl;
+          link = λ n is. some-injective _ _ is;
+        } in
+      runs_function this (λ t it. Goes.here (inr it)) k f old stack link calls.old given ends
+        calls.is_function calls.above omega calls.arguments stands
+        (λ sits room t i it lies ok ends_there leave.
+          runs_statement this (λ t it. Goes.here (inr it))
+            (means room link (toNat_lt (s.regs.x (link_register # 5)))) sits [] 0 (starts (suc k))
+            ok (this.ends k f calls.is_function) (omega ends_there) it lies
+            (record {
+              onward = λ _ _ never _. absurd never;
+              leaving = λ _ _ _ _ _ never _. absurd never;
+              returning = λ result last u n wants is_result it5 lies5.
+                  leave result last u n wants is_result it5 lies5;
+            }))
+        λ result last t wants left. Goes.here (inl (record {
+          result = result;
+          bytes = last;
+          as_meant = wants;
+          value = left.value;
+          has = left.has;
+          place = left.place;
+          kept =
+              λ q high low other. kept_of t left.others left.pointer left.stack_is q high low other;
+          loaded = subst (CodeAt t.mem entry) is_code left.loaded;
+          perms = left.perms;
+        }))
+    where
+      kept_of : (t : Machine)
+          → ((q : ℕ) → 18 < q → q < 29 → register t q ≡ register s q)
+          → register t frame_register ≡ register s frame_register
+          → register t stack_register ≡ register s stack_register
+          → (q : ℕ) → 18 < q
+          → q < 32
+          → q ≢ link_register
+          → register t q ≡ register s q
+      kept_of t others pointer stack q high low other = elim (dec_lt q 29) [
+        | yes below ↦ others q high below
+        | no above ↦ elim (ℕ_discrete q 29) [
+          | yes is ↦ subst (λ q. register t q ≡ register s q) (sym is) pointer
+          | no more ↦ subst (λ q. register t q ≡ register s q) {x = 31} omega stack
+        ]
+      ]
+
+  pub functions_correct :
+      compile_program world.places world.functions ≡ some code
+      → Calls world code entry k f given bytes s
+      → Called world f (register s stack_register) (register s frame_register) given bytes ends
+      → Reaches s λ t. Returned ends code entry s t ⊎ Trapped t
+  functions_correct compiled calls means =
+      undisturbed (functions_correct_whatever_x18 compiled calls means)

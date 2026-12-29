@@ -1,0 +1,641 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The code of statements and functions does what `Meaning` says of them.
+
+from Arm64.Decode use decode
+from Arm64.Encode use encode
+use Arm64.Exec
+from Arm64.Instr use Instr
+from Arm64.Instr.Instr use branch
+from Arm64.MacOS.Process use withX18
+from Arm64.Machine use Machine, Result, run
+from Arm64.Proofs.Run use jumped, self, wordAt, wordAt_next, wrote
+from Arm64.State use Addr, Perm, put
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Instructions use Bits64
+from Rattle.assembler.specs.Machine use stored
+from RattleArm64.Assembly use both
+from RattleArm64.Code use
+    Code, command_code, either, frame_register, image_register, jump, jump_back, limit_register,
+    stack_register, store_code, thread_register, word_code
+from RattleArm64.Functions use
+    Function, Statement, after_registers, call_code, can_pass, enter_code, far, function_code,
+    function_compiles, keep_code, leave_code, leave_on_stack, pass, register_arguments, registered,
+    spilled_count, statement_code, statement_compiles
+from RattleArm64.Meaning use
+    Activation, Bytes, CanPass, Intact, Runs, Wanted, World, entered, frame_at, given_by,
+    leaving_block
+from RattleArm64.Proofs.Commands use runs_command
+from RattleArm64.Proofs.Frames use Left, Trapped, count_few, runs_enter, runs_leave
+from RattleArm64.Proofs.Instructions use run_b
+from RattleArm64.Proofs.Operators use Kept
+from RattleArm64.Proofs.Pieces use
+    Everything, ahead, forward26, length_either, runs_either, runs_over
+from RattleArm64.Proofs.Scene use
+    Goes, Lies, Setting, Stands, go_to, length-append, lies_first, lies_head, lies_second,
+    lies_tail, register, stands_at, take, wrote_it, wrote_other
+from RattleArm64.Proofs.Steps use back, backward
+from RattleArm64.Proofs.Stores use runs_store, stands_with
+from RattleArm64.Proofs.Words use runs_word
+from RattleMini.Words use Word
+from RattleMiniProof.Machine.Meaning use AllIn, CanCompute, value
+from RattleMiniProof.Machine.Scene use Fits
+from X86.Init use BitVec, addBits, addNat, eqBits, ◌#◌, ◌+◌, ◌⊎◌
+use X86.Std.BitVec
+from X86.Std.BitVec use toNat, toNat_lt
+from X86.Std.List use get?, length
+from native.Bool use leb, ltb
+from std.Bool use Bool, cond, false, false≢true, true, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use ◌≢◌
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- ---- Where the code of a program is
+
+pub record Placed (world : World) : Type 0 where
+  pub code : Code
+  pub starts : ℕ → ℕ
+  pub count : ℕ
+  pub entry : Addr
+  pub perm : Addr → Perm
+  pub decodes : (i : ℕ) (x : Instr) → get? code i ≡ some x → decode (encode x) ≡ some x
+  pub reads :
+      (a : ℕ) → world.rights.may_read a ≡ true → (a < 2 ^ 56) × ((perm (a # 64)).read ≡ true)
+  pub writes : (a : ℕ)
+      → world.rights.may_write a ≡ true
+      → (a < 2 ^ 56)
+        × ((perm (a # 64)).write ≡ true)
+        × ((a < toNat entry) ⊎ (toNat entry + 4 * length code ≤ a))
+  pub fits : Fits (frame_at world 0)
+  -- X19 to X28, which no function changes
+  pub kept : ℕ → ℕ
+  pub limit : kept limit_register ≡ world.limit
+  pub thread : kept thread_register ≡ world.thread
+  pub image : kept image_register ≡ world.image
+  -- The stack goes up to here.
+  pub top : ℕ
+  pub low : top < 2 ^ 47
+  pub stack_reads : AllIn world.rights.may_read world.limit (top - world.limit)
+  pub stack_writes : AllIn world.rights.may_write world.limit (top - world.limit)
+  pub short : length code < far
+  pub ends : (k : ℕ) (f : Function) → get? world.functions k ≡ some f → starts (suc k) ≤ length code
+  pub is_there : (k : ℕ) (f : Function)
+      → get? world.functions k ≡ some f
+      → Lies code (starts k) (function_code world.places starts count f (starts (suc k)))
+  pub sized : (k : ℕ) (f : Function)
+      → get? world.functions k ≡ some f
+      → starts k + length (function_code world.places starts count f (starts (suc k)))
+        ≡ starts (suc k)
+  pub checked : (k : ℕ) (f : Function)
+      → get? world.functions k ≡ some f
+      → function_compiles world.places starts count f (starts (suc k)) ≡ true
+
+-- ---- Small facts
+
+leb_true : (a b : ℕ) → leb a b ≡ true → a ≤ b
+leb_true a b h = grind
+
+ltb_true : (a b : ℕ) → ltb a b ≡ true → a < b
+ltb_true a b h = grind
+
+registered_length : (room : ℕ) (all : List Word)
+    → length (registered room all) ≡ cond (ltb (length all) room) (length all) room
+unfolding registered
+registered_length zero all = grind
+registered_length (suc room) [] = grind
+registered_length (suc room) (a ∷ rest) = grind (registered_length room rest)
+
+in_registers : (all : List Word) (parameters : ℕ)
+    → length all ≡ parameters
+    → length (registered register_arguments all) ≡ spilled_count parameters
+unfolding spilled_count
+in_registers all parameters same = registered_length 8 all ∙ ap (λ n. cond (ltb n 8) n 8) same
+
+-- BL
+linked : Machine → BitVec 64 → Machine
+linked s offset = record s {
+  regs = record s.regs { x = put s.regs.x (30 # 5) (s.regs.pc + 4 # 64); pc = s.regs.pc + offset };
+}
+
+run_bl : (s : Machine) (imm : BitVec 26)
+    → run s (branch (1 # 1) imm) ≡ Result.ok (linked s (Exec.words imm))
+unfolding Arm64.Unfold.all linked
+run_bl s imm =
+    ap
+      (λ v. Result.ok (record s {
+        regs = record s.regs { x = put s.regs.x (30 # 5) v; pc = s.regs.pc + Exec.words imm };
+      }))
+      (self (s.regs.pc + 4 # 64))
+
+mod _ {world : World} (this : Placed world) where
+  abbrev pub setting_at : (pointer stack : ℕ) (link : Option ℕ) → pointer < 2 ^ 47 → Setting
+  setting_at pointer stack link small = record {
+    frame = frame_at world pointer;
+    rights = world.rights;
+    fits = record { pointer = small; thread = this.fits.thread; places = this.fits.places };
+    perm = this.perm;
+    entry = this.entry;
+    code = this.code;
+    decodes = this.decodes;
+    reads = this.reads;
+    writes = this.writes;
+    stack = stack;
+    kept = this.kept;
+    link = link;
+  }
+
+  -- The frame is in the stack.
+  pub record Sits (here : Activation) : Type 0 where
+    pub above : world.limit + here.size ≤ here.pointer
+    pub below : here.pointer + 16 ≤ this.top
+    pub small : here.pointer < 2 ^ 47
+
+  -- In the body of a function
+  abbrev pub body_setting : (here : Activation) → Sits here → Setting
+  body_setting here sits = setting_at here.pointer (here.pointer - here.size) none sits.small
+
+  -- ---- Passing arguments
+
+  runs_pass :
+      {P : Machine → Type 0} (here : Activation) (sits : Sits here) (starts : ℕ → ℕ)
+      (count size stop : ℕ) (all : List Word) (d : ℕ) {i : ℕ} {bytes : Bytes} {s : Machine}
+      → can_pass world.places starts count size stop all d ≡ true
+      → Stands (body_setting here sits) i bytes s
+      → Lies this.code i (pass world.places starts count size stop all d)
+      → CanPass world here.pointer bytes all
+      → ((t : Machine)
+          → Stands
+              (body_setting here sits)
+              (i + length (pass world.places starts count size stop all d))
+              bytes t
+          → ((n : ℕ)
+              → n < length all
+              → register t (d + n) ≡ given_by world here.pointer bytes all n)
+          → Kept d s t
+          → Goes P t)
+      → Goes P s
+  unfolding can_pass pass CanPass given_by
+  runs_pass here sits starts count size stop [] d {s = s} ok it lies can rest =
+      rest s (stands_at (body_setting here sits) omega it) (λ n less. absurd omega) λ q less. refl
+  runs_pass here sits starts count size stop (a ∷ all) d {bytes = bytes} ok it lies can rest =
+      let at = body_setting here sits in
+      runs_word at a d (both ok).0 it (lies_first lies) can.0 λ t1 it1 v1 k1.
+        runs_pass here sits starts count size stop all (suc d) (both ok).1 it1 (lies_second lies)
+          can.1
+          λ t2 it2 v2 k2.
+            rest t2
+              (stands_at at
+                (omega (
+                  length-append (word_code world.places a d)
+                    (pass world.places starts count size stop all (suc d))))
+                it2)
+              (λ n less. go t2 (k2 d omega ∙ v1) v2 n less) λ q less. k2 q omega ∙ k1 q less
+    where
+      go : (t : Machine)
+          → register t d ≡ value (frame_at world here.pointer) bytes a
+          → ((n : ℕ)
+              → n < length all
+              → register t (suc d + n) ≡ given_by world here.pointer bytes all n)
+          → (n : ℕ) → n < suc (length all)
+          → register t (d + n) ≡ given_by world here.pointer bytes (a ∷ all) n
+      go t first others zero less = ap (register t) omega ∙ first
+      go t first others (suc n) less = ap (register t) omega ∙ others n omega
+
+  -- ---- BL
+
+  arrives : (pc : BitVec 64) (i target : ℕ) (b : Bool)
+      → leb i target ≡ b
+      → i < far
+      → target < far
+      → pc ≡ wordAt this.entry i
+      → pc + Exec.words (cond b (target - i) (2 ^ 26 - (i - target)) # 26)
+        ≡ wordAt this.entry target
+  arrives pc i target true is near near' at =
+      let less = leb_true i target is in
+      ap (pc +◌) (forward26 (target - i) omega)
+      ∙ ahead this.entry pc i (target - i) at
+      ∙ ap (wordAt this.entry) omega
+  arrives pc i target false is near near' at =
+      let more : target < i = grind in
+      ap (pc +◌) (backward (i - target) omega omega)
+      ∙ back this.entry pc target (i - target) omega (at ∙ ap (wordAt this.entry) omega)
+
+  runs_bl :
+      {P : Machine → Type 0} (here : Activation) (sits : Sits here) (target : ℕ) {i : ℕ}
+      {bytes : Bytes} {s : Machine}
+      → i < length this.code
+      → target ≤ length this.code
+      → Stands (body_setting here sits) i bytes s
+      → get? this.code i ≡ some (call_code i target)
+      → ((t : Machine)
+          → Stands
+              (setting_at here.pointer
+                (here.pointer - here.size)
+                (some (toNat (wordAt this.entry (suc i))))
+                sits.small)
+              target bytes t
+          → Everything s t
+          → Goes P t)
+      → Goes P s
+  unfolding withX18 linked wrote
+  runs_bl here sits target {i} {bytes} {s} inside_it inside_too it found rest =
+      let imm = cond (leb i target) (target - i) (2 ^ 26 - (i - target)) # 26 in
+      let v = s.regs.pc + 4 # 64 in
+      let short = this.short in
+      take (body_setting here sits) it found (run_bl s imm) λ u.
+        let same =
+          λ (q : ℕ) (a : q < 32) (b : q ≢ 30) (c : q ≢ 18). wrote_other s v u 30 q omega a b c in
+        rest (withX18 (linked s (Exec.words imm)) u)
+          (record {
+            place = arrives s.regs.pc i target (leb i target) refl omega omega it.place;
+            pointer = same frame_register omega omega omega ∙ it.pointer;
+            thread = same thread_register omega omega omega ∙ it.thread;
+            image = same image_register omega omega omega ∙ it.image;
+            loaded = it.loaded;
+            perms = it.perms;
+            has = it.has;
+            stack = same stack_register omega omega omega ∙ it.stack;
+            others = λ q high low. same q omega omega omega ∙ it.others q high low;
+            link = λ n is.
+                wrote_it s v u 30 omega omega
+                ∙ ap toNat (wordAt_next this.entry i s.regs.pc it.place)
+                ∙ some-injective _ _ is;
+          })
+          λ q less. same q omega omega omega
+
+  -- ---- A function, given what its body does
+
+  pub runs_function :
+      {P : Machine → Type 0} (trapped : (t : Machine) → Trapped t → Goes P t) (k : ℕ) (f : Function)
+      (pointer stack link : ℕ) (small : pointer < 2 ^ 47) (given : ℕ → ℕ)
+      (wants : (result : ℕ) → Bytes → Type 0) {bytes : Bytes} {s : Machine}
+      → get? world.functions k ≡ some f
+      → world.limit ≤ stack
+      → stack ≤ this.top
+      → ((n : ℕ) → n < spilled_count f.parameters → register s n ≡ given n)
+      → Stands (setting_at pointer stack (some link) small) (this.starts k) bytes s
+      → ((sits : Sits (record { pointer = stack - 16; size = f.size }))
+          → world.limit + f.size + 16 ≤ stack
+          → (t : Machine) (i : ℕ)
+          → Stands
+              (body_setting (record { pointer = stack - 16; size = f.size }) sits)
+              i
+              (entered (stack - 16) pointer link (spilled_count f.parameters) given bytes)
+              t
+          → Lies this.code i (
+              statement_code world.places this.starts this.count f.size
+                (this.starts (suc k))
+                f.body [] 0)
+          → statement_compiles world.places this.starts this.count f.size
+              (this.starts (suc k))
+              f.body [] 0
+            ≡ true
+          → i
+              + length (
+                  statement_code world.places this.starts this.count f.size
+                    (this.starts (suc k))
+                    f.body [] 0)
+            ≡ this.starts (suc k)
+          → ((result : ℕ) (later : Bytes) (u : Machine) (j : ℕ)
+              → Intact (stack - 16) pointer link later × wants result later
+              → register u 0 ≡ result
+              → Stands
+                  (body_setting (record { pointer = stack - 16; size = f.size }) sits)
+                  j later u
+              → Lies this.code j leave_code
+              → Goes P u)
+          → Goes P t)
+      → ((result : ℕ) (later : Bytes) (t : Machine)
+          → wants result later
+          → Left (setting_at pointer stack (some link) small) link pointer stack result later t
+          → Goes P t)
+      → Goes P s
+  unfolding function_code function_compiles
+  runs_function {P} trapped k f pointer stack link small given wants {bytes} {s} found above below
+        has it body rest =
+      let at = setting_at pointer stack (some link) small in
+      let ok = both (this.checked k f found) in
+      let ok2 = both ok.1 in
+      let ok3 = both ok2.1 in
+      let limit = this.limit in
+      let lies = this.is_there k f found in
+      let code =
+        statement_code world.places this.starts this.count f.size (this.starts (suc k)) f.body []
+          0 in
+      let split = length-append (enter_code f.size f.parameters) code in
+      runs_enter at trapped f.size f.parameters link given (ltb_true _ _ ok2.0) (leb_true _ _ ok3.0)
+        (omega (below, this.low)) (omega (limit, above))
+        (λ a from to. this.stack_writes a (omega (from, limit)) (omega (to, limit, below))) refl has
+        it (lies_first lies)
+        λ fits room t it1.
+          let here : Activation = record { pointer = stack - 16; size = f.size } in
+          let sits : Sits here = record {
+            above = omega (room, limit);
+            below = omega (room, below);
+            small = fits;
+          } in
+          let inner = body_setting here sits in
+          body sits (omega (room, limit)) t
+            (this.starts k + length (enter_code f.size f.parameters)) it1 (lies_second lies) ok3.1
+            (omega (split, this.sized k f found))
+            λ result later u j wanted value it2 lies2.
+              runs_leave inner
+                (λ a from to.
+                  this.stack_reads a (omega (from, room, limit)) (omega (to, room, below, limit)))
+                it2 lies2
+                λ w left. rest result later w wanted.1 (record {
+                  place = left.place ∙ wanted.0.1;
+                  value = left.value ∙ value;
+                  pointer = left.pointer ∙ wanted.0.0;
+                  stack_is = left.stack_is ∙ omega (room, limit);
+                  others = left.others;
+                  loaded = left.loaded;
+                  perms = left.perms;
+                  has = left.has;
+                })
+
+  -- ---- Statements
+
+  -- What follows each way that a statement can end. `exits` and `stop` are as in `statement_code`, and
+  -- `end` is where the statement's code ends.
+  pub record Ways (P : Machine → Type 0) (here : Activation) (sits : Sits here) (wanted : Wanted)
+      (exits : List ℕ) (stop end : ℕ) : Type 0 where
+    pub onward : (now : Bytes) (t : Machine)
+        → wanted.onward now
+        → Stands (body_setting here sits) end now t
+        → Goes P t
+    pub leaving : (depth target : ℕ) (now : Bytes) (t : Machine)
+        → get? exits depth ≡ some target
+        → wanted.leaving depth now
+        → Stands (body_setting here sits) (stop - target) now t
+        → Goes P t
+    pub returning : (result : ℕ) (now : Bytes) (t : Machine) (j : ℕ)
+        → wanted.returning result now
+        → register t 0 ≡ result
+        → Stands (body_setting here sits) j now t
+        → Lies this.code j leave_code
+        → Goes P t
+
+  -- Leaving something inside a block
+  leaves_block :
+      {P : Machine → Type 0} {here : Activation} {sits : Sits here} {wanted : Wanted}
+      {exits : List ℕ} {stop end later : ℕ}
+      → end ≡ stop - later
+      → Ways P here sits wanted exits stop end
+      → (depth target : ℕ) (now : Bytes) (t : Machine) → get? (later ∷ exits) depth ≡ some target
+      → leaving_block wanted depth now
+      → Stands (body_setting here sits) (stop - target) now t
+      → Goes P t
+  unfolding leaving_block
+  leaves_block {here = here} {sits = sits} {stop = stop} same ways zero target now t found done it =
+      ways.onward now t done
+        (stands_at (body_setting here sits) (same ∙ ap (stop -◌) (some-injective _ _ found)) it)
+  leaves_block same ways (suc depth) target now t found done it =
+      ways.leaving depth target now t found done it
+
+  -- `exit`
+  runs_exit :
+      {P : Machine → Type 0} (here : Activation) (sits : Sits here) {bytes : Bytes}
+      {i later target stop : ℕ} {s : Machine}
+      → (leb target later && ltb (later - target) far) ≡ true
+      → i + 1 + later ≡ stop
+      → Stands (body_setting here sits) i bytes s
+      → Lies this.code i [ jump (later - target) ]
+      → ((t : Machine) → Stands (body_setting here sits) (stop - target) bytes t → Goes P t)
+      → Goes P s
+  runs_exit here sits {i = i} {later = later} {target = target} {stop = stop} {s = s} ok place it
+        lies rest =
+      let at = body_setting here sits in
+      let tests = both {a = leb target later} {b = ltb (later - target) far} ok in
+      let less = leb_true target later tests.0 in
+      let near = ltb_true (later - target) far tests.1 in
+      let n = suc (later - target) in
+      go_to at (i + n) it (lies_head lies)
+        (run_b s (n # 26) ∙ ap (λ o. Result.ok (jumped s o)) (forward26 n omega))
+        (ahead this.entry s.regs.pc i n it.place)
+        λ t it' _. rest t (stands_at at (omega (less, place)) it')
+
+  runs_exits :
+      {P : Machine → Type 0} (here : Activation) (sits : Sits here) {bytes : Bytes}
+      {i later stop : ℕ} {s : Machine} (place_of : Option ℕ)
+      → elim place_of [ some target ↦ leb target later && ltb (later - target) far | none ↦ false ]
+        ≡ true
+      → i + length (elim place_of [ some target ↦ [ jump (later - target) ] | none ↦ [] ]) + later
+        ≡ stop
+      → Stands (body_setting here sits) i bytes s
+      → Lies this.code i (elim place_of [ some target ↦ [ jump (later - target) ] | none ↦ [] ])
+      → ((target : ℕ) (t : Machine)
+          → place_of ≡ some target
+          → Stands (body_setting here sits) (stop - target) bytes t
+          → Goes P t)
+      → Goes P s
+  runs_exits here sits (some target) ok place it lies rest =
+      runs_exit here sits {target = target} ok place it lies λ t it'. rest target t refl it'
+  runs_exits here sits none ok place it lies rest = absurd (false≢true ok)
+
+  mod _ {P : Machine → Type 0} (trapped : (t : Machine) → Trapped t → Goes P t) where
+    pub runs_statement : {here : Activation} {a : Statement} {bytes : Bytes} {wanted : Wanted}
+        → Runs world here a bytes wanted
+        → (sits : Sits here) (exits : List ℕ) (later stop : ℕ) {i : ℕ} {s : Machine}
+        → statement_compiles world.places this.starts this.count here.size stop a exits later ≡ true
+        → stop ≤ length this.code
+        → i
+            + length
+                (statement_code world.places this.starts this.count here.size stop a exits later)
+            + later
+          ≡ stop
+        → Stands (body_setting here sits) i bytes s
+        → Lies this.code i
+            (statement_code world.places this.starts this.count here.size stop a exits later)
+        → Ways P here sits wanted exits stop (
+            i
+            + length
+                (statement_code world.places this.starts this.count here.size stop a exits later))
+        → Goes P s
+    unfolding statement_code statement_compiles keep_code
+    runs_statement {here = here} (Runs.run {c = c} can done) sits exits later stop ok _ _ it lies
+          ways =
+        runs_command (body_setting here sits) c ok it lies can λ t it'. ways.onward _ t done it'
+    runs_statement {here = here} (Runs.then {a = a} {b = b} between one two) sits exits later stop
+          {i} ok inside_it place it lies ways =
+        let at = body_setting here sits in
+        let second =
+          statement_code world.places this.starts this.count here.size stop b exits later in
+        let first =
+          statement_code world.places this.starts this.count here.size stop a exits
+            (later + length second) in
+        let split = length-append first second in
+        runs_statement one sits exits (later + length second) stop (both ok).0 inside_it
+          (omega (split, place)) it (lies_first lies)
+          (record {
+            onward = λ now t wants it1.
+                runs_statement (two now wants) sits exits later stop (both ok).1 inside_it
+                  (omega (split, place)) it1 (lies_second lies)
+                  (record {
+                    onward = λ now' t' done it2.
+                        ways.onward now' t' done (stands_at at (omega split) it2);
+                    leaving = ways.leaving;
+                    returning = ways.returning;
+                  });
+            leaving = ways.leaving;
+            returning = ways.returning;
+          })
+    runs_statement {here = here} (Runs.branch {test = test} {a = a} {b = b} can yes_way no_way) sits
+          exits later stop {i} ok inside_it place it lies ways =
+        let at = body_setting here sits in
+        let second =
+          statement_code world.places this.starts this.count here.size stop b exits later in
+        let first =
+          statement_code world.places this.starts this.count here.size stop a exits
+            (later + suc (length second)) in
+        let ok2 = both ok in
+        let ok3 = both ok2.1 in
+        let ok4 = both ok3.1 in
+        let near = both ok4.1 in
+        let l2 = lies_second lies in
+        let split = length-append (word_code world.places test 0) (either 0 first second) in
+        let whole = length_either 0 first second in
+        runs_word at test 0 ok2.0 it (lies_first lies) can λ t it1 v1 k1.
+          runs_either at 0 first second omega it1 l2 near.0
+            (λ filled t2 it2 same l3.
+              runs_statement (yes_way λ none_left. filled (v1 ∙ none_left)) sits exits
+                (later + suc (length second)) stop ok3.0 inside_it (omega (split, whole, place)) it2
+                l3
+                (record {
+                  onward = λ now t3 done it3.
+                      runs_over at 0 first second it3 l2 near.1
+                        λ t4 it4 _. ways.onward now t4 done (stands_at at (omega split) it4);
+                  leaving = ways.leaving;
+                  returning = ways.returning;
+                }))
+            λ is_zero t2 it2 same l3.
+              runs_statement (no_way (sym v1 ∙ is_zero)) sits exits later stop ok4.0 inside_it
+                (omega (split, whole, place)) it2 l3
+                (record {
+                  onward = λ now t3 done it3.
+                      ways.onward now t3 done (stands_at at (omega (split, whole)) it3);
+                  leaving = ways.leaving;
+                  returning = ways.returning;
+                })
+    runs_statement {here = here} (Runs.block inner) sits exits later stop ok inside_it place it lies
+          ways =
+        runs_statement inner sits (later ∷ exits) later stop ok inside_it place it lies (record {
+          onward = ways.onward;
+          leaving = leaves_block (omega place) ways;
+          returning = ways.returning;
+        })
+    runs_statement {here = here} (Runs.loop {a = a} between inner next) sits exits later stop {i} ok
+          inside_it place it lies ways =
+        let at = body_setting here sits in
+        let first =
+          statement_code world.places this.starts this.count here.size stop a (later ∷ exits)
+            (suc later) in
+        let n = length first in
+        let ok2 = both (both ok).1 in
+        let some_way = ltb_true _ _ ok2.0 in
+        let near = ltb_true _ _ ok2.1 in
+        let split = length-append first [ jump_back n ] in
+        runs_statement inner sits (later ∷ exits) (suc later) stop (both ok).0 inside_it
+          (omega (split, place)) it (lies_first lies)
+          (record {
+            onward = λ now t wants it1.
+                go_to at i it1 (lies_head (lies_second lies))
+                  (run_b t ((2 ^ 26 - n) # 26)
+                    ∙ ap (λ o. Result.ok (jumped t o)) (backward n omega some_way))
+                  (back this.entry t.regs.pc i n omega it1.place)
+                  λ t2 it2 _.
+                    runs_statement (next now wants) sits exits later stop ok inside_it place it2
+                      lies ways;
+            leaving = leaves_block (omega place) ways;
+            returning = ways.returning;
+          })
+    runs_statement {here = here} (Runs.exit {depth = depth} done) sits exits later stop {i} {s} ok
+          inside_it place it lies ways =
+        runs_exits here sits (get? exits depth) ok place it lies
+          λ target t found it'. ways.leaving depth target _ t found done it'
+    runs_statement {here = here} (Runs.return {a = a} can done) sits exits later stop ok inside_it
+          place it lies ways =
+        runs_word (body_setting here sits) a 0 ok it (lies_first lies) can
+          λ t it1 v1 _. ways.returning _ _ t _ done v1 it1 (lies_second lies)
+    runs_statement {here = here}
+          (Runs.call {k = k} {arguments = arguments} {to = to} {wanted = wanted} f found same_count
+            now is can_store can_pass_them body)
+          sits exits later stop {i} {s} ok inside_it place it lies ways =
+        let at = body_setting here sits in
+        let on_stack = after_registers register_arguments arguments in
+        let in_regs = registered register_arguments arguments in
+        let stores = command_code world.places (leave_on_stack here.size 0 on_stack) in
+        let passes = pass world.places this.starts this.count here.size stop in_regs 0 in
+        let keeps = keep_code world.places this.starts this.count here.size stop to in
+        let from = stop - (later + suc (length keeps)) in
+        let calls = call_code from (this.starts k) in
+        let j = i + length stores + length passes in
+        let ok3 = both (both (both ok).1).1 in
+        let ok4 = both ok3.1 in
+        let l2 = lies_second lies in
+        let l3 = lies_second l2 in
+        let split = length-append stores (passes ++ (calls ∷ keeps)) in
+        let split2 = length-append passes (calls ∷ keeps) in
+        let is_from : from ≡ j = omega (split, split2, place) in
+        let link = toNat (wordAt this.entry (suc j)) in
+        let stack = here.pointer - here.size in
+        let ends = this.ends k f found in
+        runs_command at (leave_on_stack here.size 0 on_stack) ok3.0 it (lies_first lies) can_store
+          λ t1 it1.
+            runs_pass here sits this.starts this.count here.size stop in_regs 0 ok4.0
+              (stands_with at (sym is) it1) (lies_first l2) can_pass_them
+              λ t2 it2 v2 _.
+                runs_bl here sits (this.starts k) (omega (split, split2, place, inside_it))
+                  (omega (this.sized k f found, ends)) it2
+                  (lies_head l3 ∙ ap (λ n. some (call_code n (this.starts k))) is_from)
+                  λ t3 it3 same3.
+                    runs_function trapped k f here.pointer stack link sits.small
+                      (given_by world here.pointer now in_regs)
+                      (λ result after_it.
+                        CanCompute (frame_at world here.pointer) world.rights after_it to
+                        × AllIn world.rights.may_write
+                            (value (frame_at world here.pointer) after_it to) 8
+                        × wanted.onward (
+                            stored 8 (value (frame_at world here.pointer) after_it to) result
+                              after_it))
+                      found (omega sits.above) (omega sits.below)
+                      (λ n less.
+                        same3 n (omega (count_few f.parameters, less))
+                        ∙ ap (register t2) {x = n} omega
+                        ∙ v2 n (omega (in_registers arguments f.parameters same_count, less)))
+                      it3
+                      (λ sits' room t4 i4 it4 lies4 ok4' place4 leave.
+                        runs_statement (body room link (toNat_lt (wordAt this.entry (suc j)))) sits'
+                          [] 0 (this.starts (suc k)) ok4' ends (omega place4) it4 lies4
+                          (record {
+                            onward = λ _ _ never _. absurd never;
+                            leaving = λ _ _ _ _ _ never _. absurd never;
+                            returning = λ result last u n wants is_result it5 lies5.
+                                leave result last u n wants is_result it5 lies5;
+                          }))
+                      λ result last t5 wants left.
+                        let it5 : Stands at (suc j) last t5 = record {
+                          place = BitVec.ext _ _ left.place;
+                          pointer = left.pointer;
+                          thread = left.others thread_register omega omega ∙ this.thread;
+                          image = left.others image_register omega omega ∙ this.image;
+                          loaded = left.loaded;
+                          perms = left.perms;
+                          has = left.has;
+                          stack = left.stack_is;
+                          others = left.others;
+                          link = λ n never. absurd (none-ne-some n never);
+                        } in
+                        let l4 = lies_tail l3 in
+                        let there = value (frame_at world here.pointer) last to in
+                        runs_word at to 1 ok4.1 it5 (lies_first l4) wants.0 λ t6 it6 v6 k6.
+                          runs_store at Bits64 0 1 0 there omega omega omega it6
+                            (lies_head (lies_second l4)) (omega v6) wants.1
+                            λ t7 it7 _. ways.onward _ t7 wants.2 (
+                              stands_at at
+                                (omega (split, split2,
+                                  length-append (word_code world.places to 1)
+                                    [ store_code Bits64 0 1 0 ]))
+                                (stands_with at
+                                  (ap (λ r. stored 8 there r last) (k6 0 omega ∙ left.value)) it7))

@@ -1,0 +1,494 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- How a function makes its frame, or traps, and how it leaves it.
+
+from Arm64.Instr.Instr use brk
+from Arm64.MacOS.Process use withX18
+from Arm64.Machine use Machine, Result, Stop, run, step
+from Arm64.Prog use Exit
+from Arm64.Proofs.Run use CodeAt, run_addImm, run_ret, wordAt
+from Arm64.State use read
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Instructions use Bits64
+from Rattle.assembler.specs.Machine use bit, load, negate, stored, wrap
+from RattleArm64.Assembly use words
+from RattleArm64.Code use
+    add_number, binary_code, frame_register, image_register, jump_if_zero, limit_register,
+    link_register, load_code, put_number, size_of, stack_register, store_code, subtract_code,
+    subtract_number, thread_register
+from RattleArm64.Functions use
+    enter_code, leave_code, link_code, room_code, spilled_count, spills, trap_code
+from RattleArm64.Meaning use entered, spilled
+from RattleArm64.Proofs.Instructions use run_load, run_subImm
+from RattleArm64.Proofs.Memory use Has, allows_all, read_load, untagged_address
+from RattleArm64.Proofs.Numbers use of_add, of_sub
+from RattleArm64.Proofs.Operators use not_none, runs_binary
+from RattleArm64.Proofs.Pieces use Everything, runs_number, runs_test, widened
+from RattleArm64.Proofs.Scene use
+    Bare, Goes, Lies, Setting, Stands, bare, length-append, lies_first, lies_head, lies_second,
+    lies_tail, put_any, put_register, register, set_x18, stands_at, step_bare
+from RattleArm64.Proofs.Steps use Next, subtracts, twelve
+from RattleArm64.Proofs.Stores use runs_store, scaled
+from RattleMini.Words use Binary
+from RattleMiniProof.Machine.Meaning use AllIn
+use X86.Base.Bits
+from X86.Init use BitVec, addBits, addNat, eqBits, ◌#◌, ◌+◌
+use X86.Std.BitVec
+from X86.Std.BitVec use toNat, toNat_lt
+from X86.Std.List use get?, length
+from native.Bool use ltb
+from native.Decide use dec_le
+from std.Bool use true
+from std.List use [], ◌++◌, ◌∷◌
+from std.Logic use ◌≢◌
+from std.Option use none, none-ne-some, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- The machine is at the trap for a stack that has run out.
+abbrev pub Trapped : Machine → Type 0
+Trapped t = step t ≡ Result.error (Stop.exit (Exit.brk (1 # 16)))
+
+run_brk : (s : Machine) (n : BitVec 16) → run s (brk n) ≡ Result.error (Stop.exit (Exit.brk n))
+unfolding Arm64.Unfold.all
+run_brk s n = refl
+
+-- The same setting inside a function's frame
+abbrev pub inside : (at : Setting) (pointer size : ℕ) → pointer < 2 ^ 47 → Setting
+inside at pointer size small = record {
+  frame = record {
+    pointer = pointer;
+    image = at.frame.image;
+    thread = at.frame.thread;
+    places = at.frame.places;
+  };
+  rights = at.rights;
+  fits = record { pointer = small; thread = at.fits.thread; places = at.fits.places };
+  perm = at.perm;
+  entry = at.entry;
+  code = at.code;
+  decodes = at.decodes;
+  reads = at.reads;
+  writes = at.writes;
+  stack = pointer - size;
+  kept = at.kept;
+  link = none;
+}
+
+-- ---- Steps with a number and any registers
+
+mod _ {P : Machine → Type 0} (at : Setting) {i : ℕ} {bytes : ℕ → ℕ} {s : Machine} where
+  sum_is : (a n result : ℕ)
+      → n < 4096
+      → register s a + n ≡ result
+      → result < 2 ^ 64
+      → toNat (s.regs.x (a # 5) + Bits.zext 64 (n # 12)) ≡ result
+  sum_is a n result few is small =
+      of_add (s.regs.x (a # 5)) (Bits.zext 64 (n # 12)) ∙ omega (twelve n few, is, small)
+
+  adds_to : (d a n result : ℕ)
+      → d < 17
+      → n < 4096
+      → Stands at i bytes s
+      → get? at.code i ≡ some (add_number d a n)
+      → register s a + n ≡ result
+      → result < 2 ^ 64
+      → Next {P = P} at {bytes = bytes} i d result s
+      → Goes P s
+  adds_to d a n result small few it found is fits rest =
+      put_register at d small it found (run_addImm s (n # 12) (a # 5) (d # 5))
+        λ t it' v same. rest t it' (v ∙ sum_is a n result few is fits) same
+
+  takes_from : (d a n result : ℕ)
+      → d < 17
+      → n < 4096
+      → Stands at i bytes s
+      → get? at.code i ≡ some (subtract_number d a n)
+      → register s a ≡ result + n
+      → Next {P = P} at {bytes = bytes} i d result s
+      → Goes P s
+  takes_from d a n result small few it found is rest =
+      put_register at d small it found (run_subImm s (n # 12) (a # 5) (d # 5)) λ t it' v same.
+        rest t it'
+          (v
+            ∙ of_sub (s.regs.x (a # 5)) (Bits.zext 64 (n # 12))
+            ∙ omega (twelve n few, is, toNat_lt (s.regs.x (a # 5))))
+          same
+
+  -- What follows a step that may write any register but X18
+  abbrev AnyNext : (d result : ℕ) → Type 0
+  AnyNext d result =
+      (t : Machine)
+      → Bare at (suc i) bytes t
+      → register t d ≡ result
+      → ((q : ℕ) → q < 32 → q ≢ d → q ≢ 18 → register t q ≡ register s q)
+      → Goes P t
+
+  sets : (d a n result : ℕ)
+      → d < 32
+      → d ≢ 18
+      → n < 4096
+      → Bare at i bytes s
+      → get? at.code i ≡ some (add_number d a n)
+      → register s a + n ≡ result
+      → result < 2 ^ 64
+      → AnyNext d result
+      → Goes P s
+  sets d a n result small free few it found is fits rest =
+      put_any at d small free it found (run_addImm s (n # 12) (a # 5) (d # 5))
+        λ t it' v same. rest t it' (v ∙ sum_is a n result few is fits) same
+
+  loads : (d r offset a : ℕ)
+      → d < 31
+      → d ≢ 18
+      → r < 31
+      → offset < 4096
+      → Bare at i bytes s
+      → get? at.code i ≡ some (load_code Bits64 d r offset)
+      → register s r + offset * 8 ≡ a
+      → AllIn at.rights.may_read a 8
+      → AnyNext d (load 8 a bytes)
+      → Goes P s
+  unfolding BitVec.toNat BitVec.ofNat
+  loads d r offset a small free small' few it found is may rest =
+      let x = s.regs.x (r # 5) in
+      let can : (k : ℕ) → k < 8 → (a + k < 2 ^ 56) × ((at.perm ((a + k) # 64)).read ≡ true) =
+        λ k less. at.reads (a + k) (may (a + k) omega omega) in
+      put_any at d omega free it found
+        (run_load s (size_of Bits64 # 2) (offset # 12) (r # 5) (d # 5) (a # 64) (not_none r omega)
+          (not_none d omega) (scaled Bits64 x offset a few is (omega (can 0 omega).0))
+          (untagged_address a (omega (can 0 omega).0))
+          (allows_all s.mem (λ p. p.read) a 8
+            λ k less. ap (λ f. (f ((a + k) # 64)).read) it.perms ∙ (can k less).1))
+        λ t it' v same.
+          rest t it'
+            (v
+              ∙ widened Bits64 (read s.mem (a # 64) 8)
+              ∙ read_load 8 a s.mem bytes it.has (omega (can 0 omega).0))
+            same
+
+-- ---- Room for the frame
+
+one_of : (n m : ℕ) → n < m → ¬ (bit (ltb n m) ≡ 0)
+one_of n m less e = grind
+
+none_of : (n m : ℕ) → m ≤ n → bit (ltb n m) ≡ 0
+none_of n m less = grind
+
+mod _ {P : Machine → Type 0} (at : Setting) (trapped : (t : Machine) → Trapped t → Goes P t)
+    {bytes : ℕ → ℕ} where
+  -- X8 is the new SP afterwards, and the arguments are where they were.
+  runs_room : (size : ℕ) {i : ℕ} {s : Machine}
+      → size < 2 ^ 30
+      → at.stack < 2 ^ 47
+      → at.kept limit_register ≤ at.stack
+      → Stands at i bytes s
+      → Lies at.code i (room_code size)
+      → (at.kept limit_register + size + 16 ≤ at.stack
+          → (t : Machine) → Stands at (i + length (room_code size)) bytes t
+          → register t 8 ≡ at.stack - 16 - size
+          → ((q : ℕ) → q < 8 → register t q ≡ register s q)
+          → Goes P t)
+      → Goes P s
+  unfolding room_code
+  runs_room size {i} {s} small low above it lies rest =
+      let need = size + 16 in
+      let l1 = lies_tail lies in
+      let l2 = lies_second l1 in
+      let l3 = lies_tail l2 in
+      let l4 = lies_tail l3 in
+      let l5 = lies_second l4 in
+      let limit = at.kept limit_register in
+      adds_to at 9 stack_register 0 at.stack omega omega it (lies_head lies) (omega it.stack) omega
+        λ t1 it1 v1 k1. runs_number at 10 need omega it1 (lies_first l1) λ t2 it2 v2 k2.
+          subtracts at it2 8 9 10 (wrap (at.stack + negate need)) omega omega omega (lies_head l2)
+            (omega (k2 9 omega, v1, v2))
+            λ t3 it3 v3 k3.
+              subtracts at it3 9 9 limit_register (at.stack - limit) omega omega omega
+                (lies_head l3)
+                (omega (k3 9 omega omega, k2 9 omega, v1, it3.others limit_register omega omega))
+                λ t4 it4 v4 k4.
+                  runs_binary at Binary.is_below 9 omega it4 (lies_first l4) tt λ t5 it5 v5 k5.
+                    let x10 : register t4 10 ≡ need =
+                      k4 10 omega omega ∙ k3 10 omega omega ∙ v2 ∙ omega in
+                    let test : register t5 9 ≡ bit (ltb (at.stack - limit) need) =
+                      v5 ∙ λ j. bit (ltb (v4 j) (x10 j)) in
+                    let args = λ (q : ℕ) (few : q < 8).
+                      k5 q omega
+                      ∙ k4 q omega omega
+                      ∙ k3 q omega omega
+                      ∙ k2 q omega
+                      ∙ k1 q omega omega in
+                    runs_test at 9 1 omega omega it5 (lies_head l5)
+                      (λ filled t6 it6 same. trapped t6 (
+                        step_bare at (bare at it6) (lies_head (lies_tail l5))
+                        ∙ run_brk t6 (1 # 16)))
+                      λ none_left t6 it6 same. elim (dec_le need (at.stack - limit)) [
+                        | yes enough ↦
+                            rest (omega enough) t6
+                              (stands_at at
+                                (omega
+                                  (length-append (put_number 10 need) (
+                                      subtract_code 8 9 10
+                                      ∷ (subtract_code 9 9 limit_register
+                                          ∷ (binary_code Binary.is_below 9
+                                              ++ [ jump_if_zero 9 1, trap_code ]))),
+                                    length-append (binary_code Binary.is_below 9)
+                                      [ jump_if_zero 9 1, trap_code ]))
+                                it6)
+                              (same 8 omega ∙ k5 8 omega ∙ k4 8 omega omega ∙ v3 ∙ omega enough)
+                              λ q few. same q omega ∙ args q few
+                        | no short ↦
+                            absurd
+                              (one_of (at.stack - limit) need (omega short) (sym test ∙ none_left))
+                      ]
+
+-- ---- The frame itself
+
+mod _ {P : Machine → Type 0} (at : Setting) (size : ℕ) (small : at.stack - 16 < 2 ^ 47) where
+  abbrev within : Setting
+  within = inside at (at.stack - 16) size small
+
+  -- X8 is the new SP before this, and X12 the new X29 after.
+  runs_link : {i link : ℕ} {bytes : ℕ → ℕ} {s : Machine}
+      → at.link ≡ some link
+      → 16 ≤ at.stack
+      → register s 8 ≡ at.stack - 16 - size
+      → AllIn at.rights.may_write (at.stack - 16) 16
+      → Stands at i bytes s
+      → Lies at.code i link_code
+      → ((t : Machine)
+          → Stands within
+              (i + 5)
+              (stored 8 (at.stack - 16 + 8) link (stored 8 (at.stack - 16) at.frame.pointer bytes))
+              t
+          → register t 12 ≡ at.stack - 16
+          → ((q : ℕ) → q < 8 → register t q ≡ register s q)
+          → Goes P t)
+      → Goes P s
+  unfolding link_code
+  runs_link {i} {link} {bytes} {s} linked big new may it lies rest =
+      let pointer = at.stack - 16 in
+      let l1 = lies_tail lies in
+      let l2 = lies_tail l1 in
+      let l3 = lies_tail l2 in
+      let l4 = lies_tail l3 in
+      takes_from at 12 stack_register 16 pointer omega omega it (lies_head lies)
+        (omega (it.stack, big))
+        λ t1 it1 v1 k1.
+          runs_store at Bits64 frame_register 12 0 pointer omega omega omega it1 (lies_head l1)
+            (omega v1) (λ a from to. may a from omega)
+            λ t2 it2 e2.
+              runs_store at Bits64 link_register 12 1 (pointer + 8) omega omega omega
+                (stands_at at omega it2) (lies_head l2) (omega (e2 12 omega, v1))
+                (λ a from to. may a omega omega)
+                λ t3 it3 e3.
+                  let b3 = bare at it3 in
+                  let x12 = e3 12 omega ∙ e2 12 omega ∙ v1 in
+                  sets at frame_register 12 0 pointer omega omega omega
+                    (bare at (stands_at at {k = suc (suc (suc i))} omega it3)) (lies_head l3)
+                    (omega x12) omega
+                    λ t4 b4 v4 k4.
+                      sets at stack_register 8 0 (pointer - size) omega omega omega b4
+                        (lies_head l4)
+                        (omega
+                          (k4 8 omega omega omega, e3 8 omega, e2 8 omega, k1 8 omega omega, new))
+                        omega
+                        λ t5 b5 v5 k5.
+                          let same = λ (q : ℕ) (high : 18 < q) (low : q < 29).
+                            k5 q omega omega omega ∙ k4 q omega omega omega in
+                          let is : Stands within (i + 5)
+                              (stored 8 (pointer + 8) (register t2 link_register)
+                                (stored 8 pointer (register t1 frame_register) bytes))
+                              t5 =
+                            record {
+                              place = b5.place ∙ ap (wordAt at.entry) omega;
+                              pointer = k5 frame_register omega omega omega ∙ v4;
+                              thread = same thread_register omega omega ∙ it3.thread;
+                              image = same image_register omega omega ∙ it3.image;
+                              loaded = b5.loaded;
+                              perms = b5.perms;
+                              has = b5.has;
+                              stack = v5;
+                              others = λ q high low. same q high low ∙ it3.others q high low;
+                              link = λ n never. absurd (none-ne-some n never);
+                            } in
+                          rest t5
+                            (subst
+                              (λ (b : ℕ × ℕ).
+                                Stands within (i + 5)
+                                  (stored 8 (pointer + 8) b.0 (stored 8 pointer b.1 bytes)) t5)
+                              (λ j. (it2.link link linked j, it1.pointer j)) is)
+                            (k5 12 omega omega omega ∙ k4 12 omega omega omega ∙ x12)
+                            λ q few.
+                              k5 q omega omega omega
+                              ∙ k4 q omega omega omega
+                              ∙ e3 q omega
+                              ∙ e2 q omega
+                              ∙ k1 q omega omega
+
+-- ---- Arguments
+
+mod _ (at : Setting) where
+  runs_spills :
+      {P : Machine → Type 0} (count total pointer : ℕ) (given : ℕ → ℕ) {i : ℕ} {bytes : ℕ → ℕ}
+      {s : Machine}
+      → count ≤ total
+      → total ≤ 8
+      → 8 * total ≤ pointer
+      → register s 9 ≡ pointer - 8 * total
+      → ((n : ℕ) → n < count → register s n ≡ given n)
+      → AllIn at.rights.may_write (pointer - 8 * total) (8 * total)
+      → Stands at i bytes s
+      → Lies at.code i (spills count total)
+      → ((t : Machine)
+          → Stands at (i + length (spills count total)) (spilled count pointer given bytes) t
+          → Everything s t
+          → Goes P t)
+      → Goes P s
+  unfolding spills spilled
+  runs_spills zero total pointer given {s = s} _ _ _ _ _ _ it _ rest =
+      rest s (stands_at at omega it) λ q less. refl
+  runs_spills (suc n) total pointer given {i} {bytes} {s} few most big base has may it lies rest =
+      runs_spills n total pointer given omega most big base (λ m less. has m omega) may it
+        (lies_first lies)
+        λ t it1 same1.
+          runs_store at Bits64 n 9 (total - suc n) (pointer - 8 * suc n) omega omega omega it1
+            (lies_head (lies_second lies)) (omega (same1 9 omega, base, big, few))
+            (λ a from to. may a omega omega)
+            λ t2 it2 same2.
+              rest t2
+                (stands_at at
+                  (omega (length-append (spills n total) [ store_code Bits64 n 9 (total - suc n) ]))
+                  (subst
+                    (λ v.
+                      Stands at (i + length (spills n total) + 1)
+                        (stored 8 (pointer - 8 * suc n) v (spilled n pointer given bytes)) t2)
+                    (same1 n omega ∙ has n omega) it2))
+                λ q less. same2 q less ∙ same1 q less
+
+pub count_few : (parameters : ℕ) → spilled_count parameters ≤ 8
+unfolding spilled_count
+count_few parameters = grind
+
+five : length link_code ≡ 5
+unfolding link_code
+five = refl
+
+mod _ {P : Machine → Type 0} (at : Setting) (trapped : (t : Machine) → Trapped t → Goes P t) where
+  pub runs_enter : (size parameters link : ℕ) (given : ℕ → ℕ) {i : ℕ} {bytes : ℕ → ℕ} {s : Machine}
+      → size < 2 ^ 30
+      → 8 * spilled_count parameters ≤ size
+      → at.stack < 2 ^ 47
+      → at.kept limit_register ≤ at.stack
+      → AllIn at.rights.may_write (at.kept limit_register) (at.stack - at.kept limit_register)
+      → at.link ≡ some link
+      → ((n : ℕ) → n < spilled_count parameters → register s n ≡ given n)
+      → Stands at i bytes s
+      → Lies at.code i (enter_code size parameters)
+      → ((small : at.stack - 16 < 2 ^ 47)
+          → at.kept limit_register + size + 16 ≤ at.stack
+          → (t : Machine)
+          → Stands
+              (inside at (at.stack - 16) size small)
+              (i + length (enter_code size parameters))
+              (entered (at.stack - 16) at.frame.pointer link (spilled_count parameters) given bytes)
+              t
+          → Goes P t)
+      → Goes P s
+  unfolding enter_code entered
+  runs_enter size parameters link given {i} {bytes} {s} small few low above may linked has it lies
+        rest =
+      let count = spilled_count parameters in
+      let pointer = at.stack - 16 in
+      let limit = at.kept limit_register in
+      let l2 = lies_second lies in
+      let l3 = lies_second l2 in
+      let last = subtract_number 9 12 (8 * count) ∷ spills count count in
+      runs_room at trapped size small low above it (lies_first lies) λ room t it1 new k1.
+        let fits : pointer < 2 ^ 47 = omega in
+        let into = inside at pointer size fits in
+        runs_link at size fits linked omega new (λ a from to. may a omega omega) it1 (lies_first l2)
+          λ t2 it2 x12 k2.
+            let it2' =
+              stands_at into {k = i + length (room_code size) + length link_code}
+                (ap (i + length (room_code size) +◌) five) it2 in
+            takes_from into 9 12 (8 * count) (pointer - 8 * count) omega
+              (omega (count_few parameters)) it2' (lies_head l3) (omega (x12, few, room))
+              λ t3 it3 v3 k3.
+                runs_spills into count count pointer given omega (count_few parameters)
+                  (omega (few, room)) v3
+                  (λ n less.
+                    let eight = count_few parameters in
+                    k3 n omega omega ∙ k2 n omega ∙ k1 n omega ∙ has n less)
+                  (λ a from to. may a (omega (from, few, room)) (omega (to, few, room))) it3
+                  (lies_tail l3)
+                  λ t4 it4 _. rest fits room t4 (
+                    stands_at into
+                      (omega (length-append (room_code size) (link_code ++ last),
+                        length-append link_code last))
+                      it4)
+
+-- ---- Leaving
+
+-- The function has returned: PC is where it should, and all but the bytes of memory and the lower
+-- registers is as before the call.
+pub record Left (at : Setting) (link old stack result : ℕ) (bytes : ℕ → ℕ) (t : Machine)
+    : Type 0 where
+  pub place : toNat t.regs.pc ≡ link
+  pub value : register t 0 ≡ result
+  pub pointer : register t frame_register ≡ old
+  pub stack_is : register t stack_register ≡ stack
+  pub others : (q : ℕ) → 18 < q → q < 29 → register t q ≡ at.kept q
+  pub loaded : CodeAt t.mem at.entry (words at.code)
+  pub perms : t.mem.perm ≡ at.perm
+  pub has : Has t.mem bytes
+
+pub runs_leave : {P : Machine → Type 0} (at : Setting) {i : ℕ} {bytes : ℕ → ℕ} {s : Machine}
+    → AllIn at.rights.may_read at.frame.pointer 16
+    → Stands at i bytes s
+    → Lies at.code i leave_code
+    → ((t : Machine)
+        → Left at
+            (load 8 (at.frame.pointer + 8) bytes)
+            (load 8 at.frame.pointer bytes)
+            (at.frame.pointer + 16)
+            (register s 0)
+            bytes t
+        → Goes P t)
+    → Goes P s
+unfolding leave_code withX18
+runs_leave at {i} {bytes} {s} may it lies rest =
+    let pointer = at.frame.pointer in
+    let l1 = lies_tail lies in
+    let l2 = lies_tail l1 in
+    let l3 = lies_tail l2 in
+    loads at link_register frame_register 1 (pointer + 8) omega omega omega omega (bare at it)
+      (lies_head lies) (omega it.pointer) (λ a from to. may a omega omega)
+      λ t1 b1 v1 k1.
+        let x29 = k1 frame_register omega omega omega ∙ it.pointer in
+        sets at stack_register frame_register 16 (pointer + 16) omega omega omega b1 (lies_head l1)
+          (omega x29) (omega at.fits.pointer)
+          λ t2 b2 v2 k2.
+            loads at frame_register frame_register 0 pointer omega omega omega omega b2
+              (lies_head l2) (omega (k2 frame_register omega omega omega, x29))
+              (λ a from to. may a from omega)
+              λ t3 b3 v3 k3. Goes.next (step_bare at b3 (lies_head l3) ∙ run_ret t3) λ u.
+                let t = record t3 { regs = record t3.regs { pc = t3.regs.x (30 # 5) } } in
+                let same =
+                  λ (q : ℕ) (small : q < 32) (a : q ≢ 18) (b : q ≢ 29) (c : q ≢ 30) (d : q ≢ 31).
+                    set_x18 t u u q small a ∙ k3 q small b a ∙ k2 q small d a ∙ k1 q small c a in
+                rest (withX18 t u) (record {
+                  place =
+                      k3 link_register omega omega omega ∙ k2 link_register omega omega omega ∙ v1;
+                  value = same 0 omega omega omega omega omega;
+                  pointer = set_x18 t u u frame_register omega omega ∙ v3;
+                  stack_is =
+                      set_x18 t u u stack_register omega omega
+                      ∙ k3 stack_register omega omega omega
+                      ∙ v2;
+                  others =
+                      λ q high low. same q omega omega omega omega omega ∙ it.others q high low;
+                  loaded = b3.loaded;
+                  perms = b3.perms;
+                  has = b3.has;
+                })

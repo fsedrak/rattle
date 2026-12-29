@@ -3,6 +3,7 @@
 -- What is proved of compiled commands: the words that `compile` gives do what the command means, on
 -- the model of arm64 in `arm64-model`.
 
+pub mod Functions
 from Arm64.MacOS.Process use withX18
 from Arm64.Machine use Machine
 from Arm64.Proofs.Memory use plus_zero
@@ -11,7 +12,8 @@ from Arm64.State use Addr, Reg, put
 from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌<◌, ◌^◌, ◌≤◌
 from RattleArm64.Assembly use both, compile, survives, survives_decodes, words
 from RattleArm64.Code use
-    Code, command_code, command_compiles, frame_register, image_register, thread_register
+    Code, command_code, command_compiles, frame_register, image_register, link_register,
+    stack_register, thread_register
 from RattleArm64.Proofs.Commands use runs_command
 from RattleArm64.Proofs.Memory use Has
 from RattleArm64.Proofs.Scene use Goes, Setting, Stands, register
@@ -24,6 +26,7 @@ from X86.Proofs.Basics use eq_of_beq
 from X86.Std.BitVec use toNat
 use X86.Std.List
 from X86.Std.List use get?, length
+from native.Decide use dec_lt, ℕ_discrete
 from std.Bool use Bool, false, true, ◌&&◌
 from std.List use List, [], ◌∷◌
 from std.Option use none, none-ne-some, some, some-injective
@@ -57,8 +60,10 @@ pub record Done (frame : Frame) (code : List (BitVec 32)) (bytes : ℕ → ℕ) 
   pub image : register t image_register ≡ frame.image
   pub loaded : CodeAt t.mem s.regs.pc code
   pub perms : t.mem.perm ≡ s.mem.perm
+  -- X19 to X28, the frame's pointer, the return address and SP are as before.
+  pub kept : (q : ℕ) → 18 < q → q < 32 → register t q ≡ register s q
 
-each_survives : (code : Code)
+pub each_survives : (code : Code)
     → List.all code survives ≡ true
     → (i : ℕ) (x : _) → get? code i ≡ some x
     → survives x ≡ true
@@ -69,7 +74,7 @@ each_survives (y ∷ code) all (suc i) x h = each_survives code (both all).1 i x
 first : (k : ℕ) → 0 + k ≡ k
 first k = omega
 
-start : (a : Addr) → a ≡ wordAt a 0
+pub start : (a : Addr) → a ≡ wordAt a 0
 unfolding wordAt
 start a = sym (plus_zero a)
 
@@ -113,6 +118,29 @@ undisturbed {P} (Goes.next {t = t} first rest) =
     Reaches-after first
       (subst (λ u. Reaches u P) (unchanged t) (undisturbed (rest (t.regs.x (18 # 5)))))
 
+-- What `Stands` says of the registers from X19 on
+kept_by : (at : Setting) {i : ℕ} {bytes : ℕ → ℕ} {s t : Machine}
+    → Stands at i bytes t
+    → register s frame_register ≡ at.frame.pointer
+    → at.stack ≡ register s stack_register
+    → at.kept ≡ register s
+    → at.link ≡ some (register s link_register)
+    → (q : ℕ) → 18 < q
+    → q < 32
+    → register t q ≡ register s q
+kept_by at {s = s} {t = t} it pointer stack kept link q high low = elim (dec_lt q 29) [
+  | yes below ↦ it.others q high below ∙ ap (λ f. f q) kept
+  | no above ↦ elim (ℕ_discrete q 29) [
+    | yes is ↦ subst (λ q. register t q ≡ register s q) (sym is) (it.pointer ∙ sym pointer)
+    | no more ↦ elim (ℕ_discrete q 30) [
+      | yes is ↦
+          subst (λ q. register t q ≡ register s q) (sym is)
+            (it.link (register s link_register) link)
+      | no last ↦ subst (λ q. register t q ≡ register s q) {x = 31} omega (it.stack ∙ stack)
+    ]
+  ]
+]
+
 mod _ (frame : Frame) (rights : Rights) (c : Command) (code : List (BitVec 32)) where
   -- X18 may change after each step, as macOS may change it.
   pub correct_whatever_x18 : (bytes : ℕ → ℕ) (s : Machine)
@@ -137,6 +165,9 @@ mod _ (frame : Frame) (rights : Rights) (c : Command) (code : List (BitVec 32)) 
             let it = ready.writes a may in
             (it.0, it.1,
               subst (λ n. (a < toNat s.regs.pc) ⊎ (toNat s.regs.pc + 4 * n ≤ a)) (sym same) it.2);
+        stack = register s stack_register;
+        kept = register s;
+        link = some (register s link_register);
       } in
       let stands : Stands at 0 bytes s = record {
         place = start s.regs.pc;
@@ -146,6 +177,9 @@ mod _ (frame : Frame) (rights : Rights) (c : Command) (code : List (BitVec 32)) 
         loaded = subst (CodeAt s.mem s.regs.pc) (sym checks.2) ready.loaded;
         perms = refl;
         has = ready.has;
+        stack = refl;
+        others = λ q _ _. refl;
+        link = λ n is. some-injective _ _ is;
       } in
       runs_command at c checks.0 stands
         (record { each = λ k x found. ap (get? body) (first k) ∙ found }) can
@@ -157,6 +191,7 @@ mod _ (frame : Frame) (rights : Rights) (c : Command) (code : List (BitVec 32)) 
           image = it.image;
           loaded = subst (CodeAt t.mem s.regs.pc) checks.2 it.loaded;
           perms = it.perms;
+          kept = kept_by at {s = s} it ready.pointer refl refl refl;
         })
 
   pub correct : (bytes : ℕ → ℕ) (s : Machine)

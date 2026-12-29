@@ -30,7 +30,7 @@ from std.List use [], ◌∷◌
 from std.Option use some
 from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
 
-twelve : (n : ℕ) → n < 4096 → toNat (Bits.zext 64 (n # 12)) ≡ n
+pub twelve : (n : ℕ) → n < 4096 → toNat (Bits.zext 64 (n # 12)) ≡ n
 unfolding Bits.zext BitVec.setWidth BitVec.ofNat BitVec.toNat
 twelve n small = omega
 
@@ -47,23 +47,23 @@ mod _ {P : Machine → Type 0} (at : Setting) {bytes : ℕ → ℕ} where
   mod _ {i : ℕ} {s : Machine} (it : Stands at i bytes s) where
     pub moves_to : (d r : ℕ)
         → d < 17
-        → r < 17
+        → r < 31
         → get? at.code i ≡ some (move_code d r)
         → Next i d (register s r) s
         → Goes P s
     moves_to d r small small' found rest =
         put_register at d small it found
-          (run_mov s (r # 5) (d # 5) (not_none r small') (not_none d small)) rest
+          (run_mov s (r # 5) (d # 5) (not_none r small') (not_none d omega)) rest
 
     pub clears : (d : ℕ) → d < 17 → get? at.code i ≡ some (zero_code d) → Next i d 0 s → Goes P s
     clears d small found rest =
-        put_register at d small it found (run_movz s (0 # 16) (d # 5) (not_none d small))
+        put_register at d small it found (run_movz s (0 # 16) (d # 5) (not_none d omega))
           λ t it' v same. rest t it' (v ∙ zero_wide) same
 
     pub adds : (d a b result : ℕ)
         → d < 17
-        → a < 17
-        → b < 17
+        → a < 31
+        → b < 31
         → get? at.code i ≡ some (add_code d a b)
         → wrap (register s a + register s b) ≡ result
         → Next i d result s
@@ -71,13 +71,13 @@ mod _ {P : Machine → Type 0} (at : Setting) {bytes : ℕ → ℕ} where
     adds d a b result small small' small'' found is rest =
         put_register at d small it found
           (run_add s (b # 5) (a # 5) (d # 5) (not_none b small'') (not_none a small')
-            (not_none d small))
+            (not_none d omega))
           λ t it' v same. rest t it' (v ∙ of_add (s.regs.x (a # 5)) (s.regs.x (b # 5)) ∙ is) same
 
     pub subtracts : (d a b result : ℕ)
         → d < 17
-        → a < 17
-        → b < 17
+        → a < 31
+        → b < 31
         → get? at.code i ≡ some (subtract_code d a b)
         → wrap (register s a + negate (register s b)) ≡ result
         → Next i d result s
@@ -85,7 +85,7 @@ mod _ {P : Machine → Type 0} (at : Setting) {bytes : ℕ → ℕ} where
     subtracts d a b result small small' small'' found is rest =
         put_register at d small it found
           (run_sub s (b # 5) (a # 5) (d # 5) (not_none b small'') (not_none a small')
-            (not_none d small))
+            (not_none d omega))
           λ t it' v same. rest t it' (v ∙ of_sub (s.regs.x (a # 5)) (s.regs.x (b # 5)) ∙ is) same
 
     pub adds_number : (d n result : ℕ)
@@ -144,7 +144,7 @@ negative k small =
           Int.toNat (elim d [ zero ↦ Int.Int.ofNat (2 ^ 64 - suc k) | suc j ↦ Int.Int.negSucc j ])))
         none
 
-backward : (n : ℕ) → n < 2 ^ 18 → 0 < n → Exec.words ((2 ^ 26 - n) # 26) ≡ (2 ^ 64 - 4 * n) # 64
+pub backward : (n : ℕ) → n < 2 ^ 24 → 0 < n → Exec.words ((2 ^ 26 - n) # 26) ≡ (2 ^ 64 - 4 * n) # 64
 unfolding Exec.words BitVec.append BitVec.ofNat BitVec.toNat Bits.sext BitVec.signExtend
     BitVec.toInt
 backward n small some_way =
@@ -164,8 +164,8 @@ backward n small some_way =
     ∙ negative (4 * n - 1) omega
     ∙ ap (◌# 64) last
 
-back : (entry pc : BitVec 64) (i n : ℕ)
-    → n < 2 ^ 18
+pub back : (entry pc : BitVec 64) (i n : ℕ)
+    → n < 2 ^ 24
     → pc ≡ wordAt entry (i + n)
     → pc + (2 ^ 64 - 4 * n) # 64 ≡ wordAt entry i
 unfolding wordAt BitVec.add BitVec.ofNat BitVec.toNat

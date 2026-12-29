@@ -4,6 +4,9 @@ pub mod Bulk
 pub mod Commands
 pub mod Compare
 pub mod Counts
+pub mod Arguments
+pub mod Frames
+pub mod Functions
 pub mod Instructions
 pub mod Memory
 pub mod Moves

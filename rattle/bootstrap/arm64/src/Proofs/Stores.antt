@@ -12,7 +12,9 @@ from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌*◌, ◌<◌, ◌^◌, ◌≤◌
 from Rattle.assembler.specs.Instructions use Bits16, Bits32, Bits64, Bits8, Width
 from Rattle.assembler.specs.Machine use byte_count, stored
 from RattleArm64.Assembly use words
-from RattleArm64.Code use Code, frame_register, image_register, size_of, store_code, thread_register
+from RattleArm64.Code use
+    Code, frame_register, image_register, link_register, size_of, stack_register, store_code,
+    thread_register
 from RattleArm64.Proofs.Instructions use run_store, saved
 from RattleArm64.Proofs.Memory use
     address_number, allows_all, next_address, untagged_address, write_stored
@@ -30,7 +32,7 @@ from std.List use [], ◌∷◌
 from std.Option use some
 from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 
-scaled : (w : Width) (x : BitVec 64) (offset a : ℕ)
+pub scaled : (w : Width) (x : BitVec 64) (offset a : ℕ)
     → offset < 4096
     → toNat x + offset * byte_count w ≡ a
     → a < 2 ^ 64
@@ -62,6 +64,9 @@ mod _ (at : Setting) where
     loaded = it.loaded;
     perms = it.perms;
     has = λ a small. it.has a small ∙ same a;
+    stack = it.stack;
+    others = it.others;
+    link = it.link;
   }
 
   outside_code : {e x c n i k : ℕ}
@@ -104,8 +109,8 @@ mod _ (at : Setting) where
 
   pub runs_store :
       {P : Machine → Type 0} (w : Width) (rt rn offset a : ℕ) {i : ℕ} {bytes : ℕ → ℕ} {s : Machine}
-      → rt < 16
-      → rn < 16
+      → rt < 31
+      → rn < 31
       → offset < 4096
       → Stands at i bytes s
       → get? at.code i ≡ some (store_code w rt rn offset)
@@ -148,6 +153,9 @@ mod _ (at : Setting) where
                 write_stored size a b (register s rt) s.mem bytes v
                   (narrowed (8 * size) (s.regs.x (rt # 5)))
                   (omega (bytes_of w, count.1, (can 0 omega).0)) small_b (it.has b small_b);
+            stack = set_x18 s u u stack_register omega omega ∙ it.stack;
+            others = λ q high low. set_x18 s u u q omega omega ∙ it.others q high low;
+            link = λ n is. set_x18 s u u link_register omega omega ∙ it.link n is;
           } in
           rest t
             (subst (λ n. Stands at (i + 1) (stored n a (register s rt) bytes) t) (bytes_of w)

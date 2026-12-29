@@ -43,6 +43,15 @@ thread_register = 28
 abbrev pub frame_register : ℕ
 frame_register = 29
 
+abbrev pub limit_register : ℕ  -- how low the stack may go
+limit_register = 26
+
+abbrev pub link_register : ℕ
+link_register = 30
+
+abbrev pub stack_register : ℕ  -- as the same instructions read it that take a number
+stack_register = 31
+
 abbrev pub none_register : ℕ  -- reads as zero
 none_register = 31
 

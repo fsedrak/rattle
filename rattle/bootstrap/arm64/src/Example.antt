@@ -1,0 +1,191 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A function that calls itself, and a proof about it by `Meaning`: 1 + 2 + … + n.
+
+from Arm64.Machine use Machine
+from Arm64.Proofs.Run use Reaches
+from Arm64.State use Addr
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Instructions use Bits64
+from Rattle.assembler.specs.Machine use load, stored, wrap
+from RattleArm64.Assembly use compile_program
+from RattleArm64.Code use frame_register, stack_register
+from RattleArm64.Functions use
+    Function, Statement, after_registers, leave_on_stack, parameter, registered, spilled_count
+from RattleArm64.Meaning use
+    Bytes, CanPass, Runs, World, entered, finishing, frame_at, given_by, spilled
+from RattleArm64.Proofs.Arguments use
+    first_parameters, load_apart, load_same, load_stored, spilled_above, stored_apart
+from RattleArm64.Proofs.Frames use Trapped
+from RattleArm64.Proofs.Scene use register
+from RattleArm64.Theorem.Functions use Calls, Returned, functions_correct
+from RattleMini.Words use Binary, Word
+from RattleMiniProof.Machine.Meaning use CanCompute, CanRun, after, value
+from X86.Init use BitVec, addNat, ◌+◌, ◌⊎◌
+from std.Bool use true
+from std.List use List, [], ◌∷◌
+from std.Option use none, some
+from std.Path use refl, subst, ◌∙◌, ◌≡◌
+
+one_less : Word
+one_less = Word.binary Binary.subtract (parameter 0) (Word.number 1)
+
+rest_of_it : Word
+rest_of_it = Word.below 16
+
+pub total : Function
+total = record {
+  parameters = 1;
+  size = 16;
+  body =
+      Statement.branch (parameter 0)
+        (Statement.then (Statement.call 0 [ one_less ] rest_of_it)
+          (Statement.return (Word.binary Binary.add (parameter 0) (Word.load Bits64 rest_of_it))))
+        (Statement.return (Word.number 0));
+}
+
+pub sum_to : ℕ → ℕ
+sum_to zero = 0
+sum_to (suc n) = suc n + sum_to n
+
+-- Any place for it, any stack
+mod _ (limit thread image : ℕ) where
+  abbrev pub world : World
+  world = record {
+    functions = [ total ];
+    places = λ _. none;
+    image = image;
+    thread = thread;
+    limit = limit;
+    rights = record { may_read = λ _. true; may_write = λ _. true };
+  }
+
+  small_sum : (n : ℕ) → n ≤ 2 ^ 16 → sum_to n ≤ n * 2 ^ 16
+  unfolding sum_to
+  small_sum zero less = omega
+  small_sum (suc n) less = omega (small_sum n omega)
+
+  -- Memory as the function starts, seen from outside
+  record Started (n pointer old link : ℕ) (bytes memory : Bytes) : Type 0 where
+    pub is_n : value (frame_at world pointer) memory (parameter 0) ≡ n
+    pub old_is : load 8 pointer memory ≡ old
+    pub link_is : load 8 (pointer + 8) memory ≡ link
+    pub above : (b : ℕ) → pointer + 16 ≤ b → memory b ≡ bytes b
+
+  started : (n pointer old link : ℕ) (given : ℕ → ℕ) (bytes : Bytes)
+      → n < 2 ^ 16
+      → 16 ≤ pointer
+      → old < 2 ^ 64
+      → link < 2 ^ 64
+      → given 0 ≡ n
+      → Started n pointer old link bytes (entered pointer old link 1 given bytes)
+  unfolding entered spilled spilled_count
+  started n pointer old link given bytes few room old_small link_small is =
+      let under = stored 8 pointer old bytes in
+      let next = stored 8 (pointer + 8) link under in
+      record {
+        is_n =
+            first_parameters (frame_at world pointer) old link given bytes 1 omega 0 omega omega
+              omega
+            ∙ is;
+        old_is =
+            spilled_above 1 pointer given next 8 pointer omega omega
+            ∙ load_apart 8 pointer 8 (pointer + 8) link under omega
+            ∙ load_stored 8 pointer old bytes old_small;
+        link_is =
+            spilled_above 1 pointer given next 8 (pointer + 8) omega omega
+            ∙ load_stored 8 (pointer + 8) link under link_small;
+        above = λ b high.
+            stored_apart 8 (pointer - 8 * 1) (given 0) next b omega
+            ∙ stored_apart 8 (pointer + 8) link under b omega
+            ∙ stored_apart 8 pointer old bytes b omega;
+      }
+
+  pub totals :
+      (n pointer old link : ℕ) (given : ℕ → ℕ) (bytes : Bytes)
+      (ends : (result : ℕ) → Bytes → Type 0)
+      → n < 2 ^ 16
+      → 16 ≤ pointer
+      → pointer < 2 ^ 47
+      → old < 2 ^ 64
+      → link < 2 ^ 64
+      → given 0 ≡ n
+      → ((later : Bytes) → ((b : ℕ) → pointer + 16 ≤ b → later b ≡ bytes b) → ends (sum_to n) later)
+      → Runs world
+          (record { pointer = pointer; size = 16 })
+          total.body
+          (entered pointer old link 1 given bytes)
+          (finishing pointer old link ends)
+  unfolding total sum_to value CanCompute CanPass CanRun given_by registered after_registers
+      leave_on_stack after one_less rest_of_it parameter spilled_count
+  totals zero pointer old link given bytes ends few room low old_small link_small is wanted =
+      let at = started zero pointer old link given bytes few room old_small link_small is in
+      Runs.branch (omega, λ _ _ _. refl) (λ filled. absurd (filled at.is_n))
+        λ _. Runs.return tt ((at.old_is, at.link_is), wanted _ at.above)
+  totals (suc n) pointer old link given bytes ends few room low old_small link_small is wanted =
+      let at = started (suc n) pointer old link given bytes few room old_small link_small is in
+      let memory = entered pointer old link 1 given bytes in
+      Runs.branch (omega, λ _ _ _. refl)
+        (λ _.
+          Runs.then
+            (λ now.
+              (load 8 pointer now ≡ old)
+              × (load 8 (pointer + 8) now ≡ link)
+              × (load 8 (pointer - 8) now ≡ suc n)
+              × (load 8 (pointer - 16) now ≡ sum_to n)
+              × ((b : ℕ) → pointer + 16 ≤ b → now b ≡ bytes b))
+            (Runs.call total refl refl memory refl tt can λ space link' small'.
+              totals n (pointer - 16 - 16) pointer link' _ memory _ omega omega omega omega small'
+                less
+                λ later same.
+                  let next = stored 8 (pointer - 16) (sum_to n) later in
+                  let kept = λ (a : ℕ) (high : pointer ≤ a + 8).
+                    load_apart 8 a 8 (pointer - 16) (sum_to n) later omega
+                    ∙ load_same 8 a later memory λ b from to. same b omega in
+                  (omega, λ _ _ _. refl, (kept pointer omega ∙ at.old_is,
+                    kept (pointer + 8) omega ∙ at.link_is, kept (pointer - 8) omega ∙ at.is_n,
+                    load_stored 8 (pointer - 16) (sum_to n) later (omega (small_sum n omega)),
+                    λ b high.
+                      stored_apart 8 (pointer - 16) (sum_to n) later b omega
+                      ∙ same b omega
+                      ∙ at.above b high)))
+            λ now facts.
+              Runs.return ((omega, λ _ _ _. refl), (omega, λ _ _ _. refl), tt) ((facts.0, facts.1),
+                  subst (λ r. ends r now)
+                    (added (load 8 (pointer - 8) now) (load 8 (pointer - 16) now) facts.2 facts.3)
+                    (wanted now facts.4)))
+        λ none_left. absurd (omega (at.is_n, none_left))
+    where
+      can : CanPass world pointer (entered pointer old link 1 given bytes) [ one_less ]
+      can = (((omega, λ _ _ _. refl), tt, tt), tt)
+
+      one_down : (a : ℕ) → a ≡ suc n → wrap (a + 18446744073709551615) ≡ n
+      one_down a is_next = omega is_next
+
+      less : value (frame_at world pointer) (entered pointer old link 1 given bytes) one_less ≡ n
+      less =
+          one_down (load 8 (pointer - 8) (entered pointer old link 1 given bytes))
+            (started (suc n) pointer old link given bytes few room old_small link_small is).is_n
+
+      added : (a b : ℕ) → a ≡ suc n → b ≡ sum_to n → suc n + sum_to n ≡ (a + b) % 2 ^ 64
+      added a b one two = omega (one, two, small_sum n omega)
+
+  -- So the machine words compute it, unless the stack runs out.
+  pub total_is_correct :
+      (code : List (BitVec 32)) (entry : Addr) (given : ℕ → ℕ) (bytes : Bytes) (s : Machine)
+      → compile_program world.places world.functions ≡ some code
+      → Calls world code entry 0 total given bytes s
+      → given 0 < 2 ^ 16
+      → Reaches s λ t.
+        Returned
+          (λ result later.
+            (result ≡ sum_to (given 0))
+            × ((b : ℕ) → register s stack_register ≤ b → later b ≡ bytes b))
+          code entry s t
+        ⊎ Trapped t
+  unfolding total spilled_count
+  total_is_correct code entry given bytes s compiled calls few =
+      functions_correct world code entry 0 total given bytes _ s compiled calls λ room link small.
+        totals (given 0) (register s stack_register - 16) (register s frame_register) link given
+          bytes _ few omega (omega calls.low) (omega calls.old) small refl
+          λ later same. (refl, λ b high. same b omega)

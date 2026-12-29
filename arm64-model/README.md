@@ -85,6 +85,6 @@ To prove a function, copy its words from `xcrun llvm-objdump -d` and follow `lea
 
 ## What uses it in Rattle
 
-[The start of a proved arm64 backend](../rattle/bootstrap/arm64/README.md) is based on the AnTT version. It compiles the small language under Rattle's bootstrap backend, except for 128-bit division, and can't compile a Rattle program yet: functions and calls are missing.
+[The start of a proved arm64 backend](../rattle/bootstrap/arm64/README.md) is based on the AnTT version. It compiles the small language under Rattle's bootstrap backend, except for 128-bit division, and functions made of it that call each other. It can't compile a Rattle program yet.
 
 Rattle's compiler still makes x86-64 programs, and proves them in AnTT against `../x86-model`. [The path to arm64 for whole programs](../rattle/bootstrap/apple/README.md) goes through C and clang and proves nothing.

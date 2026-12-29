@@ -1,0 +1,171 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What functions mean: how they change memory, which holds the stack too. The meaning of a word or a
+-- command is `RattleMiniProof.Machine.Meaning`'s, which the x86-64 proof uses.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Machine use load, stored
+from RattleArm64.Functions use
+    Function, Statement, after_registers, leave_on_stack, register_arguments, registered,
+    spilled_count
+from RattleMini.Item use Places
+from RattleMini.Words use Command, Word
+from RattleMiniProof.Machine.Meaning use AllIn, CanCompute, CanRun, Frame, Rights, after, value
+from X86.Init use addNat, ◌+◌
+from X86.Std.List use get?, length
+from std.List use List, [], ◌∷◌
+from std.Option use some
+from std.Path use ◌≡◌
+
+-- What stays the same while a program runs
+pub record World : Type 0 where
+  pub functions : List Function
+  pub places : Places
+  pub image : ℕ  -- the address of the executable's first byte
+  pub thread : ℕ
+  pub limit : ℕ  -- the lowest address that the stack may use
+  pub rights : Rights
+
+-- One call of a function
+pub record Activation : Type 0 where
+  pub pointer : ℕ
+  pub size : ℕ
+
+abbrev pub Bytes : Type 0
+Bytes = ℕ → ℕ
+
+-- What is wanted of memory for each way that a statement can end
+pub record Wanted : Type 1 where
+  pub onward : Bytes → Type 0
+  pub leaving : (depth : ℕ) → Bytes → Type 0
+  pub returning : (result : ℕ) → Bytes → Type 0
+
+-- The same, inside a block that ends as `whole` says
+unfoldable pub leaving_block : (whole : Wanted) (depth : ℕ) → Bytes → Type 0
+leaving_block whole zero = whole.onward
+leaving_block whole (suc depth) = whole.leaving depth
+
+-- The first `count` arguments, below the frame's pointer
+unfoldable pub spilled : (count pointer : ℕ) (given : ℕ → ℕ) → Bytes → Bytes
+spilled zero pointer given bytes = bytes
+spilled (suc n) pointer given bytes =
+    stored 8 (pointer - 8 * suc n) (given n) (spilled n pointer given bytes)
+
+-- Memory as a function starts. `link` is where it will return to, and `old` is the caller's pointer.
+unfoldable pub entered : (pointer old link count : ℕ) (given : ℕ → ℕ) → Bytes → Bytes
+entered pointer old link count given bytes =
+    spilled count pointer given (stored 8 (pointer + 8) link (stored 8 pointer old bytes))
+
+-- A function must leave these two as they were.
+abbrev pub Intact : (pointer old link : ℕ) → Bytes → Type 0
+Intact pointer old link bytes = (load 8 pointer bytes ≡ old) × (load 8 (pointer + 8) bytes ≡ link)
+
+-- A body must end with `return`.
+abbrev pub finishing : (pointer old link : ℕ) (ends : (result : ℕ) → Bytes → Type 0) → Wanted
+finishing pointer old link ends = record {
+  onward = λ _. ⊥;
+  leaving = λ _ _. ⊥;
+  returning = λ result bytes. Intact pointer old link bytes × ends result bytes;
+}
+
+mod _ (world : World) where
+  abbrev pub frame_at : (pointer : ℕ) → Frame
+  frame_at pointer = record {
+    pointer = pointer;
+    image = world.image;
+    thread = world.thread;
+    places = world.places;
+  }
+
+  -- Argument `index`
+  unfoldable pub given_by : (pointer : ℕ) → Bytes → List Word → (index : ℕ) → ℕ
+  given_by pointer bytes [] _ = 0
+  given_by pointer bytes (a ∷ _) zero = value (frame_at pointer) bytes a
+  given_by pointer bytes (_ ∷ rest) (suc index) = given_by pointer bytes rest index
+
+  unfoldable pub CanPass : (pointer : ℕ) → Bytes → List Word → Type 0
+  CanPass pointer bytes [] = Unit
+  CanPass pointer bytes (a ∷ rest) =
+      CanCompute (frame_at pointer) world.rights bytes a × CanPass pointer bytes rest
+
+  -- `Runs here a bytes wanted`: if `a` starts with these bytes in the frame `here`, then it comes to
+  -- an end, and memory is as wanted. So a loop that never ends has no meaning, nor has a command that
+  -- touches what it may not.
+  --
+  -- That must be so wherever a call returns to. If there is no room for a function's frame, the
+  -- program stops, and nothing is asked.
+  pub data Runs : Activation → Statement → Bytes → Wanted → Type 1 where
+    run : {here : Activation} {c : Command} {bytes : Bytes} {wanted : Wanted}
+        → CanRun (frame_at here.pointer) world.rights bytes c
+        → wanted.onward (after (frame_at here.pointer) c bytes)
+        → Runs here (Statement.run c) bytes wanted
+    then :
+        {here : Activation} {a b : Statement} {bytes : Bytes} {wanted : Wanted}
+        (between : Bytes → Type 0)
+        → Runs here a bytes (record wanted { onward = between })
+        → ((now : Bytes) → between now → Runs here b now wanted)
+        → Runs here (Statement.then a b) bytes wanted
+    branch : {here : Activation} {test : Word} {a b : Statement} {bytes : Bytes} {wanted : Wanted}
+        → CanCompute (frame_at here.pointer) world.rights bytes test
+        → (¬ (value (frame_at here.pointer) bytes test ≡ 0) → Runs here a bytes wanted)
+        → (value (frame_at here.pointer) bytes test ≡ 0 → Runs here b bytes wanted)
+        → Runs here (Statement.branch test a b) bytes wanted
+    block : {here : Activation} {a : Statement} {bytes : Bytes} {wanted : Wanted}
+        → Runs here a bytes (record wanted { leaving = leaving_block wanted })
+        → Runs here (Statement.block a) bytes wanted
+    loop :
+        {here : Activation} {a : Statement} {bytes : Bytes} {wanted : Wanted}
+        (between : Bytes → Type 0)
+        → Runs here a bytes (record wanted { onward = between; leaving = leaving_block wanted })
+        → ((now : Bytes) → between now → Runs here (Statement.loop a) now wanted)
+        → Runs here (Statement.loop a) bytes wanted
+    exit : {here : Activation} {depth : ℕ} {bytes : Bytes} {wanted : Wanted}
+        → wanted.leaving depth bytes
+        → Runs here (Statement.exit depth) bytes wanted
+    return : {here : Activation} {a : Word} {bytes : Bytes} {wanted : Wanted}
+        → CanCompute (frame_at here.pointer) world.rights bytes a
+        → wanted.returning (value (frame_at here.pointer) bytes a) bytes
+        → Runs here (Statement.return a) bytes wanted
+    call :
+        {here : Activation} {k : ℕ} {arguments : List Word} {to : Word} {bytes : Bytes}
+        {wanted : Wanted} (f : Function)
+        → get? world.functions k ≡ some f
+        → length arguments ≡ f.parameters
+        → (now : Bytes)
+        → now ≡ after
+            (frame_at here.pointer)
+            (leave_on_stack here.size 0 (after_registers register_arguments arguments))
+            bytes
+        → CanRun
+            (frame_at here.pointer)
+            world.rights bytes
+            (leave_on_stack here.size 0 (after_registers register_arguments arguments))
+        → CanPass here.pointer now (registered register_arguments arguments)
+        → (world.limit + f.size + 16 ≤ here.pointer - here.size
+            → (link : ℕ) → link < 2 ^ 64
+            → Runs
+                (record { pointer = here.pointer - here.size - 16; size = f.size })
+                f.body
+                (entered
+                  (here.pointer - here.size - 16)
+                  here.pointer link
+                  (spilled_count f.parameters)
+                  (given_by here.pointer now (registered register_arguments arguments))
+                  now)
+                (finishing (here.pointer - here.size - 16) here.pointer link λ result later.
+                  CanCompute (frame_at here.pointer) world.rights later to
+                  × AllIn world.rights.may_write (value (frame_at here.pointer) later to) 8
+                  × wanted.onward (stored 8 (value (frame_at here.pointer) later to) result later)))
+        → Runs here (Statement.call k arguments to) bytes wanted
+
+  -- The same for a function that is called from outside, where the caller's SP and X29 are these.
+  abbrev pub Called :
+      (f : Function) (stack old : ℕ) (given : ℕ → ℕ) (bytes : Bytes)
+      (ends : (result : ℕ) → Bytes → Type 0)
+      → Type 1
+  Called f stack old given bytes ends =
+      world.limit + f.size + 16 ≤ stack
+      → (link : ℕ) → link < 2 ^ 64
+      → Runs (record { pointer = stack - 16; size = f.size }) f.body
+          (entered (stack - 16) old link (spilled_count f.parameters) given bytes)
+          (finishing (stack - 16) old link ends)

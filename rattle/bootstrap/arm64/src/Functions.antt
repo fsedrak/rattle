@@ -1,0 +1,235 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Functions of the words and commands of `RattleMini.Words`, and their code.
+--
+-- A frame is as in `RattleMini.Frames`, with X29 for `rbp`:
+--
+--   above 16      the arguments after the eighth, which the caller left there
+--   above 8       where to return to
+--   above 0       the caller's X29
+--   below 8 (i+1) argument `i`, if it is one of the first eight
+--   then          whatever the function wants, down to `size`, where SP points. The arguments that it
+--                 passes on the stack are at the end.
+--
+-- X26 has the lowest address that the stack may use. A function traps as it starts if its frame would
+-- go below that.
+
+from Arm64.Instr use Instr
+from Arm64.Instr.Instr use branch, branchReg, brk
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌-◌, ◌^◌
+from Rattle.assembler.specs.Instructions use Bits64
+from RattleArm64.Code use
+    Code, add_number, binary_code, command_code, command_compiles, compiles, either, frame_register,
+    in_reach, jump, jump_back, jump_if_zero, limit_register, link_register, load_code, put_number,
+    stack_register, store_code, subtract_code, subtract_number, word_code
+from RattleMini.Item use Places
+from RattleMini.Words use Binary, Command, Word
+from X86.Init use addNat, ◌#◌, ◌+◌
+from X86.Std.List use get?, length
+from native.Bool use eqb, leb, ltb
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Option use none, some
+
+pub data Statement : Type 0 where
+  run : Command → Statement
+  then : Statement → Statement → Statement
+  branch : (test : Word) (if_nonzero if_zero : Statement) → Statement
+  block : Statement → Statement
+  loop : Statement → Statement  -- again and again, until something leaves it
+  exit : (depth : ℕ) → Statement  -- to the end of a block or loop around it, 0 for the innermost
+  -- Calls the function with this number, and stores its result at `to`, which is computed after.
+  call : (function : ℕ) (arguments : List Word) (to : Word) → Statement
+  return : Word → Statement
+
+pub record Function : Type 0 where
+  pub parameters : ℕ
+  pub size : ℕ  -- of the frame, in bytes
+  pub body : Statement
+
+-- ---- Arguments
+
+abbrev pub register_arguments : ℕ
+register_arguments = 8
+
+unfoldable pub registered : (room : ℕ) → List Word → List Word
+registered zero _ = []
+registered (suc room) [] = []
+registered (suc room) (a ∷ rest) = a ∷ registered room rest
+
+unfoldable pub after_registers : (room : ℕ) → List Word → List Word
+after_registers zero all = all
+after_registers (suc room) [] = []
+after_registers (suc room) (_ ∷ rest) = after_registers room rest
+
+-- Argument `index` of those on the stack, and the ones after it, go here in a frame of this size.
+unfoldable pub leave_on_stack : (size index : ℕ) → List Word → Command
+leave_on_stack size index [] = Command.skip
+leave_on_stack size index (a ∷ rest) =
+    Command.then (Command.store Bits64 (Word.below (size - 8 * index)) a)
+      (leave_on_stack size (suc index) rest)
+
+-- How many arguments a function finds in registers
+unfoldable pub spilled_count : (parameters : ℕ) → ℕ
+spilled_count parameters = cond (ltb parameters register_arguments) parameters register_arguments
+
+-- An argument, as a word of the function that gets it
+unfoldable pub parameter : (index : ℕ) → Word
+parameter index =
+    cond (ltb index register_arguments) (Word.load Bits64 (Word.below (8 * suc index)))
+      (Word.load Bits64 (Word.above (16 + 8 * (index - register_arguments))))
+
+-- ---- Entering and leaving
+
+abbrev pub trap_code : Instr
+trap_code = brk (1 # 16)
+
+abbrev pub return_code : Instr
+return_code = branchReg (2 # 2) (link_register # 5)
+
+-- X9 has the address of the last of `total` places.
+unfoldable pub spills : (count total : ℕ) → Code
+spills zero total = []
+spills (suc n) total = spills n total ++ [ store_code Bits64 n 9 (total - suc n) ]
+
+-- X8 becomes the new SP, and X9 is whether there is no room for it.
+unfoldable pub room_code : (size : ℕ) → Code
+room_code size =
+    add_number 9 stack_register 0
+    ∷ (put_number 10 (size + 16)
+        ++ (subtract_code 8 9 10
+            ∷ (subtract_code 9 9 limit_register
+                ∷ (binary_code Binary.is_below 9 ++ [ jump_if_zero 9 1, trap_code ]))))
+
+unfoldable pub link_code : Code
+link_code = [ subtract_number 12 stack_register 16, store_code Bits64 frame_register 12 0,
+    store_code Bits64 link_register 12 1, add_number frame_register 12 0,
+    add_number stack_register 8 0 ]
+
+unfoldable pub enter_code : (size parameters : ℕ) → Code
+enter_code size parameters =
+    room_code size
+    ++ (link_code
+        ++ (subtract_number 9 12 (8 * spilled_count parameters)
+            ∷ spills (spilled_count parameters) (spilled_count parameters)))
+
+unfoldable pub leave_code : Code
+leave_code = [ load_code Bits64 link_register frame_register 1,
+    add_number stack_register frame_register 16, load_code Bits64 frame_register frame_register 0,
+    return_code ]
+
+-- ---- Statements
+
+-- Jumps between statements and calls reach this far, and more.
+abbrev pub far : ℕ
+far = 2 ^ 23
+
+abbrev pub call_code : (here target : ℕ) → Instr
+call_code here target =
+    branch (1 # 1) (cond (leb here target) (target - here) (2 ^ 26 - (here - target)) # 26)
+
+-- `starts` says at which instruction each function starts, `size` is this function's, and its code ends at
+-- instruction `stop`. A place in the function is given as the number of instructions after it.
+mod _ (places : Places) (starts : ℕ → ℕ) (count size stop : ℕ) where
+  unfoldable pub pass : List Word → (d : ℕ) → Code
+  pass [] d = []
+  pass (a ∷ rest) d = word_code places a d ++ pass rest (suc d)
+
+  unfoldable pub keep_code : (to : Word) → Code
+  keep_code to = word_code places to 1 ++ [ store_code Bits64 0 1 0 ]
+
+  unfoldable pub statement_code : Statement → (exits : List ℕ) (later : ℕ) → Code
+  statement_code (Statement.run c) exits later = command_code places c
+  statement_code (Statement.then a b) exits later =
+      statement_code a exits (later + length (statement_code b exits later))
+      ++ statement_code b exits later
+  statement_code (Statement.branch test a b) exits later =
+      word_code places test 0
+      ++ either 0 (statement_code a exits (later + suc (length (statement_code b exits later))))
+          (statement_code b exits later)
+  statement_code (Statement.block a) exits later = statement_code a (later ∷ exits) later
+  statement_code (Statement.loop a) exits later =
+      statement_code a (later ∷ exits) (suc later)
+      ++ [ jump_back (length (statement_code a (later ∷ exits) (suc later))) ]
+  statement_code (Statement.exit depth) exits later = elim (get? exits depth) [
+    | some target ↦ [ jump (later - target) ]
+    | none ↦ []
+  ]
+  statement_code (Statement.call function arguments to) exits later =
+      command_code places (leave_on_stack size 0 (after_registers register_arguments arguments))
+      ++ (pass (registered register_arguments arguments) 0
+          ++ (call_code (stop - (later + suc (length (keep_code to)))) (starts function)
+              ∷ keep_code to))
+  statement_code (Statement.return a) exits later = word_code places a 0 ++ leave_code
+
+  unfoldable pub can_pass : List Word → (d : ℕ) → Bool
+  can_pass [] d = true
+  can_pass (a ∷ rest) d = compiles places a d && can_pass rest (suc d)
+
+  unfoldable pub statement_compiles : Statement → (exits : List ℕ) (later : ℕ) → Bool
+  statement_compiles (Statement.run c) exits later = command_compiles places c
+  statement_compiles (Statement.then a b) exits later =
+      statement_compiles a exits (later + length (statement_code b exits later))
+      && statement_compiles b exits later
+  statement_compiles (Statement.branch test a b) exits later =
+      let first = statement_code a exits (later + suc (length (statement_code b exits later))) in
+      let second = statement_code b exits later in
+      compiles places test 0
+      && (statement_compiles a exits (later + suc (length second))
+          && (statement_compiles b exits later && (in_reach first && in_reach second)))
+  statement_compiles (Statement.block a) exits later = statement_compiles a (later ∷ exits) later
+  statement_compiles (Statement.loop a) exits later =
+      let size_of_it = length (statement_code a (later ∷ exits) (suc later)) in
+      statement_compiles a (later ∷ exits) (suc later) && (ltb 0 size_of_it && ltb size_of_it far)
+  statement_compiles (Statement.exit depth) exits later = elim (get? exits depth) [
+    | some target ↦ leb target later && ltb (later - target) far
+    | none ↦ false
+  ]
+  statement_compiles (Statement.call function arguments to) exits later =
+      let on_stack = after_registers register_arguments arguments in
+      ltb function count
+      && (leb (8 * length on_stack) size
+          && (command_compiles places (leave_on_stack size 0 on_stack)
+              && (can_pass (registered register_arguments arguments) 0 && compiles places to 1)))
+  statement_compiles (Statement.return a) exits later = compiles places a 0
+
+-- ---- Programs
+
+mod _ (places : Places) (starts : ℕ → ℕ) (count : ℕ) where
+  unfoldable pub function_code : Function → (stop : ℕ) → Code
+  function_code f stop =
+      enter_code f.size f.parameters ++ statement_code places starts count f.size stop f.body [] 0
+
+  unfoldable pub function_compiles : Function → (stop : ℕ) → Bool
+  function_compiles f stop =
+      eqb (f.size % 16) 0
+      && (ltb f.size (2 ^ 30)
+          && (leb (8 * spilled_count f.parameters) f.size
+              && statement_compiles places starts count f.size stop f.body [] 0))
+
+  -- The code of these functions, of which the first has number `k`
+  unfoldable pub lay : List Function → (k : ℕ) → Code
+  lay [] k = []
+  lay (f ∷ rest) k = function_code f (starts (suc k)) ++ lay rest (suc k)
+
+  -- Whether they start where `starts` says
+  unfoldable pub are_laid : List Function → (k : ℕ) → Bool
+  are_laid [] k = true
+  are_laid (f ∷ rest) k =
+      eqb (starts k + length (function_code f (starts (suc k)))) (starts (suc k))
+      && (function_compiles f (starts (suc k)) && are_laid rest (suc k))
+
+-- Of the first `k`
+unfoldable pub sum_of : List ℕ → (k : ℕ) → ℕ
+sum_of _ zero = 0
+sum_of [] (suc k) = 0
+sum_of (n ∷ rest) (suc k) = n + sum_of rest k
+
+-- Where a function starts doesn't change how long the code is that calls it. So sizes are found first,
+-- with all of them at 0.
+unfoldable pub sizes : Places → List Function → List ℕ
+sizes places functions =
+    map (λ f. length (function_code places (λ _. 0) (length functions) f 0)) functions
+
+unfoldable pub start_of : Places → List Function → (k : ℕ) → ℕ
+start_of places functions = sum_of (sizes places functions)

@@ -11,7 +11,8 @@ from Arm64.Proofs.Run use CodeAt, jumped, step_code, wordAt, wordAt_next, wrote
 from Arm64.State use Addr, Perm, Reg, Regs, put
 from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌<◌, ◌^◌, ◌≤◌
 from RattleArm64.Assembly use words
-from RattleArm64.Code use Code, frame_register, image_register, thread_register
+from RattleArm64.Code use
+    Code, frame_register, image_register, link_register, stack_register, thread_register
 from RattleArm64.Proofs.Memory use Has
 from RattleMiniProof.Machine.Meaning use Frame, Rights
 from RattleMiniProof.Machine.Scene use Fits
@@ -91,6 +92,9 @@ pub record Setting : Type 0 where
       → (a < 2 ^ 56)
         × ((perm (a # 64)).write ≡ true)
         × ((a < toNat entry) ⊎ (toNat entry + 4 * length code ≤ a))
+  pub stack : ℕ  -- SP
+  pub kept : ℕ → ℕ  -- X19 to X28
+  pub link : Option ℕ  -- X30, where it is known
 
 word_of :
     (code : Code) (i : ℕ) (x : Instr) → get? code i ≡ some x → get? (words code) i ≡ some (encode x)
@@ -112,8 +116,21 @@ mod _ (at : Setting) where
     pub loaded : CodeAt s.mem at.entry (words at.code)
     pub perms : s.mem.perm ≡ at.perm
     pub has : Has s.mem bytes
+    pub stack : register s stack_register ≡ at.stack
+    pub others : (q : ℕ) → 18 < q → q < 29 → register s q ≡ at.kept q
+    pub link : (n : ℕ) → at.link ≡ some n → register s link_register ≡ n
+
+  -- The same, but for the registers
+  pub record Bare (i : ℕ) (bytes : ℕ → ℕ) (s : Machine) : Type 0 where
+    pub place : s.regs.pc ≡ wordAt at.entry i
+    pub loaded : CodeAt s.mem at.entry (words at.code)
+    pub perms : s.mem.perm ≡ at.perm
+    pub has : Has s.mem bytes
 
   mod _ {i : ℕ} {bytes : ℕ → ℕ} {s : Machine} where
+    pub bare : Stands i bytes s → Bare i bytes s
+    bare it = record { place = it.place; loaded = it.loaded; perms = it.perms; has = it.has }
+
     pub stands_at : {k : ℕ} → k ≡ i → Stands i bytes s → Stands k bytes s
     stands_at same it = record {
       place = it.place ∙ ap (wordAt at.entry) (sym same);
@@ -123,7 +140,15 @@ mod _ (at : Setting) where
       loaded = it.loaded;
       perms = it.perms;
       has = it.has;
+      stack = it.stack;
+      others = it.others;
+      link = it.link;
     }
+
+    pub step_bare : {x : Instr} → Bare i bytes s → get? at.code i ≡ some x → step s ≡ run s x
+    step_bare {x = x} it found =
+        step_code s at.entry (words at.code) i (encode x) x it.loaded it.place
+          (word_of at.code i x found) (at.decodes i x found)
 
     pub take : {P : Machine → Type 0} {t : Machine} {x : Instr}
         → Stands i bytes s
@@ -131,12 +156,7 @@ mod _ (at : Setting) where
         → run s x ≡ Result.ok t
         → ((v : BitVec 64) → Goes P (withX18 t v))
         → Goes P s
-    take {x = x} it found runs rest =
-        Goes.next
-          (step_code s at.entry (words at.code) i (encode x) x it.loaded it.place
-              (word_of at.code i x found) (at.decodes i x found)
-            ∙ runs)
-          rest
+    take it found runs rest = Goes.next (step_bare (bare it) found ∙ runs) rest
 
 -- ---- Registers
 
@@ -163,14 +183,14 @@ abbrev pub Same : (r : ℕ) (s t : Machine) → Type 0
 Same r s t = (q : ℕ) → q < 17 → q ≢ r → register t q ≡ register s q
 
 mod _ (s : Machine) (v u : BitVec 64) where
-  wrote_it : (r : ℕ) → r < 17 → register (withX18 (wrote s (r # 5) v) u) r ≡ toNat v
+  pub wrote_it : (r : ℕ) → r < 32 → r ≢ 18 → register (withX18 (wrote s (r # 5) v) u) r ≡ toNat v
   unfolding withX18 wrote
-  wrote_it r small = ap toNat (
-      put_differs (put s.regs.x (r # 5) v) (18 # 5) (r # 5) u (differs r 18 omega omega omega)
+  wrote_it r small free = ap toNat (
+      put_differs (put s.regs.x (r # 5) v) (18 # 5) (r # 5) u (differs r 18 omega omega free)
       ∙ put_same s.regs.x (r # 5) v)
 
-  wrote_other : (r q : ℕ)
-      → r < 17
+  pub wrote_other : (r q : ℕ)
+      → r < 32
       → q < 32
       → q ≢ r
       → q ≢ 18
@@ -191,18 +211,19 @@ mod _ (at : Setting) {i : ℕ} {bytes : ℕ → ℕ} {s : Machine} where
   pub stands_on : (k : ℕ) (r : Regs)
       → Stands at i bytes s
       → r.pc ≡ wordAt at.entry k
-      → toNat (r.x (frame_register # 5)) ≡ register s frame_register
-      → toNat (r.x (thread_register # 5)) ≡ register s thread_register
-      → toNat (r.x (image_register # 5)) ≡ register s image_register
+      → ((q : ℕ) → 18 < q → q < 32 → toNat (r.x (q # 5)) ≡ register s q)
       → Stands at k bytes (record { regs = r; mem = s.mem })
-  stands_on k r it place pointer thread image = record {
+  stands_on k r it place same = record {
     place = place;
-    pointer = pointer ∙ it.pointer;
-    thread = thread ∙ it.thread;
-    image = image ∙ it.image;
+    pointer = same frame_register omega omega ∙ it.pointer;
+    thread = same thread_register omega omega ∙ it.thread;
+    image = same image_register omega omega ∙ it.image;
     loaded = it.loaded;
     perms = it.perms;
     has = it.has;
+    stack = same stack_register omega omega ∙ it.stack;
+    others = λ q high low. same q high omega ∙ it.others q high low;
+    link = λ n is. same link_register omega omega ∙ it.link n is;
   }
 
   -- An instruction that writes one register
@@ -218,10 +239,34 @@ mod _ (at : Setting) {i : ℕ} {bytes : ℕ → ℕ} {s : Machine} where
       let t = withX18 (wrote s (r # 5) v) u in
       rest t
         (stands_on (suc i) t.regs it (wordAt_next at.entry i s.regs.pc it.place)
-          (wrote_other s v u r frame_register small omega omega omega)
-          (wrote_other s v u r thread_register small omega omega omega)
-          (wrote_other s v u r image_register small omega omega omega))
-        (wrote_it s v u r small) λ q small' other. wrote_other s v u r q small omega other omega
+          λ q high low. wrote_other s v u r q omega low omega omega)
+        (wrote_it s v u r omega omega)
+        λ q small' other. wrote_other s v u r q omega omega other omega
+
+  -- The same, for any register but X18
+  pub put_any : {P : Machine → Type 0} {x : Instr} {v : BitVec 64} (r : ℕ)
+      → r < 32
+      → r ≢ 18
+      → Bare at i bytes s
+      → get? at.code i ≡ some x
+      → run s x ≡ Result.ok (wrote s (r # 5) v)
+      → ((t : Machine)
+          → Bare at (suc i) bytes t
+          → register t r ≡ toNat v
+          → ((q : ℕ) → q < 32 → q ≢ r → q ≢ 18 → register t q ≡ register s q)
+          → Goes P t)
+      → Goes P s
+  unfolding withX18 wrote
+  put_any {v = v} r small free it found runs rest = Goes.next (step_bare at it found ∙ runs) λ u.
+      rest (withX18 (wrote s (r # 5) v) u)
+        (record {
+          place = wordAt_next at.entry i s.regs.pc it.place;
+          loaded = it.loaded;
+          perms = it.perms;
+          has = it.has;
+        })
+        (wrote_it s v u r small free)
+        λ q less other apart. wrote_other s v u r q small less other apart
 
   -- One that only goes elsewhere
   pub go_to : {P : Machine → Type 0} {x : Instr} {offset : BitVec 64} (k : ℕ)
@@ -237,7 +282,5 @@ mod _ (at : Setting) {i : ℕ} {bytes : ℕ → ℕ} {s : Machine} where
   unfolding withX18 jumped
   go_to {offset = offset} k it found runs there rest = take at it found runs λ u.
       let t = withX18 (jumped s offset) u in
-      rest t
-        (stands_on k t.regs it there (set_x18 s u u frame_register omega omega)
-          (set_x18 s u u thread_register omega omega) (set_x18 s u u image_register omega omega))
+      rest t (stands_on k t.regs it there λ q high low. set_x18 s u u q low omega)
         λ q small. set_x18 s u u q omega omega

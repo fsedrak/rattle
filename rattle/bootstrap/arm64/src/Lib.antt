@@ -2,5 +2,9 @@
 
 pub mod Assembly
 pub mod Code
+pub mod Evaluate
+pub mod Example
+pub mod Functions
+pub mod Meaning
 pub mod Proofs
 pub mod Theorem

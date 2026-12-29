@@ -8,9 +8,7 @@ from Arm64.MacOS.Process use withX18
 from Arm64.Machine use Machine, Result, run
 from Arm64.Proofs.Run use run_add, wordAt_next, wrote
 from Prim.Native.Nat use suc, ℕ, ◌<◌
-from RattleArm64.Code use
-    binary_code, compare_code, frame_register, image_register, last_bit, scratch, thread_register,
-    unary_code, unless_code
+from RattleArm64.Code use binary_code, compare_code, last_bit, scratch, unary_code, unless_code
 from RattleArm64.Proofs.Counts use
     of_count_ones, of_leading_zeros, of_sign_extend, of_trailing_zeros, of_zero_extend
 from RattleArm64.Proofs.Instructions use
@@ -45,7 +43,7 @@ abbrev pub Then :
 Then P at k bytes d result s =
     (t : Machine) → Stands at k bytes t → register t d ≡ result → Kept d s t → Goes P t
 
-pub not_none : (r : ℕ) → r < 17 → (r # 5 == 31 # 5) ≡ false
+pub not_none : (r : ℕ) → r < 31 → (r # 5 == 31 # 5) ≡ false
 not_none r small = differs r 31 omega omega omega
 
 mod _ {P : Machine → Type 0} (at : Setting) {i : ℕ} {bytes : ℕ → ℕ} {s : Machine} where
@@ -113,8 +111,7 @@ mod _ {P : Machine → Type 0} (at : Setting) {i : ℕ} {bytes : ℕ → ℕ} {s
           let t = withX18 (tested s x y) u in
           put_register at {i = suc i} {s = t} d omega
             (stands_on at (suc i) t.regs it (wordAt_next at.entry i s.regs.pc it.place)
-              (set_x18 s u u frame_register omega omega) (set_x18 s u u thread_register omega omega)
-              (set_x18 s u u image_register omega omega))
+              λ q high low. set_x18 s u u q low omega)
             (lies_head (lies_tail lies)) (run_cset t (condition # 4) (d # 5) (not_none d omega))
             λ w it' value same.
               rest w (stands_at at omega it') (value ∙ is)

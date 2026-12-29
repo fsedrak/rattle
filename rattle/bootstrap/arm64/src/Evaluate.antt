@@ -1,0 +1,209 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Runs a program by its meaning, for the test. `evaluates` proves that this gives what `Meaning` says.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Machine use stored
+from RattleArm64.Functions use
+    Function, Statement, after_registers, leave_on_stack, register_arguments, registered,
+    spilled_count
+from RattleArm64.Meaning use
+    Activation, Bytes, Runs, Wanted, World, entered, frame_at, given_by, leaving_block
+from RattleMiniProof.Machine.Meaning use after, value
+from X86.Init use addNat, ◌+◌
+from X86.Std.List use get?
+from native.Bool use eqb, leb
+from std.Bool use Bool, cond, false, true
+from std.Option use Option, none, some
+from std.Path use refl, subst, sym, ◌≡◌
+
+pub data Outcome : Type 0 where
+  onward : Bytes → Outcome
+  leaving : (depth : ℕ) → Bytes → Outcome
+  returning : (result : ℕ) → Bytes → Outcome
+  overflowed : Outcome  -- no room for a frame
+  unfinished : Outcome  -- not enough fuel, or something without a meaning
+
+unfoldable pub leaves : Outcome → Outcome
+leaves (Outcome.leaving zero bytes) = Outcome.onward bytes
+leaves (Outcome.leaving (suc depth) bytes) = Outcome.leaving depth bytes
+leaves other = other
+
+unfoldable pub and_then : Outcome → (Bytes → Outcome) → Outcome
+and_then (Outcome.onward bytes) next = next bytes
+and_then other _ = other
+
+-- After the body of a loop
+unfoldable pub again : Outcome → (Bytes → Outcome) → Outcome
+again (Outcome.onward bytes) next = next bytes
+again other _ = leaves other
+
+-- What a caller sees
+unfoldable pub comes_back : Outcome → (ℕ → Bytes → Bytes) → Outcome
+comes_back (Outcome.returning result bytes) keep = Outcome.onward (keep result bytes)
+comes_back Outcome.overflowed _ = Outcome.overflowed
+comes_back _ _ = Outcome.unfinished
+
+-- Every call returns to `link`, which a program can't see unless it reads outside of what it wrote.
+mod _ (world : World) (link : ℕ) where
+  unfoldable pub evaluate : (fuel : ℕ) → Activation → Statement → Bytes → Outcome
+  evaluate zero here a bytes = Outcome.unfinished
+  evaluate (suc fuel) here (Statement.run c) bytes =
+      Outcome.onward (after (frame_at world here.pointer) c bytes)
+  evaluate (suc fuel) here (Statement.then a b) bytes =
+      and_then (evaluate fuel here a bytes) (evaluate fuel here b)
+  evaluate (suc fuel) here (Statement.branch test a b) bytes =
+      cond (eqb (value (frame_at world here.pointer) bytes test) 0) (evaluate fuel here b bytes)
+        (evaluate fuel here a bytes)
+  evaluate (suc fuel) here (Statement.block a) bytes = leaves (evaluate fuel here a bytes)
+  evaluate (suc fuel) here (Statement.loop a) bytes =
+      again (evaluate fuel here a bytes) (evaluate fuel here (Statement.loop a))
+  evaluate (suc fuel) here (Statement.exit depth) bytes = Outcome.leaving depth bytes
+  evaluate (suc fuel) here (Statement.return a) bytes =
+      Outcome.returning (value (frame_at world here.pointer) bytes a) bytes
+  evaluate (suc fuel) here (Statement.call k arguments to) bytes =
+      let now =
+        after (frame_at world here.pointer)
+          (leave_on_stack here.size 0 (after_registers register_arguments arguments)) bytes in
+      let stack = here.pointer - here.size in
+      elim (get? world.functions k) [
+        | some f ↦
+            cond (leb (world.limit + f.size + 16) stack)
+              (comes_back
+                (evaluate fuel (record { pointer = stack - 16; size = f.size }) f.body
+                  (entered (stack - 16) here.pointer link (spilled_count f.parameters)
+                    (given_by world here.pointer now (registered register_arguments arguments))
+                    now))
+                λ result later.
+                  stored 8 (value (frame_at world here.pointer) later to) result later)
+              Outcome.overflowed
+        | none ↦ Outcome.unfinished
+      ]
+
+-- ---- It agrees with `Meaning`
+
+unfoldable pub Meets : Wanted → Outcome → Type 0
+Meets wanted (Outcome.onward bytes) = wanted.onward bytes
+Meets wanted (Outcome.leaving depth bytes) = wanted.leaving depth bytes
+Meets wanted (Outcome.returning result bytes) = wanted.returning result bytes
+Meets wanted Outcome.overflowed = Unit {0}
+Meets wanted Outcome.unfinished = Unit {0}
+
+then_meets : (wanted : Wanted) (between : Bytes → Type 0) (o : Outcome) (next : Bytes → Outcome)
+    → Meets (record wanted { onward = between }) o
+    → ((now : Bytes) → between now → Meets wanted (next now))
+    → Meets wanted (and_then o next)
+unfolding Meets and_then
+then_meets wanted between (Outcome.onward now) next it rest = rest now it
+then_meets wanted between (Outcome.leaving _ _) next it rest = it
+then_meets wanted between (Outcome.returning _ _) next it rest = it
+then_meets wanted between Outcome.overflowed next it rest = tt
+then_meets wanted between Outcome.unfinished next it rest = tt
+
+block_meets : (wanted : Wanted) (o : Outcome)
+    → Meets (record wanted { leaving = leaving_block wanted }) o
+    → Meets wanted (leaves o)
+unfolding Meets leaves leaving_block
+block_meets wanted (Outcome.onward now) it = it
+block_meets wanted (Outcome.leaving zero _) it = it
+block_meets wanted (Outcome.leaving (suc _) _) it = it
+block_meets wanted (Outcome.returning _ _) it = it
+block_meets wanted Outcome.overflowed it = tt
+block_meets wanted Outcome.unfinished it = tt
+
+loop_meets : (wanted : Wanted) (between : Bytes → Type 0) (o : Outcome) (next : Bytes → Outcome)
+    → Meets (record wanted { onward = between; leaving = leaving_block wanted }) o
+    → ((now : Bytes) → between now → Meets wanted (next now))
+    → Meets wanted (again o next)
+unfolding Meets again leaves leaving_block
+loop_meets wanted between (Outcome.onward now) next it rest = rest now it
+loop_meets wanted between (Outcome.leaving zero _) next it rest = it
+loop_meets wanted between (Outcome.leaving (suc _) _) next it rest = it
+loop_meets wanted between (Outcome.returning _ _) next it rest = it
+loop_meets wanted between Outcome.overflowed next it rest = tt
+loop_meets wanted between Outcome.unfinished next it rest = tt
+
+call_meets : (wanted inner : Wanted) (o : Outcome) (keep : ℕ → Bytes → Bytes)
+    → ((result : ℕ) (later : Bytes)
+        → inner.returning result later
+        → wanted.onward (keep result later))
+    → Meets inner o
+    → Meets wanted (comes_back o keep)
+unfolding Meets comes_back
+call_meets wanted inner (Outcome.onward _) keep done it = tt
+call_meets wanted inner (Outcome.leaving _ _) keep done it = tt
+call_meets wanted inner (Outcome.returning result later) keep done it = done result later it
+call_meets wanted inner Outcome.overflowed keep done it = tt
+call_meets wanted inner Outcome.unfinished keep done it = tt
+
+branch_meets : (wanted : Wanted) (n : ℕ) (a b : Outcome) (test : Bool)
+    → eqb n 0 ≡ test
+    → (¬ (n ≡ 0) → Meets wanted a)
+    → (n ≡ 0 → Meets wanted b)
+    → Meets wanted (cond test b a)
+branch_meets wanted n a b true is one other = other grind
+branch_meets wanted n a b false is one other = one λ zero_it. absurd (nonzero n is zero_it)
+  where
+    nonzero : (n : ℕ) → eqb n 0 ≡ false → n ≡ 0 → ⊥
+    nonzero n is e = grind
+
+room_meets : (wanted : Wanted) (n m : ℕ) (o : Outcome) (test : Bool)
+    → leb n m ≡ test
+    → (n ≤ m → Meets wanted o)
+    → Meets wanted (cond test o Outcome.overflowed)
+unfolding Meets
+room_meets wanted n m o true is it = it grind
+room_meets wanted n m o false is it = tt
+
+mod _ (world : World) (link : ℕ) (small : link < 2 ^ 64) where
+  pub evaluates : (fuel : ℕ) {here : Activation} {a : Statement} {bytes : Bytes} {wanted : Wanted}
+      → Runs world here a bytes wanted
+      → Meets wanted (evaluate world link fuel here a bytes)
+  unfolding evaluate Meets
+  evaluates zero _ = tt
+  evaluates (suc fuel) (Runs.run can done) = done
+  evaluates (suc fuel) {here = here} {wanted = wanted}
+        (Runs.then {a = a} {b = b} {bytes = bytes} between one two) =
+      then_meets wanted between (evaluate world link fuel here a bytes)
+        (evaluate world link fuel here b) (evaluates fuel one) λ now it. evaluates fuel (two now it)
+  evaluates (suc fuel) {here = here} {wanted = wanted}
+        (Runs.branch {test = test} {a = a} {b = b} {bytes = bytes} can one other) =
+      branch_meets wanted (value (frame_at world here.pointer) bytes test)
+        (evaluate world link fuel here a bytes) (evaluate world link fuel here b bytes) _ refl
+        (λ filled. evaluates fuel (one filled)) λ is_none. evaluates fuel (other is_none)
+  evaluates (suc fuel) {here = here} {wanted = wanted} (Runs.block {a = a} {bytes = bytes} inner) =
+      block_meets wanted (evaluate world link fuel here a bytes) (evaluates fuel inner)
+  evaluates (suc fuel) {here = here} {wanted = wanted}
+        (Runs.loop {a = a} {bytes = bytes} between inner next) =
+      loop_meets wanted between (evaluate world link fuel here a bytes)
+        (evaluate world link fuel here (Statement.loop a)) (evaluates fuel inner)
+        λ now it. evaluates fuel (next now it)
+  evaluates (suc fuel) (Runs.exit done) = done
+  evaluates (suc fuel) (Runs.return can done) = done
+  evaluates (suc fuel) {here = here} {wanted = wanted}
+        (Runs.call {k = k} {arguments = arguments} {to = to} {bytes = bytes} f found same now is
+          can_store can_pass body) =
+      let stack = here.pointer - here.size in
+      let result_of : Option Function → Bytes → Outcome = λ o now. elim o [
+        | some f ↦
+            cond (leb (world.limit + f.size + 16) stack)
+              (comes_back
+                (evaluate world link fuel (record { pointer = stack - 16; size = f.size }) f.body
+                  (entered (stack - 16) here.pointer link (spilled_count f.parameters)
+                    (given_by world here.pointer now (registered register_arguments arguments))
+                    now))
+                λ result later.
+                  stored 8 (value (frame_at world here.pointer) later to) result later)
+              Outcome.overflowed
+        | none ↦ Outcome.unfinished
+      ] in
+      subst
+        (λ o. Meets wanted (
+          result_of o (
+            after (frame_at world here.pointer)
+              (leave_on_stack here.size 0 (after_registers register_arguments arguments)) bytes)))
+        (sym found)
+        (subst (λ m. Meets wanted (result_of (some f) m)) is
+          (room_meets wanted (world.limit + f.size + 16) stack _ _ refl λ room.
+            call_meets wanted _ _ _ (λ result later wants. wants.1.2)
+              (evaluates fuel (body room link small))))

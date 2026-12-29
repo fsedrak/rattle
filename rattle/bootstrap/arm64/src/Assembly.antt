@@ -6,14 +6,17 @@ from Arm64.Decode use decode
 from Arm64.Encode use encode
 from Arm64.Instr use Instr
 from Arm64.Instr.Instr use
-    addSubImm, addSubReg, binary, bitfield, branch, compareBranch, condSelect, logicReg, memImm12,
-    moveWide, multiply, unary
+    addSubImm, addSubReg, binary, bitfield, branch, branchReg, brk, compareBranch, condSelect,
+    logicReg, memImm12, moveWide, multiply, unary
 from RattleArm64.Code use Code, command_code, command_compiles
+from RattleArm64.Functions use Function, are_laid, far, lay, start_of
 from RattleMini.Item use Places
 from RattleMini.Words use Command
 from X86.Init use BitVec, eqBits, ◌==◌
 from X86.Proofs.Basics use eq_of_beq
 use X86.Std.List
+from X86.Std.List use length
+from native.Bool use ltb
 from std.Bool use Bool, false, false≢true, true, ◌&&◌
 from std.List use List, map
 from std.Option use Option, none, some
@@ -28,6 +31,8 @@ same (addSubImm a b c d e f g) (addSubImm a' b' c' d' e' f' g') =
 same (bitfield a b c d e f) (bitfield a' b' c' d' e' f') =
     a == a' && (b == b' && (c == c' && (d == d' && (e == e' && f == f'))))
 same (branch a b) (branch a' b') = a == a' && b == b'
+same (branchReg a b) (branchReg a' b') = a == a' && b == b'
+same (brk a) (brk a') = a == a'
 same (compareBranch a b c d) (compareBranch a' b' c' d') =
     a == a' && (b == b' && (c == c' && d == d'))
 same (condSelect a b c d e f g) (condSelect a' b' c' d' e' f' g') =
@@ -58,6 +63,18 @@ compile places command =
       | true ↦ some (words (command_code places command))
       | false ↦ none
     ]
+
+-- The code of a program, whose functions start one after the other. `start_of` says where each one does.
+unfoldable pub compile_program : Places → List Function → Option (List (BitVec 32))
+compile_program places functions =
+    let starts = start_of places functions in
+    let count = length functions in
+    let code = lay places starts count functions 0 in
+    elim (are_laid places starts count functions 0
+      && (ltb (length code) far && List.all code survives)) [
+        | true ↦ some (words code)
+        | false ↦ none
+      ]
 
 pub both : {a b : Bool} → (a && b) ≡ true → (a ≡ true) × (b ≡ true)
 both h = grind
@@ -102,6 +119,11 @@ same_is_equal (bitfield _ _ _ _ _ _) _ h = absurd (false≢true h)
 same_is_equal (branch a b) (branch a' b') h0 =
     let h1 = both h0 in λ j. branch (eq_of_beq a a' h1.0 j) (eq_of_beq b b' h1.1 j)
 same_is_equal (branch _ _) _ h = absurd (false≢true h)
+same_is_equal (branchReg a b) (branchReg a' b') h0 =
+    let h1 = both h0 in λ j. branchReg (eq_of_beq a a' h1.0 j) (eq_of_beq b b' h1.1 j)
+same_is_equal (branchReg _ _) _ h = absurd (false≢true h)
+same_is_equal (brk a) (brk a') h = λ j. brk (eq_of_beq a a' h j)
+same_is_equal (brk _) _ h = absurd (false≢true h)
 same_is_equal (compareBranch a b c d) (compareBranch a' b' c' d') h0 =
     let h1 = both h0 in
     let h2 = both h1.1 in
