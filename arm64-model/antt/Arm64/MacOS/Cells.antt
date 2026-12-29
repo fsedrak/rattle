@@ -1,0 +1,618 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- Steps by which threads meet: ordered instructions on cells, waits and wakes, and the start of a thread.
+-- What they find depends on the other threads, so these speak of all of memory, not only of a view.
+from Arm64.Decode use decode
+from Arm64.MacOS.Calls use callOf, calls, fill
+from Arm64.MacOS.MachO use guard
+from Arm64.MacOS.Own use put_else, put_same
+use Arm64.MacOS.Process as Process
+from Arm64.MacOS.Process use Choice, Event, Status, plainChoice, returned, usable, withX18
+from Arm64.MacOS.Safe use append_nil
+from Arm64.MacOS.Share use Fair, Here, InCell, Logs, Onward, Sharing, Step
+from Arm64.MacOS.Threads use
+    Threads, Turn, Use, accesses, answer, asksStart, call, callAccesses, forgetCall, going, isCall,
+    made, messageCall, next, ofCall, ofInstr, replyCall, shared, start, startBytes, startState,
+    startsWell, taskCall, waitCall, wakeCall, withRegs
+from Arm64.MacOS.Views use Allowed, Sees, Within, allows_each, on, within_fill
+from Arm64.Machine use Machine, Result, Stop, step
+from Arm64.Prog use Exit
+from Arm64.State use Addr, Memory, Regs, allows, put, read
+from Prim.Native.Nat use ◌≤◌
+use X86.Base.Bits
+from X86.Init use
+    BitVec, Bool, List, Nat, Option, [], addNat, eqBits, eqNat, false, inl, inr, none, refl, some,
+    suc, true, if◌then◌else◌, ◌#◌, ◌&&◌, ◌++◌, ◌==◌, ◌||◌, ◌∈◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌⊎◌
+from X86.Proofs.Basics use and_left, and_right, eq_of_beq
+use X86.Std.BitVec
+use X86.Std.List
+use X86.Std.Nat
+use X86.Std.Option
+from std.Option use none-ne-some, some-injective
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- `next` for a thread of a process that runs
+next_is : (p : Threads) (t : Turn) (r : Regs)
+    → p.status ≡ Status.running
+    → p.regs t.thread ≡ some r
+    → next p t ≡ going p t (some r)
+unfolding next
+next_is p t r running mine =
+    λ j. elim (running j) [ Status.running ↦ going p t (mine j) | _ ↦ none ]
+
+-- A log to which nothing is added
+same_logs :
+    (logs : Logs) (me : Nat) (log : List Event) → logs me ≡ log → put logs me (log ++ []) ≡ logs
+unfolding put
+same_logs logs me log is = λ i j. at j i
+  where
+    at : (j : Nat) → put logs me (log ++ []) j ≡ logs j
+    at j = go (j == me) refl
+      where
+        go : (b : Bool) → (j == me) ≡ b → (if b then log ++ [] else logs j) ≡ logs j
+        go true e = append_nil log ∙ sym is ∙ ap logs (sym (eq_of_beq j me e))
+        go false e = refl
+
+-- The calls for threads that only answer
+pub data Answers : Type 0 where
+  task : Answers
+  reply : Answers
+  forget : Answers
+  wait : Answers
+  wake : Answers
+
+unfoldable pub number : Answers → BitVec 64
+number Answers.task = taskCall
+number Answers.reply = replyCall
+number Answers.forget = forgetCall
+number Answers.wait = waitCall
+number Answers.wake = wakeCall
+
+-- What it answers, if macOS chooses `x0`
+unfoldable pub answers : Answers → (self : BitVec 32) (x0 : BitVec 64) → BitVec 64
+answers Answers.task self x0 = Bits.zext 64 self
+answers _ self x0 = x0
+
+-- What it uses, if the word is `it`
+unfoldable waits : Answers → Use → List Use
+waits Answers.wait it = [ it ]
+waits _ it = []
+
+call_answers : (p : Threads) (t : Turn) (s : Machine) (kind : Answers)
+    → s.regs.x (16 # 5) ≡ number kind
+    → call p t s ≡ some (answer p t s (answers kind p.task t.choice.answer))
+unfolding call number answers BitVec.toNat BitVec.ofNat
+call_answers p t s kind is = ap at is ∙ go kind
+  where
+    at : BitVec 64 → Option Threads
+    at x =
+        if x == taskCall then some (answer p t s (Bits.zext 64 p.task))
+        else if (x == replyCall || x == forgetCall) || (x == waitCall || x == wakeCall)
+        then some (answer p t s t.choice.answer)
+        else if x == messageCall then start p t s
+        else none
+
+    go : (kind : Answers)
+        → at (number kind) ≡ some (answer p t s (answers kind p.task t.choice.answer))
+    go Answers.task = refl
+    go Answers.reply = refl
+    go Answers.forget = refl
+    go Answers.wait = refl
+    go Answers.wake = refl
+
+mod _ (S : Sharing) (post : Status → List Event → Type 0)
+    (Go : Nat → List Event → Regs → Memory → Type 0) where
+  -- What the thread has after a step with memory `m`, of which it logs `did`
+  pub record Then (me : Nat) (log : List Event) (count : Nat) (logs : Logs) (trace : List Event)
+      (m : Memory) (r : Regs) : Type 0 where
+    pub did : List Event
+    pub view : Memory
+    pub sees : Sees view m
+    pub perms : view.perm ≡ S.perm me (log ++ did)
+    pub fine : S.Fine count (put logs me (log ++ did)) trace m
+    pub good : Go me (log ++ did) r view
+
+  -- What the step may change
+  pub record Changes (v m m' : Memory) : Type 0 where
+    pub perms : m'.perm ≡ m.perm
+    pub bytes : (a : Addr) → (v.perm a).write ≡ false → (m'.byte a ≡ m.byte a) ⊎ InCell S a
+
+  -- ## Any instruction
+
+  pub shared_step :
+      (me : Nat) (log : List Event) (r : Regs) (v : Memory) (p : Threads) (logs : Logs)
+      (trace : List Event) (s : Machine)
+      → Here S post me log r v p logs trace
+      → step (on r p.mem) ≡ Result.ok s
+      → ((it : Use) → it ∈ ofInstr (on r p.mem) (decode (read p.mem r.pc 4)) → Fair S post v it)
+      → Changes v p.mem s.mem
+      → ((x18 : BitVec 64) → Then me log p.count logs trace s.mem (withX18 s x18).regs)
+      → Step S post Go me log r v p logs trace
+  unfolding accesses isCall shared withRegs withX18 going Process.step Process.continue
+  shared_step me log r v p logs trace s here is fair changes after = record {
+    uses = λ it there. fair it (
+        subst
+          (λ o. it ∈ (
+            if isCall o
+            then callAccesses (on r p.mem)
+            else ofInstr (on r p.mem) (decode (read p.mem r.pc 4))))
+          is there);
+    can = (record { thread = me; choice = plainChoice; failed = false; v = λ _. 0 # 128 }, refl,
+        ap Option.isSome (goes_to _ here.mine));
+    leads = λ t e q same goes.
+        subst Result (some-injective _ _ (sym (goes_to t (ap p.regs same ∙ here.mine)) ∙ goes))
+          (inl (onward t same));
+  }
+    where
+      Result : List Event × Threads → Type 0
+      Result x =
+          Onward S post Go me log v p x.1 logs trace x.0
+          ⊎ ((x.1.status ≢ Status.running) × post x.1.status (trace ++ x.0))
+
+      then_ : Turn → Threads
+      then_ t =
+          (shared p t.thread
+            ([], record { machine = withX18 s t.choice.x18; status = Status.running })).1
+
+      goes_to : (t : Turn) → p.regs t.thread ≡ some r → next p t ≡ some ([], then_ t)
+      goes_to t mine =
+          next_is p t r here.running mine
+          ∙ ap
+              (λ o. elim (if isCall o then call p t (on r p.mem) else none) [
+                | some q ↦ some ([], q)
+                | none ↦ Option.map (shared p t.thread) (Process.continue (on r p.mem) t.choice o)
+              ])
+              is
+
+      onward : (t : Turn) → t.thread ≡ me → Onward S post Go me log v p (then_ t) logs trace []
+      onward t same =
+          let it = after t.choice.x18 in
+          record {
+            did = it.did;
+            regs = (withX18 s t.choice.x18).regs;
+            view = it.view;
+            running = refl;
+            mine =
+                ap (λ i. put p.regs i (some (withX18 s t.choice.x18).regs) me) same
+                ∙ put_same p.regs me (some (withX18 s t.choice.x18).regs);
+            sees = it.sees;
+            perms = it.perms;
+            fine =
+                subst (λ l. S.Fine p.count (put logs me (log ++ it.did)) l s.mem)
+                  (sym (append_nil trace)) it.fine;
+            good = it.good;
+            same = changes.perms;
+            bytes = changes.bytes;
+            threads = inl (record {
+              count = refl;
+              others = λ j not.
+                  ap (λ i. put p.regs i (some (withX18 s t.choice.x18).regs) j) same
+                  ∙ put_else p.regs me j (some (withX18 s t.choice.x18).regs) not;
+            });
+          }
+
+  -- ## Calls that only answer
+
+  pub answer_step :
+      (me : Nat) (log : List Event) (r : Regs) (v : Memory) (p : Threads) (logs : Logs)
+      (trace : List Event) (kind : Answers)
+      → Here S post me log r v p logs trace
+      → step (on r p.mem) ≡ Result.error (Stop.exit (Exit.svc (0x80 # 16)))
+      → r.x (16 # 5) ≡ number kind
+      → (kind ≡ Answers.wait → S.Cell (r.x (1 # 5)) 4)
+      → ((c : Choice) (x0 : BitVec 64) (failed : Bool)
+          → Go me log (returned (on r p.mem) c (answers kind p.task x0) failed).regs v)
+      → Step S post Go me log r v p logs trace
+  unfolding accesses isCall going withRegs answer returned callAccesses ofCall callOf calls
+      BitVec.toNat BitVec.ofNat waits number
+  answer_step me log r v p logs trace kind here is is_number cell after = record {
+    uses = λ it there. uses_of kind cell it (
+        subst (λ l. it ∈ l)
+          (ap
+              (λ o.
+                if isCall o
+                then callAccesses (on r p.mem)
+                else ofInstr (on r p.mem) (decode (read p.mem r.pc 4)))
+              is
+            ∙ uses_are kind is_number)
+          there);
+    can = (record { thread = me; choice = plainChoice; failed = false; v = λ _. 0 # 128 }, refl,
+        ap Option.isSome (goes_to _ here.mine));
+    leads = λ t e q same goes.
+        subst Result (some-injective _ _ (sym (goes_to t (ap p.regs same ∙ here.mine)) ∙ goes))
+          (inl (onward t same));
+  }
+    where
+      Result : List Event × Threads → Type 0
+      Result x =
+          Onward S post Go me log v p x.1 logs trace x.0
+          ⊎ ((x.1.status ≢ Status.running) × post x.1.status (trace ++ x.0))
+
+      cell_use : Use
+      cell_use = record { address = r.x (1 # 5); bytes = 4; writes = false; ordered = true }
+
+      uses_are : (kind : Answers)
+          → r.x (16 # 5) ≡ number kind
+          → callAccesses (on r p.mem) ≡ waits kind cell_use
+      uses_are kind is = ap at is ∙ go kind
+        where
+          at : BitVec 64 → List Use
+          at x =
+              if x == 4 # 64
+              then [
+                record {
+                  address = r.x (1 # 5);
+                  bytes = BitVec.toNat (r.x (2 # 5));
+                  writes = false;
+                  ordered = false;
+                },
+              ]
+              else if x == waitCall then [ cell_use ]
+              else if x == messageCall
+              then [
+                record {
+                  address = r.x (0 # 5);
+                  bytes = BitVec.toNat (Bits.zext 32 (r.x (6 # 5)));
+                  writes = true;
+                  ordered = false;
+                },
+              ]
+              else ofCall (on r p.mem) (callOf (BitVec.toNat x))
+
+          go : (kind : Answers) → at (number kind) ≡ waits kind cell_use
+          go Answers.task = refl
+          go Answers.reply = refl
+          go Answers.forget = refl
+          go Answers.wait = refl
+          go Answers.wake = refl
+
+      goes_to : (t : Turn)
+          → p.regs t.thread ≡ some r
+          → next p t ≡ some ([], answer p t (on r p.mem) (answers kind p.task t.choice.answer))
+      goes_to t mine =
+          next_is p t r here.running mine
+          ∙ ap
+              (λ o. elim (if isCall o then call p t (on r p.mem) else none) [
+                | some q ↦ some ([], q)
+                | none ↦ Option.map (shared p t.thread) (
+                    Process.step (record { machine = on r p.mem; status = Status.running })
+                      t.choice)
+              ])
+              is
+          ∙ ap
+              (λ o. elim o [
+                | some q ↦ some ([], q)
+                | none ↦ Option.map (shared p t.thread) (
+                    Process.step (record { machine = on r p.mem; status = Status.running })
+                      t.choice)
+              ])
+              (call_answers p t (on r p.mem) kind is_number)
+
+      uses_of : (kind : Answers)
+          → (kind ≡ Answers.wait → S.Cell (r.x (1 # 5)) 4)
+          → (it : Use) → it ∈ waits kind cell_use
+          → Fair S post v it
+      uses_of Answers.wait is_cell it ◌∈◌.head = inr (is_cell refl, refl)
+      uses_of Answers.wait is_cell it (◌∈◌.tail there) = elim there [ ]
+      uses_of Answers.task is_cell it there = elim there [ ]
+      uses_of Answers.reply is_cell it there = elim there [ ]
+      uses_of Answers.forget is_cell it there = elim there [ ]
+      uses_of Answers.wake is_cell it there = elim there [ ]
+
+      after_regs : Turn → Regs
+      after_regs t =
+          (returned (on r p.mem) t.choice (answers kind p.task t.choice.answer) t.failed).regs
+
+      onward : (t : Turn)
+          → t.thread ≡ me
+          → Onward S post Go me log v p
+              (answer p t (on r p.mem) (answers kind p.task t.choice.answer))
+              logs trace []
+      onward t same = record {
+        did = [];
+        regs = (returned (on r p.mem) t.choice (answers kind p.task t.choice.answer) t.failed).regs;
+        view = v;
+        running = here.running;
+        mine =
+            ap (λ i. put p.regs i (some (after_regs t)) me) same
+            ∙ put_same p.regs me (some (after_regs t));
+        sees = here.sees;
+        perms = here.perms ∙ ap (S.perm me) (sym (append_nil log));
+        fine =
+            subst (λ (x : Logs × List Event). S.Fine p.count x.0 x.1 p.mem)
+              (λ j. (sym (same_logs logs me log here.is_log) j, sym (append_nil trace) j))
+              here.fine;
+        good =
+            subst (λ l. Go me l _ v) (sym (append_nil log))
+              (after t.choice t.choice.answer t.failed);
+        same = refl;
+        bytes = λ _ _. inl refl;
+        threads = inl (record {
+          count = refl;
+          others = λ j not.
+              ap (λ i. put p.regs i (some (after_regs t)) j) same
+              ∙ put_else p.regs me j (some (after_regs t)) not;
+        });
+      }
+
+  -- ## The start of a thread
+
+  -- What the message asks for, and whether macOS may use its bytes
+  pub record Asks (me : Nat) (r : Regs) (v : Memory) (p : Threads) : Type 0 where
+    pub number : r.x (16 # 5) ≡ messageCall
+    pub asks : asksStart p.task (on r p.mem) ≡ true
+    pub plain : (Bits.slice (r.x (6 # 5)) 32 32 == 0 # 32) ≡ true
+    pub starts : startsWell p.mem (r.x (0 # 5)) ≡ true
+    pub reads : usable p.mem (λ p. p.read) (r.x (0 # 5)) startBytes ≡ true
+    pub writes :
+        usable p.mem (λ p. p.write) (r.x (0 # 5)) (BitVec.toNat (Bits.zext 32 (r.x (6 # 5)))) ≡ true
+    pub room : startBytes ≤ BitVec.toNat (Bits.zext 32 (r.x (6 # 5)))
+    pub own :
+        allows v (λ p. p.write) (r.x (0 # 5)) (BitVec.toNat (Bits.zext 32 (r.x (6 # 5)))) ≡ true
+
+  -- What a new thread finds
+  pub record Child (count : Nat) (m : Memory) (r : Regs) : Type 0 where
+    pub view : Memory
+    pub sees : Sees view m
+    pub perms : view.perm ≡ S.perm count []
+    pub good : Go count [] r view
+
+  pub start_step :
+      (me : Nat) (log : List Event) (r : Regs) (v : Memory) (p : Threads) (logs : Logs)
+      (trace : List Event)
+      → Here S post me log r v p logs trace
+      → step (on r p.mem) ≡ Result.error (Stop.exit (Exit.svc (0x80 # 16)))
+      → Asks me r v p
+      → ((t : Turn)
+          → 4 ≤ List.length t.choice.got
+          → List.length t.choice.got ≤ BitVec.toNat (Bits.zext 32 (r.x (6 # 5)))
+          → let m : Memory = fill p.mem (r.x (0 # 5)) t.choice.got in
+            let next : Regs = (returned (on r p.mem) t.choice t.choice.answer t.failed).regs in
+            (made m (r.x (0 # 5)) t.choice.answer ≡ false → Then me log p.count logs trace m next)
+            × (made m (r.x (0 # 5)) t.choice.answer ≡ true
+                → Then me log (suc p.count) logs trace m next
+                  × Child p.count m (startState p.mem (r.x (0 # 5)) t.v t.choice.x1)))
+      → Step S post Go me log r v p logs trace
+  unfolding accesses isCall going call start guard callAccesses withRegs answer returned startsWell
+      made fill Process.step Process.continue Process.call callOf calls ofCall Allowed BitVec.toNat
+      BitVec.ofNat
+  start_step me log r v p logs trace here is asks after = record {
+    uses = λ it there. uses_of it (
+        subst (λ l. it ∈ l)
+          (ap
+              (λ o.
+                if isCall o
+                then callAccesses (on r p.mem)
+                else ofInstr (on r p.mem) (decode (read p.mem r.pc 4)))
+              is
+            ∙ ap uses_at asks.number)
+          there);
+    can = (first, refl,
+        ap Option.isSome (goes_to first here.mine)
+          ∙ some_guard (fits_in first) _ (first_fits asks.room));
+    leads = λ t e q same goes.
+        let (fit, last) =
+          guard_some (fits_in t) _ _ (sym (goes_to t (ap p.regs same ∙ here.mine)) ∙ goes) in
+        subst Result (some-injective _ _ last) (
+          turn t same (Nat.le_of_ble _ _ (and_right _ _ fit)) (
+            after t (Nat.le_of_ble _ _ (and_left _ _ fit))
+              (Nat.le_of_ble _ _ (and_right _ _ fit))));
+  }
+    where
+      a : Addr
+      a = r.x (0 # 5)
+
+      room : Nat
+      room = BitVec.toNat (Bits.zext 32 (r.x (6 # 5)))
+
+      Result : List Event × Threads → Type 0
+      Result x =
+          Onward S post Go me log v p x.1 logs trace x.0
+          ⊎ ((x.1.status ≢ Status.running) × post x.1.status (trace ++ x.0))
+
+      -- Four bytes, of which macOS may leave any
+      first : Turn
+      first = record {
+        thread = me;
+        choice = record plainChoice { got = [ 0 # 8, 0 # 8, 0 # 8, 0 # 8 ] };
+        failed = false;
+        v = λ _. 0 # 128;
+      }
+
+      fits_in : Turn → Bool
+      fits_in t = Nat.ble 4 (List.length t.choice.got) && Nat.ble (List.length t.choice.got) room
+
+      first_fits : startBytes ≤ room → fits_in first ≡ true
+      first_fits h = Nat.ble_of_le 4 room (omega h)
+
+      some_guard :
+          {A : Type 0} (b : Bool) (x : A) → b ≡ true → Option.isSome (guard b (some x)) ≡ true
+      some_guard b x h = ap (λ b. Option.isSome (guard b (some x))) h
+
+      guard_some : {A : Type 0} (b : Bool) (o : Option A) (x : A)
+          → guard b o ≡ some x
+          → (b ≡ true) × (o ≡ some x)
+      guard_some true o x h = (refl, h)
+      guard_some false o x h = absurd (none-ne-some x h)
+
+      after_regs : Turn → Regs
+      after_regs t = (returned (on r p.mem) t.choice t.choice.answer t.failed).regs
+
+      after_mem : Turn → Memory
+      after_mem t = fill p.mem a t.choice.got
+
+      kept : Turn → Threads
+      kept t = record p { regs = put p.regs t.thread (some (after_regs t)); mem = after_mem t }
+
+      more : Turn → Threads
+      more t = record p {
+        regs =
+            put (put p.regs t.thread (some (after_regs t))) p.count
+              (some (startState p.mem a t.v t.choice.x1));
+        mem = after_mem t;
+        count = suc p.count;
+      }
+
+      then_ : Turn → List Event × Threads
+      then_ t = ([], if made (after_mem t) a t.choice.answer then more t else kept t)
+
+      choose : {A B : Type 0} (f : A → B) (b : Bool) (x y : A)
+          → f (if b then x else y) ≡ (if b then f x else f y)
+      choose f true x y = refl
+      choose f false x y = refl
+
+      goes_to :
+          (t : Turn) → p.regs t.thread ≡ some r → next p t ≡ guard (fits_in t) (some (then_ t))
+      goes_to t mine =
+          next_is p t r here.running mine
+          ∙ ap (λ o. rest (if isCall o then call p t (on r p.mem) else none)) is
+          ∙ ap (λ x. rest (at x)) asks.number
+          ∙ (λ j. rest (
+              guard
+                ((asks.asks j && (asks.plain j && asks.starts j))
+                  && ((asks.reads j && asks.writes j)
+                      && (Nat.ble_of_le startBytes room asks.room j && fits_in t)))
+                (some (if made (after_mem t) a t.choice.answer then more t else kept t))))
+          ∙ out (fits_in t)
+        where
+          rest : Option Threads → Option (List Event × Threads)
+          rest o = elim o [
+            | some q ↦ some ([], q)
+            | none ↦
+                Option.map (shared p t.thread)
+                  (Process.step (record { machine = on r p.mem; status = Status.running }) t.choice)
+          ]
+
+          at : BitVec 64 → Option Threads
+          at x =
+              if x == taskCall then some (answer p t (on r p.mem) (Bits.zext 64 p.task))
+              else if (x == replyCall || x == forgetCall) || (x == waitCall || x == wakeCall)
+              then some (answer p t (on r p.mem) t.choice.answer)
+              else if x == messageCall then start p t (on r p.mem)
+              else none
+
+          -- A call that isn't possible isn't one of `Process.antt` either.
+          nothing : rest none ≡ none
+          nothing =
+              ap (λ o. Option.map (shared p t.thread) (Process.continue (on r p.mem) t.choice o)) is
+              ∙ ap
+                  (λ x. Option.map (shared p t.thread) (
+                    if x == 1 # 64
+                    then some ([],
+                        record {
+                          machine = on r p.mem;
+                          status = Status.exited (Bits.zext 8 (r.x (0 # 5)));
+                        })
+                    else if x == 4 # 64 then Process.write (on r p.mem) t.choice
+                    else Option.bind (callOf (BitVec.toNat x)) (Process.ask (on r p.mem) t.choice)))
+                  asks.number
+
+          out : (b : Bool)
+              → rest
+                  (guard b (some (if made (after_mem t) a t.choice.answer then more t else kept t)))
+                ≡ guard b (some (then_ t))
+          out true = refl
+          out false = nothing
+
+      buffer : Use
+      buffer = record { address = a; bytes = room; writes = true; ordered = false }
+
+      uses_at : BitVec 64 → List Use
+      uses_at x =
+          if x == 4 # 64
+          then [
+            record {
+              address = r.x (1 # 5);
+              bytes = BitVec.toNat (r.x (2 # 5));
+              writes = false;
+              ordered = false;
+            },
+          ]
+          else if x == waitCall
+          then [ record { address = r.x (1 # 5); bytes = 4; writes = false; ordered = true } ]
+          else if x == messageCall then [ buffer ]
+          else ofCall (on r p.mem) (callOf (BitVec.toNat x))
+
+      uses_of : (it : Use) → it ∈ [ buffer ] → Fair S post v it
+      uses_of it ◌∈◌.head = inl (allows_each v (λ p. p.write) a room asks.own)
+      uses_of it (◌∈◌.tail there) = elim there [ ]
+
+      turn : (t : Turn)
+          → t.thread ≡ me
+          → List.length t.choice.got ≤ room
+          → ((made (after_mem t) a t.choice.answer ≡ false
+                → Then me log p.count logs trace (after_mem t) (after_regs t))
+              × (made (after_mem t) a t.choice.answer ≡ true
+                  → Then me log (suc p.count) logs trace (after_mem t) (after_regs t)
+                    × Child p.count (after_mem t) (startState p.mem a t.v t.choice.x1)))
+          → Result (then_ t)
+      turn t same less it = go (made (after_mem t) a t.choice.answer) refl
+        where
+          within : Within v p.mem (after_mem t)
+          within = within_fill v p.mem a room t.choice.got asks.own less
+
+          not_new : me ≢ p.count
+          not_new e = absurd (omega (here.inside, e))
+
+          go : (b : Bool)
+              → made (after_mem t) a t.choice.answer ≡ b
+              → Result ([], if b then more t else kept t)
+          go false e =
+              let now = it.0 e in
+              inl (record {
+                did = now.did;
+                regs = after_regs t;
+                view = now.view;
+                running = here.running;
+                mine =
+                    ap (λ i. put p.regs i (some (after_regs t)) me) same
+                    ∙ put_same p.regs me (some (after_regs t));
+                sees = now.sees;
+                perms = now.perms;
+                fine =
+                    subst (λ l. S.Fine p.count (put logs me (log ++ now.did)) l (after_mem t))
+                      (sym (append_nil trace)) now.fine;
+                good = now.good;
+                same = within.perms;
+                bytes = λ a not. inl (within.others a not);
+                threads = inl (record {
+                  count = refl;
+                  others = λ j not.
+                      ap (λ i. put p.regs i (some (after_regs t)) j) same
+                      ∙ put_else p.regs me j (some (after_regs t)) not;
+                });
+              })
+          go true e =
+              let (now, child) = it.1 e in
+              let new : Option Regs = some (startState p.mem a t.v t.choice.x1) in
+              let old = put p.regs t.thread (some (after_regs t)) in
+              inl (record {
+                did = now.did;
+                regs = after_regs t;
+                view = now.view;
+                running = here.running;
+                mine =
+                    put_else old p.count me new not_new
+                    ∙ ap (λ i. put p.regs i (some (after_regs t)) me) same
+                    ∙ put_same p.regs me (some (after_regs t));
+                sees = now.sees;
+                perms = now.perms;
+                fine =
+                    subst (λ l. S.Fine (suc p.count) (put logs me (log ++ now.did)) l (after_mem t))
+                      (sym (append_nil trace)) now.fine;
+                good = now.good;
+                same = within.perms;
+                bytes = λ a not. inl (within.others a not);
+                threads = inr (record {
+                  count = refl;
+                  others = λ j not other.
+                      put_else old p.count j new other
+                      ∙ ap (λ i. put p.regs i (some (after_regs t)) j) same
+                      ∙ put_else p.regs me j (some (after_regs t)) not;
+                  regs = startState p.mem a t.v t.choice.x1;
+                  view = child.view;
+                  is = put_same old p.count new;
+                  sees = child.sees;
+                  perms = child.perms;
+                  good = child.good;
+                });
+              })

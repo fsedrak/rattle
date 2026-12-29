@@ -11,7 +11,9 @@ use Arm64.MacOS.Process as Process
 from Arm64.MacOS.Process use
     Choice, Event, Process, Reply, Status, answered, argument, ask, bytesAt, continue, event,
     filled, fits, readable, replied, returned, sizeOf, taken, usable, withX18
-from Arm64.MacOS.Threads use Prog-accesses, Use, filledBy, ofCall, ofInstr, passed
+from Arm64.MacOS.Threads use
+    Prog-accesses, Use, accesses, callAccesses, filledBy, forgetCall, isCall, messageCall, ofCall,
+    ofInstr, passed, replyCall, taskCall, waitCall, wakeCall
 from Arm64.Machine use Machine, Prog-run, Result, Result-map, Stop, run, runWord, step
 from Arm64.Prog use Exit, Prog, Req
 from Arm64.Proofs.Memory use after, perm_write, plus_zero
@@ -21,7 +23,7 @@ use X86.Base.Bits
 from X86.Init use
     BitVec, Bool, List, Nat, Option, [], addBits, addNat, eqBits, eqNat, false, mulNat, none, refl,
     some, subBits, suc, true, zero, !◌, if◌then◌else◌, ◌!=◌, ◌#◌, ◌&&◌, ◌*◌, ◌+++◌, ◌++◌, ◌+◌, ◌-◌,
-    ◌==◌, ◌^◌, ◌∈◌, ◌∷◌, ◌≡◌
+    ◌==◌, ◌^◌, ◌||◌, ◌∈◌, ◌∷◌, ◌≡◌
 from X86.Proofs.Basics use and_left, and_right, by_cases, eq_of_beq, map_congr_left
 use X86.Std.BitVec
 use X86.Std.List
@@ -151,7 +153,7 @@ within_more v v' m m' m'' same one two = record {
 -- ## One instruction
 
 -- The view may do this.
-pub Allowed : Memory → Use → Type 0
+unfoldable pub Allowed : Memory → Use → Type 0
 Allowed v it =
     (k : Nat)
     → k < it.bytes
@@ -591,7 +593,7 @@ mod _ (r : Regs) (v m : Memory) (sees : Sees v m) where
 
 -- ### What macOS puts into memory
 
-put_back : (a b : Addr) → a + BitVec.toNat (b - a) # 64 ≡ b
+pub put_back : (a b : Addr) → a + BitVec.toNat (b - a) # 64 ≡ b
 unfolding BitVec.add BitVec.sub BitVec.ofNat BitVec.toNat
 put_back a b = BitVec.ext _ _ (omega (BitVec.toNat_lt a, BitVec.toNat_lt b))
 
@@ -812,6 +814,10 @@ found_all p q (x ∷ l) a e h = go (p x) e λ r. found_all p q l a r (and_right 
     go true e rest = ap q (sym (some-injective x a e)) ∙ and_left _ _ h
     go false e rest = rest e
 
+plain_call : (n : Nat) (kind : Call) → callOf n ≡ some kind → allPlain kind.fills ≡ true
+unfolding callOf
+plain_call n kind is = found_all _ (λ kind. allPlain kind.fills) calls kind is calls_plain
+
 mod _ (r : Regs) (v m : Memory) (sees : Sees v m) where
   same_call : (c : Choice) → Same v m (Process.call (on r v) c) (Process.call (on r m) c)
   unfolding Process.call callOf
@@ -931,3 +937,325 @@ mod _ (r : Regs) (v m : Memory) (sees : Sees v m) where
   unfolding readable ofCall
   call_allowed got kind flat may fit =
       append_allowed v _ _ (reads_allowed kind.reads may) (fills_allowed got kind.fills flat fit)
+
+-- ## Every choice
+
+-- Whether a call is one of `Process.antt`
+unfoldable pub ours : BitVec 64 → Bool
+ours x = x == 1 # 64 || (x == 4 # 64 || Option.isSome (callOf (BitVec.toNat x)))
+
+-- The calls for threads are none of them.
+pub thread_calls :
+    (ours taskCall ≡ false)
+    × (ours replyCall ≡ false)
+    × (ours forgetCall ≡ false)
+    × (ours waitCall ≡ false)
+    × (ours wakeCall ≡ false)
+    × (ours messageCall ≡ false)
+unfolding ours callOf calls BitVec.toNat BitVec.ofNat
+thread_calls = (refl, refl, refl, refl, refl, refl)
+
+pub not_ours : (x n : BitVec 64) → ours x ≡ true → ours n ≡ false → (x == n) ≡ false
+not_ours x n h other =
+    by_cases (x == n) (λ e. absurd (false≢true (sym other ∙ ap ours (sym (eq_of_beq x n e)) ∙ h)))
+      λ e. e
+
+if_some : {A : Type 0} (b : Bool) (o : Option A)
+    → Option.isSome (guard b o) ≡ true
+    → (b ≡ true) × (Option.isSome o ≡ true)
+unfolding guard
+if_some true o h = (refl, h)
+if_some false o h = absurd (false≢true h)
+
+some_if : {A : Type 0} (b : Bool) (o : Option A)
+    → b ≡ true
+    → Option.isSome o ≡ true
+    → Option.isSome (guard b o) ≡ true
+unfolding guard
+some_if b o is h = ap (λ b. Option.isSome (if b then o else none)) is ∙ h
+
+mod _ (r : Regs) (v m : Memory) (sees : Sees v m) where
+  -- If one choice is possible on the view, so is each that is possible on memory.
+  back_write : (c d : Choice)
+      → Option.isSome (Process.write (on r v) c) ≡ true
+      → Option.isSome (Process.write (on r m) d) ≡ true
+      → Option.isSome (Process.write (on r v) d) ≡ true
+  unfolding Process.write answered
+  back_write c d one two =
+      let (may, _) = if_some _ _ one in
+      let (_, rest) = if_some _ _ two in
+      let (fine, last) = if_some _ _ rest in
+      some_if _ _ may (some_if _ _ fine (end d.reply _ _ last))
+    where
+      end : (reply : Reply) (e e' : List Event)
+          → Option.isSome (answered (on r m) d e' reply) ≡ true
+          → Option.isSome (answered (on r v) d e reply) ≡ true
+      end Reply.done e e' h = refl
+      end (Reply.fails errno) e e' h = some_if _ _ (if_some _ _ h).0 refl
+      end Reply.kills e e' h = refl
+
+  back_ask : (c d : Choice) (kind : Call)
+      → allPlain kind.fills ≡ true
+      → Option.isSome (ask (on r v) c kind) ≡ true
+      → Option.isSome (ask (on r m) d kind) ≡ true
+      → Option.isSome (ask (on r v) d kind) ≡ true
+  unfolding ask replied
+  back_ask c d kind flat one two =
+      let (may, _) = if_some _ _ one in
+      let (may', last) = if_some _ _ two in
+      some_if _ _
+        (both _ _ (and_left _ _ may) (fit kind.fills flat (and_right _ _ may) (and_right _ _ may')))
+        (end d.reply last)
+    where
+      both : (a b : Bool) → a ≡ true → b ≡ true → (a && b) ≡ true
+      both a b ha hb = ap (◌&& b) ha ∙ hb
+
+      fit : (fills : Option Passed)
+          → allPlain fills ≡ true
+          → fits (on r v) c.got fills ≡ true
+          → fits (on r m) d.got fills ≡ true
+          → fits (on r v) d.got fills ≡ true
+      fit none flat h h' = unfold fits in h'
+      fit (some it) flat h h' =
+          unfold fits allPlain argument in
+          both _ _ (and_left _ _ h)
+            (ap (Nat.ble (List.length d.got)) (size_same r v m sees it flat) ∙ and_right _ _ h')
+
+      end : (reply : Reply)
+          → Option.isSome (replied (on r m) d kind reply) ≡ true
+          → Option.isSome (replied (on r v) d kind reply) ≡ true
+      end Reply.done h = some_if _ _ (if_some _ _ h).0 refl
+      end (Reply.fails errno) h = some_if _ _ (if_some _ _ h).0 refl
+      end Reply.kills h = h
+
+  back_call : (c d : Choice)
+      → Option.isSome (Process.call (on r v) c) ≡ true
+      → Option.isSome (Process.call (on r m) d) ≡ true
+      → Option.isSome (Process.call (on r v) d) ≡ true
+  unfolding Process.call callOf
+  back_call c d =
+      go (r.x (16 # 5) == 1 # 64) (r.x (16 # 5) == 4 # 64)
+        (List.find? (λ call. call.number == BitVec.toNat (r.x (16 # 5))) calls) refl
+    where
+      ended : Memory → Option (List Event × Process)
+      ended x =
+          some ([], record { machine = on r x; status = Status.exited (Bits.zext 8 (r.x (0 # 5))) })
+
+      go : (one four : Bool) (kind : Option Call)
+          → List.find? (λ call. call.number == BitVec.toNat (r.x (16 # 5))) calls ≡ kind
+          → Option.isSome (
+              if one then ended v
+              else if four then Process.write (on r v) c
+              else Option.bind kind (ask (on r v) c))
+            ≡ true
+          → Option.isSome (
+              if one then ended m
+              else if four then Process.write (on r m) d
+              else Option.bind kind (ask (on r m) d))
+            ≡ true
+          → Option.isSome (
+              if one then ended v
+              else if four then Process.write (on r v) d
+              else Option.bind kind (ask (on r v) d))
+            ≡ true
+      go true four kind is a b = refl
+      go false true kind is a b = back_write c d a b
+      go false false none is a b = a
+      go false false (some kind) is a b =
+          back_ask c d kind (found_all _ (λ kind. allPlain kind.fills) calls kind is calls_plain) a
+            b
+
+  asked_for : (c : Choice) (kind : Call)
+      → Option.isSome (ask (on r v) c kind) ≡ true
+      → (readable (on r v) kind && fits (on r v) c.got kind.fills) ≡ true
+  unfolding ask
+  asked_for c kind h = (if_some _ _ h).0
+
+  -- What is possible on the view is one of `Process.antt`'s calls, and uses only what the view may use.
+  call_ours : (c : Choice)
+      → Option.isSome (Process.call (on r v) c) ≡ true
+      → (ours (r.x (16 # 5)) ≡ true) × AllAllowed v (callAccesses (on r m))
+  unfolding Process.call ours callAccesses Allowed BitVec.toNat BitVec.ofNat ofCall callOf calls
+  call_ours c h =
+      go (r.x (16 # 5) == 1 # 64) (r.x (16 # 5) == 4 # 64) (callOf (BitVec.toNat (r.x (16 # 5))))
+        refl refl refl h
+    where
+      x : BitVec 64
+      x = r.x (16 # 5)
+
+      buffer : Use
+      buffer = record {
+        address = r.x (1 # 5);
+        bytes = BitVec.toNat (r.x (2 # 5));
+        writes = false;
+        ordered = false;
+      }
+
+      write_uses : Option.isSome (Process.write (on r v) c) ≡ true → Allowed v buffer
+      write_uses h =
+          unfold Process.write in
+          allows_each v (λ p. p.read) (r.x (1 # 5)) (BitVec.toNat (r.x (2 # 5)))
+            (is_last (Nat.blt (BitVec.toNat (r.x (2 # 5))) (2 ^ 31))
+              (Nat.ble (BitVec.toNat (r.x (1 # 5)) + BitVec.toNat (r.x (2 # 5))) (2 ^ 47)) _
+              (if_some _ _ h).0)
+
+      -- Not a call for threads, so `callAccesses` looks no further
+      other : (four : Bool)
+          → (x == 4 # 64) ≡ four
+          → ours x ≡ true
+          → (four ≡ true → AllAllowed v [ buffer ])
+          → AllAllowed v (ofCall (on r m) (callOf (BitVec.toNat x)))
+          → AllAllowed v (callAccesses (on r m))
+      other true is mine a b =
+          subst
+            (λ b. AllAllowed v (
+              if b then [ buffer ]
+              else if x == waitCall
+              then [ record { address = r.x (1 # 5); bytes = 4; writes = false; ordered = true } ]
+              else if x == messageCall
+              then [
+                record {
+                  address = r.x (0 # 5);
+                  bytes = BitVec.toNat (Bits.zext 32 (r.x (6 # 5)));
+                  writes = true;
+                  ordered = false;
+                },
+              ]
+              else ofCall (on r m) (callOf (BitVec.toNat x))))
+            (sym is) (a refl)
+      other false is mine a b =
+          subst
+            (λ (y : Bool × Bool × Bool). AllAllowed v (
+              if y.0 then [ buffer ]
+              else if y.1
+              then [ record { address = r.x (1 # 5); bytes = 4; writes = false; ordered = true } ]
+              else if y.2
+              then [
+                record {
+                  address = r.x (0 # 5);
+                  bytes = BitVec.toNat (Bits.zext 32 (r.x (6 # 5)));
+                  writes = true;
+                  ordered = false;
+                },
+              ]
+              else ofCall (on r m) (callOf (BitVec.toNat x))))
+            (λ j. (sym is j, sym (not_ours x waitCall mine thread_calls.3) j,
+              sym (not_ours x messageCall mine thread_calls.5) j))
+            b
+
+      go : (one four : Bool) (kind : Option Call)
+          → (x == 1 # 64) ≡ one
+          → (x == 4 # 64) ≡ four
+          → callOf (BitVec.toNat x) ≡ kind
+          → Option.isSome (
+              if one
+              then some ([],
+                  record { machine = on r v; status = Status.exited (Bits.zext 8 (r.x (0 # 5))) })
+              else if four then Process.write (on r v) c
+              else Option.bind kind (ask (on r v) c))
+            ≡ true
+          → (ours x ≡ true) × AllAllowed v (callAccesses (on r m))
+      go true four kind is1 is4 is h =
+          let same : x ≡ 1 # 64 = eq_of_beq x (1 # 64) is1 in
+          let mine : ours x ≡ true = ap ours same in
+          (mine,
+            other false (ap (◌== 4 # 64) same) mine (λ e. absurd (false≢true e))
+              (subst (λ y. AllAllowed v (ofCall (on r m) (callOf (BitVec.toNat y)))) (sym same)
+                (none_allowed v)))
+      go false true kind is1 is4 is h =
+          let same : x ≡ 4 # 64 = eq_of_beq x (4 # 64) is4 in
+          let mine : ours x ≡ true = ap ours same in
+          (mine,
+            other true is4 mine (λ _. more_allowed v buffer [] (write_uses h) (none_allowed v))
+              (subst (λ y. AllAllowed v (ofCall (on r m) (callOf (BitVec.toNat y)))) (sym same)
+                (none_allowed v)))
+      go false false none is1 is4 is h = absurd (false≢true h)
+      go false false (some kind) is1 is4 is h =
+          let may : (readable (on r v) kind && fits (on r v) c.got kind.fills) ≡ true =
+            asked_for c kind h in
+          let mine : ours x ≡ true =
+            ap₂ (λ a b. a || (b || Option.isSome (callOf (BitVec.toNat x)))) is1 is4
+            ∙ ap Option.isSome is in
+          (mine,
+            other false is4 mine (λ e. absurd (false≢true e))
+              (subst (λ o. AllAllowed v (ofCall (on r m) o)) (sym is)
+                (call_allowed r v m sees c.got kind (plain_call (BitVec.toNat x) kind is)
+                  (and_left _ _ may) (and_right _ _ may))))
+
+  -- Whether the whole step of a thread is one of `Process.antt`
+  pub ours_step : (c : Choice)
+      → Option.isSome (Process.step (live r v) c) ≡ true
+      → AllAllowed v (accesses (on r m))
+        × (isCall (step (on r m)) ≡ true → ours (r.x (16 # 5)) ≡ true)
+  unfolding Process.step live accesses continue
+  ours_step c = go (step (on r v)) (step (on r m)) refl (step_leads r v m sees)
+    where
+      all : List Use
+      all = ofInstr (on r m) (decode (read m r.pc 4))
+
+      Goal : Bool → Type 0
+      Goal b =
+          AllAllowed v (if b then callAccesses (on r m) else all)
+          × (b ≡ true → ours (r.x (16 # 5)) ≡ true)
+
+      plain_one : AllAllowed v all → Goal false
+      plain_one h = (h, λ e. absurd (false≢true e))
+
+      go : (o o' : Result Machine)
+          → step (on r m) ≡ o'
+          → Leads v m o o' all
+          → Option.isSome (continue (on r v) c o) ≡ true
+          → Goal (isCall o')
+      go (Result.ok t) o' _ lead h =
+          unfold Leads isCall in subst (λ o. Goal (isCall o)) (sym lead.1) (plain_one lead.5)
+      go (Result.error (Stop.exit (Exit.svc k))) o' _ lead h =
+          unfold Leads Ends isCall in
+          subst (λ o. Goal (isCall o)) (sym lead.0) (at_call (k == 0x80 # 16) h)
+        where
+          at_call : (b : Bool)
+              → Option.isSome (if b then Process.call (on r v) c else none) ≡ true
+              → Goal b
+          at_call true h = let (a, b) = call_ours c h in (b, λ _. a)
+          at_call false h = absurd (false≢true h)
+      go (Result.error (Stop.exit (Exit.brk k))) o' _ lead h =
+          unfold Leads Ends isCall in subst (λ o. Goal (isCall o)) (sym lead.0) (plain_one lead.1)
+      go (Result.error (Stop.exit Exit.stuck)) o' _ _ h = absurd (false≢true h)
+      go (Result.error (Stop.exit Exit.spAlignment)) o' _ _ h = absurd (false≢true h)
+      go (Result.error (Stop.exit (Exit.alignment _))) o' _ _ h = absurd (false≢true h)
+      go (Result.error (Stop.unmodelled _)) o' _ _ h = absurd (false≢true h)
+      go (Result.error (Stop.dataAbort _ _)) o' _ _ h = absurd (false≢true h)
+      go (Result.error Stop.fetchAbort) o' _ _ h = absurd (false≢true h)
+      go (Result.error Stop.pcAlignment) o' _ _ h = absurd (false≢true h)
+
+  -- If a step is possible on the view, so is each that is possible on memory.
+  pub back_step : (c d : Choice)
+      → Option.isSome (Process.step (live r v) c) ≡ true
+      → Option.isSome (Process.step (live r m) d) ≡ true
+      → Option.isSome (Process.step (live r v) d) ≡ true
+  unfolding Process.step live continue Leads Ends
+  back_step c d = go (step (on r v)) (step (on r m)) (step_leads r v m sees)
+    where
+      go : (o o' : Result Machine)
+          → Leads v m o o' (ofInstr (on r m) (decode (read m r.pc 4)))
+          → Option.isSome (continue (on r v) c o) ≡ true
+          → Option.isSome (continue (on r m) d o') ≡ true
+          → Option.isSome (continue (on r v) d o) ≡ true
+      go (Result.ok t) o' _ a b = refl
+      go (Result.error (Stop.exit (Exit.svc k))) o' lead a b =
+          at_call (k == 0x80 # 16) a
+            (subst (λ o. Option.isSome (continue (on r m) d o) ≡ true) lead.0 b)
+        where
+          at_call : (b : Bool)
+              → Option.isSome (if b then Process.call (on r v) c else none) ≡ true
+              → Option.isSome (if b then Process.call (on r m) d else none) ≡ true
+              → Option.isSome (if b then Process.call (on r v) d else none) ≡ true
+          at_call true x y = back_call c d x y
+          at_call false x y = x
+      go (Result.error (Stop.exit (Exit.brk k))) o' _ a b = a
+      go (Result.error (Stop.exit Exit.stuck)) o' _ a b = a
+      go (Result.error (Stop.exit Exit.spAlignment)) o' _ a b = a
+      go (Result.error (Stop.exit (Exit.alignment _))) o' _ a b = a
+      go (Result.error (Stop.unmodelled _)) o' _ a b = a
+      go (Result.error (Stop.dataAbort _ _)) o' _ a b = a
+      go (Result.error Stop.fetchAbort) o' _ a b = a
+      go (Result.error Stop.pcAlignment) o' _ a b = a

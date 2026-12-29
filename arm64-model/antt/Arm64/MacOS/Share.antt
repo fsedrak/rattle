@@ -1,0 +1,707 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- How to prove `CorrectThreads`: say which bytes each thread may use, and follow each thread by itself.
+--
+-- A thread's rights depend only on its own log, a list of what it has done that matters to the others. No
+-- thread may use bytes that another may write. What threads tell each other goes through cells, which
+-- nobody has rights to: they are used only by ordered instructions, whole. `Fine` ties the logs, the
+-- events and memory together, so what a thread finds in a cell can tell it that bytes are now its own.
+from Arm64.MacOS.MachO use File, Image, parse
+from Arm64.MacOS.Process use Event, Inputs, Process, Started, Status
+from Arm64.MacOS.Safe use append_assoc, append_nil
+from Arm64.MacOS.Threads use
+    CorrectThreads, Races, Runs, Threads, Turn, Use, accesses, alone, clashes, going, meets, next
+from Arm64.MacOS.Views use Allowed, Sees, on, put_back
+use Arm64.Proofs.Memory
+from Arm64.State use Addr, Memory, Perm, Regs, put
+from Prim.Native.Nat use ◌<◌, ◌≤◌
+from X86.Init use
+    BitVec, Bool, List, Nat, [], addBits, addNat, eqBits, eqNat, false, inl, inr, none, refl, some,
+    subBits, suc, true, zero, !◌, if◌then◌else◌, ◌#◌, ◌&&◌, ◌++◌, ◌+◌, ◌-◌, ◌==◌, ◌||◌, ◌∈◌, ◌≡◌,
+    ◌≢◌, ◌⊎◌
+from X86.Proofs.Basics use and_left, and_right, beq_false_of_ne, beq_self, by_cases, eq_of_beq
+use X86.Std.BitVec
+use X86.Std.Nat
+use X86.Std.Option
+from std.Bool use false≢true
+from std.Option use none-ne-some, some-injective
+from std.Path use ap, subst, sym, ◌∙◌
+
+abbrev pub Logs : Type 0
+Logs = Nat → List Event
+
+-- What a thread that may not use a byte has
+pub record Shut (p : Perm) : Type 0 where
+  pub read : p.read ≡ false
+  pub write : p.write ≡ false
+  pub exec : p.exec ≡ false
+
+-- How the threads of a program share memory
+pub record Sharing : Type 1 where
+  -- What a thread with this log may use
+  pub perm : (me : Nat) → List Event → Addr → Perm
+  pub Cell : Addr → Nat → Type 0
+  -- What always holds of the number of threads, their logs, all events and memory
+  pub Fine : (count : Nat) → Logs → (trace : List Event) → Memory → Type 0
+  pub apart : {count : Nat} {logs : Logs} {trace : List Event} {m : Memory}
+      → Fine count logs trace m
+      → (i j : Nat) → i < count
+      → j < count
+      → i ≢ j
+      → (a : Addr) → (perm i (logs i) a).write ≡ true
+      → Shut (perm j (logs j) a)
+  pub hidden : {count : Nat} {logs : Logs} {trace : List Event} {m : Memory}
+      → Fine count logs trace m
+      → (i : Nat) → i < count
+      → (a : Addr) (n : Nat) → Cell a n
+      → (k : Nat) → k < n
+      → Shut (perm i (logs i) (a + k # 64))
+  -- Two cells are the same or have no byte in common.
+  pub cells : (a b : Addr) (n l : Nat)
+      → Cell a n
+      → Cell b l
+      → (i j : Nat) → i < n
+      → j < l
+      → a + i # 64 ≡ b + j # 64
+      → (a ≡ b) × (n ≡ l)
+
+-- A byte of a cell
+pub record InCell (S : Sharing) (a : Addr) : Type 0 where
+  pub cell : Addr
+  pub size : Nat
+  pub is : S.Cell cell size
+  pub k : Nat
+  pub less : k < size
+  pub at : a ≡ cell + k # 64
+
+mod _ (S : Sharing) (post : Status → List Event → Type 0) where
+  -- The thread `me` in the middle of the program, with the view `v`
+  pub record Here (me : Nat) (log : List Event) (r : Regs) (v : Memory) (p : Threads) (logs : Logs)
+      (trace : List Event) : Type 0 where
+    pub running : p.status ≡ Status.running
+    pub mine : p.regs me ≡ some r
+    pub inside : me < p.count
+    pub is_log : logs me ≡ log
+    pub fine : S.Fine p.count logs trace p.mem
+    pub sees : Sees v p.mem
+    pub perms : v.perm ≡ S.perm me log
+    -- Threads that aren't there yet have done nothing.
+    pub fresh : (j : Nat) → p.count ≤ j → logs j ≡ []
+
+  -- A thread that this step has started
+  pub record Born (Go : Nat → List Event → Regs → Memory → Type 0) (me : Nat) (p q : Threads)
+      : Type 0 where
+    pub count : q.count ≡ suc p.count
+    pub others : (j : Nat) → j ≢ me → j ≢ p.count → q.regs j ≡ p.regs j
+    pub regs : Regs
+    pub view : Memory
+    pub is : q.regs p.count ≡ some regs
+    pub sees : Sees view q.mem
+    pub perms : view.perm ≡ S.perm p.count []
+    pub good : Go p.count [] regs view
+
+  pub record Alone (me : Nat) (p q : Threads) : Type 0 where
+    pub count : q.count ≡ p.count
+    pub others : (j : Nat) → j ≢ me → q.regs j ≡ p.regs j
+
+  -- `q` follows from `p` by a step of `me` with the events `e`, and goes on.
+  pub record Onward (Go : Nat → List Event → Regs → Memory → Type 0) (me : Nat) (log : List Event)
+      (v : Memory) (p q : Threads) (logs : Logs) (trace e : List Event) : Type 0 where
+    -- What this adds to the log
+    pub did : List Event
+    pub regs : Regs
+    pub view : Memory
+    pub running : q.status ≡ Status.running
+    pub mine : q.regs me ≡ some regs
+    pub sees : Sees view q.mem
+    pub perms : view.perm ≡ S.perm me (log ++ did)
+    pub fine : S.Fine q.count (put logs me (log ++ did)) (trace ++ e) q.mem
+    pub good : Go me (log ++ did) regs view
+    pub same : q.mem.perm ≡ p.mem.perm
+    pub bytes : (a : Addr) → (v.perm a).write ≡ false → (q.mem.byte a ≡ p.mem.byte a) ⊎ InCell S a
+    pub threads : Alone me p q ⊎ Born Go me p q
+
+  -- A thread may use its own bytes in any way, and cells by ordered instructions.
+  abbrev pub Fair : Memory → Use → Type 0
+  Fair v it = Allowed v it ⊎ (S.Cell it.address it.bytes × (it.ordered ≡ true))
+
+  pub record Step (Go : Nat → List Event → Regs → Memory → Type 0) (me : Nat) (log : List Event)
+      (r : Regs) (v : Memory) (p : Threads) (logs : Logs) (trace : List Event) : Type 0 where
+    pub uses : (it : Use) → it ∈ accesses (on r p.mem) → Fair v it
+    pub can : (t : Turn) × (t.thread ≡ me) × (Option.isSome (next p t) ≡ true)
+    pub leads : (t : Turn) (e : List Event) (q : Threads)
+        → t.thread ≡ me
+        → next p t ≡ some (e, q)
+        → Onward Go me log v p q logs trace e
+          ⊎ ((q.status ≢ Status.running) × post q.status (trace ++ e))
+
+  -- The thread does so many steps well, whatever the others do in between.
+  unfoldable pub Good : (n me : Nat) → List Event → Regs → Memory → Type 0
+  Good zero me log r v = Unit {0}
+  Good (suc n) me log r v =
+      (p : Threads) (logs : Logs) (trace : List Event)
+      → Here me log r v p logs trace
+      → Step (Good n) me log r v p logs trace
+
+  -- ## All threads together
+
+  pub record One (n j : Nat) (q : Threads) (logs : Logs) : Type 0 where
+    pub regs : Regs
+    pub view : Memory
+    pub is : q.regs j ≡ some regs
+    pub sees : Sees view q.mem
+    pub perms : view.perm ≡ S.perm j (logs j)
+    pub good : Good n j (logs j) regs view
+
+  pub record All (n : Nat) (q : Threads) (logs : Logs) (trace : List Event) : Type 0 where
+    pub running : q.status ≡ Status.running
+    pub fine : S.Fine q.count logs trace q.mem
+    pub fresh : (j : Nat) → q.count ≤ j → (q.regs j ≡ none) × (logs j ≡ [])
+    pub each : (j : Nat) → j < q.count → One n j q logs
+
+  weaker_step :
+      (F G : Nat → List Event → Regs → Memory → Type 0)
+      (f : (me : Nat) (log : List Event) (r : Regs) (v : Memory) → F me log r v → G me log r v)
+      (me : Nat) (log : List Event) (r : Regs) (v : Memory) (p : Threads) (logs : Logs)
+      (trace : List Event)
+      → Step F me log r v p logs trace
+      → Step G me log r v p logs trace
+  weaker_step F G f me log r v p logs trace s = record {
+    uses = s.uses;
+    can = s.can;
+    leads = λ t e q is_me goes. turn e q (s.leads t e q is_me goes);
+  }
+    where
+      born : (q : Threads) → Alone me p q ⊎ Born F me p q → Alone me p q ⊎ Born G me p q
+      born q (inl a) = inl a
+      born q (inr b) = inr (record {
+        count = b.count;
+        others = b.others;
+        regs = b.regs;
+        view = b.view;
+        is = b.is;
+        sees = b.sees;
+        perms = b.perms;
+        good = f p.count [] b.regs b.view b.good;
+      })
+
+      turn : (e : List Event) (q : Threads)
+          → Onward F me log v p q logs trace e
+            ⊎ ((q.status ≢ Status.running) × post q.status (trace ++ e))
+          → Onward G me log v p q logs trace e
+            ⊎ ((q.status ≢ Status.running) × post q.status (trace ++ e))
+      turn e q (inr done) = inr done
+      turn e q (inl o) = inl (record {
+        did = o.did;
+        regs = o.regs;
+        view = o.view;
+        running = o.running;
+        mine = o.mine;
+        sees = o.sees;
+        perms = o.perms;
+        fine = o.fine;
+        good = f me (log ++ o.did) o.regs o.view o.good;
+        same = o.same;
+        bytes = o.bytes;
+        threads = born q o.threads;
+      })
+
+  -- Fewer steps
+  pub weaker : (n me : Nat) (log : List Event) (r : Regs) (v : Memory)
+      → Good (suc n) me log r v
+      → Good n me log r v
+  unfolding Good
+  weaker zero me log r v g = tt
+  weaker (suc n) me log r v g = λ p logs trace here.
+      weaker_step (Good (suc n)) (Good n) (weaker n) me log r v p logs trace (g p logs trace here)
+
+  put_here : (logs : Logs) (i : Nat) (x : List Event) → put logs i x i ≡ x
+  unfolding put
+  put_here logs i x = ap (λ b. if b then x else logs i) (beq_self i)
+
+  put_there : (logs : Logs) (i j : Nat) (x : List Event) → j ≢ i → put logs i x j ≡ logs j
+  unfolding put
+  put_there logs i j x not = ap (λ b. if b then x else logs j) (beq_false_of_ne j i not)
+
+  here_of :
+      (n : Nat) (q : Threads) (logs : Logs) (trace : List Event) (all : All n q logs trace)
+      (i : Nat) (less : i < q.count)
+      → let one = all.each i less in Here i (logs i) one.regs one.view q logs trace
+  here_of n q logs trace all i less =
+      let one = all.each i less in
+      record {
+        running = all.running;
+        mine = one.is;
+        inside = less;
+        is_log = refl;
+        fine = all.fine;
+        sees = one.sees;
+        perms = one.perms;
+        fresh = λ j past. (all.fresh j past).1;
+      }
+
+  -- Memory as another thread sees it is as it was, after a step that keeps to its own bytes and cells.
+  still_sees : (count : Nat) (logs : Logs) (trace : List Event) (i j : Nat) (v w m m' : Memory)
+      → S.Fine count logs trace m
+      → i < count
+      → j < count
+      → i ≢ j
+      → v.perm ≡ S.perm i (logs i)
+      → w.perm ≡ S.perm j (logs j)
+      → m'.perm ≡ m.perm
+      → ((a : Addr) → (v.perm a).write ≡ false → (m'.byte a ≡ m.byte a) ⊎ InCell S a)
+      → Sees w m
+      → Sees w m'
+  still_sees count logs trace i j v w m m' fine li lj not is_v is_w same bytes sees = record {
+    reads = λ a h. ap (λ f. (f a).read) same ∙ sees.reads a h;
+    writes = λ a h. ap (λ f. (f a).write) same ∙ sees.writes a h;
+    runs = λ a h. ap (λ f. (f a).exec) same ∙ sees.runs a h;
+    known = λ a h.
+        sees.known a h
+        ∙ sym (byte a λ shut. false≢true (sym (ap (λ f. (f a).read) is_w ∙ shut.read) ∙ h));
+    code = λ a h.
+        sees.code a h
+        ∙ sym (byte a λ shut. false≢true (sym (ap (λ f. (f a).exec) is_w ∙ shut.exec) ∙ h));
+  }
+    where
+      cell : (a : Addr) → (Shut (S.perm j (logs j) a) → ⊥) → InCell S a → m'.byte a ≡ m.byte a
+      cell a open_ c = absurd (open_ (
+            subst (λ a. Shut (S.perm j (logs j) a)) (sym c.at)
+              (S.hidden fine j lj c.cell c.size c.is c.k c.less)))
+
+      either : (a : Addr)
+          → (Shut (S.perm j (logs j) a) → ⊥)
+          → (m'.byte a ≡ m.byte a) ⊎ InCell S a
+          → m'.byte a ≡ m.byte a
+      either a open_ (inl e) = e
+      either a open_ (inr c) = cell a open_ c
+
+      byte : (a : Addr) → (Shut (S.perm j (logs j) a) → ⊥) → m'.byte a ≡ m.byte a
+      byte a open_ =
+          by_cases (v.perm a).write
+            (λ w.
+              absurd (open_ (S.apart fine i j li lj not a (sym (ap (λ f. (f a).write) is_v) ∙ w))))
+            λ w. either a open_ (bytes a w)
+
+  -- ## No races
+
+  -- A byte that two uses have in common
+  common : (a b : Use)
+      → meets a b ≡ true
+      → (k : Nat) × (l : Nat) × (k < a.bytes)
+        × (l < b.bytes)
+        × (a.address + k # 64 ≡ b.address + l # 64)
+  unfolding meets
+  common a b h =
+      by_cases (Nat.blt (BitVec.toNat (b.address - a.address)) a.bytes && Nat.blt 0 b.bytes)
+        (λ one. (BitVec.toNat (b.address - a.address), 0, less _ _ (and_left _ _ one),
+          less _ _ (and_right _ _ one), put_back a.address b.address ∙ sym (nothing b.address)))
+        λ not.
+          let two = second _ _ h not in
+          (0, BitVec.toNat (a.address - b.address), less _ _ (and_right _ _ two),
+            less _ _ (and_left _ _ two), nothing a.address ∙ sym (put_back b.address a.address))
+    where
+      less : (a b : Nat) → Nat.blt a b ≡ true → a < b
+      less a b e = Nat.le_of_ble (suc a) b e
+
+      nothing : (a : Addr) → a + 0 # 64 ≡ a
+      nothing a = Arm64.Proofs.Memory.plus_zero a
+
+      second : (x y : Bool) → (x || y) ≡ true → x ≡ false → y ≡ true
+      second true y h e = absurd (false≢true (sym e))
+      second false y h e = h
+
+  -- Threads that are fair don't race.
+  apart_uses :
+      (count : Nat) (logs : Logs) (trace : List Event) (m v w : Memory) (i j : Nat) (a b : Use)
+      → S.Fine count logs trace m
+      → i < count
+      → j < count
+      → i ≢ j
+      → v.perm ≡ S.perm i (logs i)
+      → w.perm ≡ S.perm j (logs j)
+      → Fair v a
+      → Fair w b
+      → clashes a b ≡ true
+      → ⊥
+  unfolding clashes Allowed
+  apart_uses count logs trace m v w i j a b fine li lj not is_v is_w fa fb h =
+      let both = and_left _ _ h in
+      let (k, l, lk, ll, same) = common a b (and_left _ _ both) in
+      go k l lk ll same (and_right _ _ both) fa fb
+    where
+      right : (it : Use) → Perm → Bool
+      right it p = if it.writes then p.write else p.read
+
+      no_right : (it : Use) (p : Perm) → Shut p → right it p ≡ true → ⊥
+      no_right it p shut h = by it.writes h
+        where
+          by : (b : Bool) → (if b then p.write else p.read) ≡ true → ⊥
+          by true h = false≢true (sym shut.write ∙ h)
+          by false h = false≢true (sym shut.read ∙ h)
+
+      -- The byte in common, which `x` may write and `y` use
+      plain : (x y : Bool) (p q : Perm)
+          → (p.write ≡ true → Shut q)
+          → (q.write ≡ true → Shut p)
+          → (x || y) ≡ true
+          → (if x then p.write else p.read) ≡ true
+          → (if y then q.write else q.read) ≡ true
+          → ⊥
+      plain true true p q one two h hp hq = false≢true (sym (one hp).write ∙ hq)
+      plain true false p q one two h hp hq = false≢true (sym (one hp).read ∙ hq)
+      plain false true p q one two h hp hq = false≢true (sym (two hq).read ∙ hp)
+      plain false false p q one two h hp hq = false≢true h
+
+      all_true : (x y : Bool) → x ≡ true → y ≡ true → (x && y) ≡ true
+      all_true x y hx hy = ap (◌&& y) hx ∙ hy
+
+      go : (k l : Nat)
+          → k < a.bytes
+          → l < b.bytes
+          → a.address + k # 64 ≡ b.address + l # 64
+          → (a.writes || b.writes) ≡ true
+          → Fair v a
+          → Fair w b
+          → ⊥
+      go k l lk ll same wr (inl pa) (inl pb) =
+          plain a.writes b.writes (S.perm i (logs i) (a.address + k # 64))
+            (S.perm j (logs j) (a.address + k # 64)) (S.apart fine i j li lj not _)
+            (S.apart fine j i lj li (λ e. not (sym e)) _) wr
+            (subst (λ (f : Addr → Perm). right a (f (a.address + k # 64)) ≡ true) is_v (pa k lk))
+            (subst (λ x. right b (S.perm j (logs j) x) ≡ true) (sym same)
+              (subst (λ (f : Addr → Perm). right b (f (b.address + l # 64)) ≡ true) is_w (pb l ll)))
+      go k l lk ll same wr (inl pa) (inr cb) =
+          no_right a (S.perm i (logs i) (a.address + k # 64))
+            (subst (λ x. Shut (S.perm i (logs i) x)) (sym same)
+              (S.hidden fine i li b.address b.bytes cb.0 l ll))
+            (subst (λ (f : Addr → Perm). right a (f (a.address + k # 64)) ≡ true) is_v (pa k lk))
+      go k l lk ll same wr (inr ca) (inl pb) =
+          no_right b (S.perm j (logs j) (b.address + l # 64))
+            (subst (λ x. Shut (S.perm j (logs j) x)) same
+              (S.hidden fine j lj a.address a.bytes ca.0 k lk))
+            (subst (λ (f : Addr → Perm). right b (f (b.address + l # 64)) ≡ true) is_w (pb l ll))
+      go k l lk ll same wr (inr ca) (inr cb) =
+          let (at, size) = S.cells a.address b.address a.bytes b.bytes ca.0 cb.0 k l lk ll same in
+          false≢true (
+            sym (
+              ap (λ b. ! b)
+                (all_true (a.ordered && b.ordered) (a.address == b.address && a.bytes == b.bytes)
+                  (all_true _ _ ca.1 cb.1)
+                  (all_true _ _ (ap (◌== b.address) at ∙ beq_self b.address)
+                    (ap (◌== b.bytes) size ∙ beq_self b.bytes))))
+            ∙ and_right _ _ h)
+
+  -- ## Every step keeps it so
+
+  there : (q : Threads) (t : Turn) (x : List Event × Threads)
+      → q.status ≡ Status.running
+      → next q t ≡ some x
+      → q.regs t.thread ≡ none
+      → ⊥
+  unfolding next going
+  there q t x running goes nobody =
+      none-ne-some x
+        (sym (λ i. elim (running i) [ Status.running ↦ going q t (nobody i) | _ ↦ none ]) ∙ goes)
+
+  -- An ended process stays as it is.
+  stays : (q : Threads) (t : Turn) (x : List Event × Threads)
+      → q.status ≢ Status.running
+      → next q t ≡ some x
+      → ⊥
+  unfolding next
+  stays q t x ended goes = go q.status refl goes
+    where
+      go : (s : Status)
+          → q.status ≡ s
+          → elim s [ Status.running ↦ going q t (q.regs t.thread) | _ ↦ none ] ≡ some x
+          → ⊥
+      go Status.running is goes = ended is
+      go (Status.exited _) is goes = none-ne-some x goes
+      go Status.trapped is goes = none-ne-some x goes
+      go Status.killed is goes = none-ne-some x goes
+
+  over : (a b : Nat) → Nat.ble a b ≡ false → b < a
+  over a b e = omega λ (h : a ≤ b). false≢true (sym e ∙ Nat.ble_of_le a b h)
+
+  started_one : (n : Nat) (q : Threads) (logs : Logs) (trace : List Event)
+      → All n q logs trace
+      → (j : Nat) → (q.regs j ≡ none → ⊥)
+      → j < q.count
+  started_one n q logs trace all j some_ =
+      by_cases (Nat.ble q.count j) (λ e. absurd (some_ (all.fresh j (Nat.le_of_ble _ _ e)).0))
+        (over q.count j)
+
+  -- After a step of thread `i`, which `o` describes
+  after_step :
+      (n : Nat) (q q' : Threads) (logs : Logs) (trace e : List Event) (i : Nat)
+      (all : All (suc n) q logs trace) (less : i < q.count)
+      (o : Onward (Good n) i (logs i) (all.each i less).view q q' logs trace e)
+      → All n q' (put logs i (logs i ++ o.did)) (trace ++ e)
+  after_step n q q' logs trace e i all less o = record {
+    running = o.running;
+    fine = o.fine;
+    fresh = λ j past. fresh j past o.threads;
+    each = λ j inside.
+        by_cases (j == i) (λ is. me j (eq_of_beq j i is)) λ not. other j inside not o.threads;
+  }
+    where
+      new : Logs
+      new = put logs i (logs i ++ o.did)
+
+      apart_from : (j : Nat) → (j == i) ≡ false → j ≢ i
+      apart_from j not is = false≢true (sym not ∙ ap (◌== i) is ∙ beq_self i)
+
+      fresh : (j : Nat)
+          → q'.count ≤ j
+          → Alone i q q' ⊎ Born (Good n) i q q'
+          → (q'.regs j ≡ none) × (new j ≡ [])
+      fresh j past (inl a) =
+          let before : q.count ≤ j = subst (◌≤ j) a.count past in
+          let not : j ≢ i = λ is. absurd (omega (before, less, is)) in
+          (a.others j not ∙ (all.fresh j before).0,
+            put_there logs i j _ not ∙ (all.fresh j before).1)
+      fresh j past (inr b) =
+          let before : suc q.count ≤ j = subst (◌≤ j) b.count past in
+          let not : j ≢ i = λ is. absurd (omega (before, less, is)) in
+          let not_new : j ≢ q.count = λ is. absurd (omega (before, is)) in
+          (b.others j not not_new ∙ (all.fresh j omega).0,
+            put_there logs i j _ not ∙ (all.fresh j omega).1)
+
+      me : (j : Nat) → j ≡ i → One n j q' new
+      me j is =
+          let here = put_here logs i (logs i ++ o.did) in
+          subst (λ j. One n j q' new) (sym is)
+            (record {
+              regs = o.regs;
+              view = o.view;
+              is = o.mine;
+              sees = o.sees;
+              perms = o.perms ∙ ap (S.perm i) (sym here);
+              good = subst (λ l. Good n i l o.regs o.view) (sym here) o.good;
+            })
+
+      -- A thread that was there and did nothing
+      old : (j : Nat) → j < q.count → j ≢ i → q'.regs j ≡ q.regs j → One n j q' new
+      old j inside not same =
+          let one = all.each j inside in
+          let log = put_there logs i j (logs i ++ o.did) not in
+          record {
+            regs = one.regs;
+            view = one.view;
+            is = same ∙ one.is;
+            sees =
+                still_sees q.count logs trace i j (all.each i less).view one.view q.mem q'.mem
+                  all.fine less inside (λ e. not (sym e)) (all.each i less).perms one.perms o.same
+                  o.bytes one.sees;
+            perms = one.perms ∙ ap (S.perm j) (sym log);
+            good =
+                subst (λ l. Good n j l one.regs one.view) (sym log)
+                  (weaker n j (logs j) one.regs one.view one.good);
+          }
+
+      born : (b : Born (Good n) i q q') (j : Nat) → j ≡ q.count → j ≢ i → One n j q' new
+      born b j is not =
+          let log : new q.count ≡ [] =
+            put_there logs i q.count _ (λ e. not (is ∙ e)) ∙ (all.fresh q.count omega).1 in
+          subst (λ j. One n j q' new) (sym is)
+            (record {
+              regs = b.regs;
+              view = b.view;
+              is = b.is;
+              sees = b.sees;
+              perms = b.perms ∙ ap (S.perm q.count) (sym log);
+              good = subst (λ l. Good n q.count l b.regs b.view) (sym log) b.good;
+            })
+
+      other : (j : Nat)
+          → j < q'.count
+          → (j == i) ≡ false
+          → Alone i q q' ⊎ Born (Good n) i q q'
+          → One n j q' new
+      other j inside not (inl a) =
+          old j (subst (j <◌) a.count inside) (apart_from j not) (a.others j (apart_from j not))
+      other j inside not (inr b) =
+          let within : j < suc q.count = subst (j <◌) b.count inside in
+          by_cases (j == q.count) (λ is. born b j (eq_of_beq j q.count is) (apart_from j not))
+            λ no.
+              let not_new : j ≢ q.count =
+                λ is. false≢true (sym no ∙ ap (◌== q.count) is ∙ beq_self q.count) in
+              old j omega (apart_from j not) (b.others j (apart_from j not) not_new)
+
+  one_step : (n : Nat) (q q' : Threads) (logs : Logs) (trace e : List Event) (t : Turn)
+      → All (suc n) q logs trace
+      → next q t ≡ some (e, q')
+      → ((new : Logs) × All n q' new (trace ++ e))
+        ⊎ ((q'.status ≢ Status.running) × post q'.status (trace ++ e))
+  unfolding Good
+  one_step n q q' logs trace e t all goes =
+      let less =
+        started_one (suc n) q logs trace all t.thread (there q t (e, q') all.running goes) in
+      let one = all.each t.thread less in
+      let here = here_of (suc n) q logs trace all t.thread less in
+      go less ((one.good q logs trace here).leads t e q' refl goes)
+    where
+      go : (less : t.thread < q.count)
+          → Onward (Good n) t.thread (logs t.thread) (all.each t.thread less).view q q' logs trace e
+            ⊎ ((q'.status ≢ Status.running) × post q'.status (trace ++ e))
+          → ((new : Logs) × All n q' new (trace ++ e))
+            ⊎ ((q'.status ≢ Status.running) × post q'.status (trace ++ e))
+      go less (inl o) = inl (_, after_step n q q' logs trace e t.thread all less o)
+      go less (inr done) = inr done
+
+  -- Nothing follows the end.
+  after_end : (q r : Threads) (k : Nat) (l tr : List Event)
+      → Runs q k l r
+      → q.status ≢ Status.running
+      → post q.status tr
+      → (r.status ≢ Status.running) × post r.status (tr ++ l)
+  after_end q _ _ _ tr (Runs.done _) ended holds =
+      (ended, subst (post q.status) (sym (append_nil tr)) holds)
+  after_end q r _ _ tr (Runs.more first _) ended holds = absurd (stays q _ _ ended first)
+
+  pub many_steps : (k m : Nat) (p q : Threads) (logs : Logs) (trace es : List Event)
+      → All (k + m) p logs trace
+      → Runs p k es q
+      → ((new : Logs) × All m q new (trace ++ es))
+        ⊎ ((q.status ≢ Status.running) × post q.status (trace ++ es))
+  many_steps _ m p _ logs trace _ all (Runs.done _) = inl (logs,
+      subst (All m p logs) (sym (append_nil trace)) (subst (λ k. All k p logs trace) omega all))
+  many_steps _ m p r logs trace _ all
+        (Runs.more {q = q} {t = t} {n = n} {e = e} {es = es} first rest) =
+      go (one_step (n + m) p q logs trace e t (subst (λ k. All k p logs trace) omega all) first)
+        λ new all'. many_steps n m q r new (trace ++ e) es all' rest
+    where
+      go :
+          ((new : Logs) × All (n + m) q new (trace ++ e))
+            ⊎ ((q.status ≢ Status.running) × post q.status (trace ++ e))
+          → ((new : Logs)
+              → All (n + m) q new (trace ++ e)
+              → ((new : Logs) × All m r new ((trace ++ e) ++ es))
+                ⊎ ((r.status ≢ Status.running) × post r.status ((trace ++ e) ++ es)))
+          → ((new : Logs) × All m r new (trace ++ (e ++ es)))
+            ⊎ ((r.status ≢ Status.running) × post r.status (trace ++ (e ++ es)))
+      go (inl (new, all')) more =
+          subst
+            (λ l. ((new : Logs) × All m r new l) ⊎ ((r.status ≢ Status.running) × post r.status l))
+            (sym (append_assoc trace e es)) (more new all')
+      go (inr (ended, holds)) more = inr (
+          subst (λ l. (r.status ≢ Status.running) × post r.status l) (sym (append_assoc trace e es))
+            (after_end q r n es (trace ++ e) rest ended holds))
+
+  pub fair_race : (n : Nat) (q : Threads) (logs : Logs) (trace : List Event)
+      → All (suc n) q logs trace
+      → Races q
+      → ⊥
+  unfolding Good
+  fair_race n q logs trace all race =
+      let li =
+        started_one (suc n) q logs trace all race.i λ e. none-ne-some _ (sym e ∙ race.is_one) in
+      let lj =
+        started_one (suc n) q logs trace all race.j λ e. none-ne-some _ (sym e ∙ race.is_other) in
+      let one = all.each race.i li in
+      let two = all.each race.j lj in
+      let first = one.good q logs trace (here_of (suc n) q logs trace all race.i li) in
+      let second = two.good q logs trace (here_of (suc n) q logs trace all race.j lj) in
+      apart_uses q.count logs trace q.mem one.view two.view race.i race.j race.a race.b all.fine li
+        lj race.apart one.perms two.perms
+        (first.uses race.a (
+          subst (λ r. race.a ∈ accesses (on r q.mem))
+            (some-injective _ _ (sym race.is_one ∙ one.is)) race.by_one))
+        (second.uses race.b (
+          subst (λ r. race.b ∈ accesses (on r q.mem))
+            (some-injective _ _ (sym race.is_other ∙ two.is)) race.by_other))
+        race.clash
+
+  pub can_go : (n : Nat) (q : Threads) (logs : Logs) (trace : List Event)
+      → All (suc n) q logs trace
+      → (i : Nat) → Option.isSome (q.regs i) ≡ true
+      → (t : Turn) × (t.thread ≡ i) × (Option.isSome (next q t) ≡ true)
+  unfolding Good
+  can_go n q logs trace all i there_ =
+      let less =
+        started_one (suc n) q logs trace all i
+          λ e. false≢true (sym (ap Option.isSome e) ∙ there_) in
+      ((all.each i less).good q logs trace (here_of (suc n) q logs trace all i less)).can
+
+-- ## Programs
+
+-- How the threads of a program that starts as `p` share memory, and why its first thread does well
+pub record Plan (post : Status → List Event → Type 0) (p : Process) : Type 1 where
+  pub sharing : Sharing
+  pub fine : sharing.Fine 1 (λ _. []) [] p.machine.mem
+  pub view : Memory
+  pub sees : Sees view p.machine.mem
+  pub perms : view.perm ≡ sharing.perm 0 []
+  pub good : (n : Nat) → Good sharing post n 0 [] p.machine.regs view
+
+all_of_plan :
+    (post : Status → List Event → Type 0) (p : Process) (task : BitVec 32) (plan : Plan post p)
+    (n : Nat)
+    → p.status ≡ Status.running
+    → All plan.sharing post n (alone p task) (λ _. []) []
+unfolding alone
+all_of_plan post p task plan n running = record {
+  running = running;
+  fine = plan.fine;
+  fresh = λ j past. (ap (λ b. if b then some p.machine.regs else none) (nonzero j past), refl);
+  each = λ j less. first j (zero_of j less);
+}
+  where
+    nonzero : (j : Nat) → 1 ≤ j → (j == 0) ≡ false
+    nonzero j h = beq_false_of_ne j 0 λ e. absurd omega
+
+    zero_of : (j : Nat) → j < 1 → j ≡ 0
+    zero_of j h = omega
+
+    first : (j : Nat) → j ≡ 0 → One plan.sharing post n j (alone p task) λ _. []
+    first j is =
+        subst (λ j. One plan.sharing post n j (alone p task) λ _. []) (sym is)
+          (record {
+            regs = p.machine.regs;
+            view = plan.view;
+            is = refl;
+            sees = plan.sees;
+            perms = plan.perms;
+            good = plan.good n;
+          })
+
+-- A program with such a plan for every way in which macOS may start it is correct.
+pub correct_of_plans : (f : File) (post : Inputs → Status → List Event → Type 0)
+    → Option.isSome (parse f) ≡ true
+    → ((image : Image) (slide : Addr) (inputs : Inputs) (p : Process)
+        → Started f image slide inputs p
+        → Plan (post inputs) p)
+    → CorrectThreads f post
+correct_of_plans f post loadable plans = record {
+  loadable = loadable;
+  goesOn = λ image slide inputs p task n es q start runs running i there.
+      let (plan, end) = ends image slide inputs p task n es q start runs in
+      elim end [
+        | inl (logs, all) ↦ can_go plan.sharing (post inputs) 0 q logs es all i there
+        | inr (ended, _) ↦ absurd (ended running)
+      ];
+  noRace = λ image slide inputs p task n es q start runs running race.
+      let (plan, end) = ends image slide inputs p task n es q start runs in
+      elim end [
+        | inl (logs, all) ↦ fair_race plan.sharing (post inputs) 0 q logs es all race
+        | inr (ended, _) ↦ ended running
+      ];
+  result = λ image slide inputs p task n es q start runs ended.
+      let (plan, end) = ends image slide inputs p task n es q start runs in
+      elim end [ inl (logs, all) ↦ absurd (ended all.running) | inr (_, holds) ↦ holds ];
+}
+  where
+    ends :
+        (image : Image) (slide : Addr) (inputs : Inputs) (p : Process) (task : BitVec 32) (n : Nat)
+        (es : List Event) (q : Threads)
+        → Started f image slide inputs p
+        → Runs (alone p task) n es q
+        → (plan : Plan (post inputs) p) × (((logs : Logs) × All plan.sharing
+                (post inputs)
+                1 q logs es)
+            ⊎ ((q.status ≢ Status.running) × post inputs q.status es))
+    ends image slide inputs p task n es q start runs =
+        let plan = plans image slide inputs p start in
+        (plan,
+          many_steps plan.sharing (post inputs) n 1 (alone p task) q (λ _. []) [] es
+            (all_of_plan (post inputs) p task plan (n + 1) start.running) runs)

@@ -1,0 +1,185 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- Steps that a thread does on its own bytes. What `Safe.antt` says of a process with one thread serves here
+-- too, for the process that has only this thread and its view.
+use Arm64.MacOS.Process as Process
+from Arm64.MacOS.Process use Choice, Event, Process, Status
+from Arm64.MacOS.Share use Here, Logs, Onward, Sharing, Step
+from Arm64.MacOS.Threads use
+    Threads, Turn, accesses, answer, call, forgetCall, going, isCall, messageCall, next, replyCall,
+    shared, start, taskCall, waitCall, wakeCall, withRegs
+from Arm64.MacOS.Views use
+    AllAllowed, Same, Sees, Shows, Within, back_step, live, not_ours, on, ours, ours_step,
+    same_step, thread_calls
+from Arm64.Machine use Machine, step
+from Arm64.State use Memory, Regs, put
+use X86.Base.Bits
+from X86.Init use
+    BitVec, Bool, List, Nat, Option, [], eqBits, eqNat, false, inl, inr, none, refl, some, true,
+    if◌then◌else◌, ◌#◌, ◌++◌, ◌||◌, ◌≡◌, ◌≢◌, ◌⊎◌
+from X86.Proofs.Basics use beq_false_of_ne, beq_self
+use X86.Std.Option
+from std.Bool use false≢true
+from std.Option use none-ne-some, some-injective
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- None of `Process.antt`'s calls is one for threads.
+call_none :
+    (p : Threads) (t : Turn) (s : Machine) → ours (s.regs.x (16 # 5)) ≡ true → call p t s ≡ none
+unfolding call
+call_none p t s mine = λ j.
+    if not_ours x taskCall mine thread_calls.0 j then some (answer p t s (Bits.zext 64 p.task))
+    else if (not_ours x replyCall mine thread_calls.1 j
+          || not_ours x forgetCall mine thread_calls.2 j)
+        || (not_ours x waitCall mine thread_calls.3 j || not_ours x wakeCall mine thread_calls.4 j)
+    then some (answer p t s t.choice.answer)
+    else if not_ours x messageCall mine thread_calls.5 j then start p t s
+    else none
+  where
+    x : BitVec 64
+    x = s.regs.x (16 # 5)
+
+-- So such a step is that of a process with one thread.
+pub next_own : (p : Threads) (t : Turn) (r : Regs)
+    → p.status ≡ Status.running
+    → p.regs t.thread ≡ some r
+    → (isCall (step (on r p.mem)) ≡ true → ours (r.x (16 # 5)) ≡ true)
+    → next p t ≡ Option.map (shared p t.thread) (Process.step (live r p.mem) t.choice)
+unfolding next going live
+next_own p t r running mine is_ours =
+    (λ j. elim (running j) [ Status.running ↦ going p t (mine j) | _ ↦ none ])
+    ∙ ap
+        (λ o. elim o [
+          | some q ↦ some ([], q)
+          | none ↦ Option.map (shared p t.thread) (Process.step (live r p.mem) t.choice)
+        ])
+        (no_call (isCall (step (on r p.mem))) is_ours)
+  where
+    no_call : (b : Bool)
+        → (b ≡ true → ours (r.x (16 # 5)) ≡ true)
+        → (if b then call p t (on r p.mem) else none) ≡ none
+    no_call true h = call_none p t (on r p.mem) (h refl)
+    no_call false h = refl
+
+pub put_same : (f : Nat → Option Regs) (i : Nat) (x : Option Regs) → put f i x i ≡ x
+unfolding put
+put_same f i x = ap (λ b. if b then x else f i) (beq_self i)
+
+pub put_else : (f : Nat → Option Regs) (i j : Nat) (x : Option Regs) → j ≢ i → put f i x j ≡ f j
+unfolding put
+put_else f i j x not = ap (λ b. if b then x else f j) (beq_false_of_ne j i not)
+
+mapped : {A B : Type 0} (f : A → B) (o : Option A)
+    → Option.isSome o ≡ true
+    → Option.isSome (Option.map f o) ≡ true
+mapped f none h = h
+mapped f (some x) h = refl
+
+some_of_same : (v m : Memory) (o o' : Option (List Event × Process))
+    → Same v m o o'
+    → Option.isSome o ≡ true
+    → Option.isSome o' ≡ true
+unfolding Same
+some_of_same v m none o' same h = absurd (false≢true h)
+some_of_same v m (some x) o' (q', is, _) h = ap Option.isSome is
+
+mod _ (S : Sharing) (post : Status → List Event → Type 0)
+    (Go : Nat → List Event → Regs → Memory → Type 0) where
+  -- What a step on the thread's own bytes has to give, if the process on the view goes from `v` to `q`
+  pub record Quiet (me : Nat) (log : List Event) (v : Memory) (p : Threads) (logs : Logs)
+      (trace e : List Event) (q : Process) : Type 0 where
+    pub running : q.status ≡ Status.running
+    -- The thread's rights stay the same.
+    pub keeps : S.perm me (log ++ e) ≡ S.perm me log
+    -- What always holds still does, whatever the thread has put into its bytes.
+    pub fine : (m : Memory)
+        → Within v p.mem m
+        → Sees q.machine.mem m
+        → S.Fine p.count (put logs me (log ++ e)) (trace ++ e) m
+    pub good : Go me (log ++ e) q.machine.regs q.machine.mem
+
+  pub own_step :
+      (me : Nat) (log : List Event) (r : Regs) (v : Memory) (p : Threads) (logs : Logs)
+      (trace : List Event)
+      → Here S post me log r v p logs trace
+      → (c : Choice) × (Option.isSome (Process.step (live r v) c) ≡ true)
+      → ((c : Choice) (e : List Event) (q : Process)
+          → Process.step (live r v) c ≡ some (e, q)
+          → Quiet me log v p logs trace e q
+            ⊎ ((q.status ≢ Status.running) × post q.status (trace ++ e)))
+      → Step S post Go me log r v p logs trace
+  unfolding Same shared
+  own_step me log r v p logs trace here (c, can) after = record {
+    uses = λ it there. inl (allowed it there);
+    can = (record { thread = me; choice = c; failed = false; v = λ _. 0 # 128 }, refl,
+        ap Option.isSome (next_own p _ r here.running here.mine is_ours)
+          ∙ mapped (shared p me) _
+              (some_of_same v p.mem _ _ (same_step r v p.mem here.sees c) can));
+    leads = λ t e q is goes.
+        let there : p.regs t.thread ≡ some r = ap p.regs is ∙ here.mine in
+        finish t.choice e q (Process.step (live r v) t.choice)
+          (Process.step (live r p.mem) t.choice) refl (same_step r v p.mem here.sees t.choice)
+          (back_step r v p.mem here.sees c t.choice can)
+          (ap (λ i. Option.map (shared p i) (Process.step (live r p.mem) t.choice)) (sym is)
+            ∙ sym (next_own p t r here.running there is_ours)
+            ∙ goes);
+  }
+    where
+      both :
+          AllAllowed v (accesses (on r p.mem))
+          × (isCall (step (on r p.mem)) ≡ true → ours (r.x (16 # 5)) ≡ true)
+      both = ours_step r v p.mem here.sees c can
+
+      allowed : AllAllowed v (accesses (on r p.mem))
+      allowed = both.0
+
+      is_ours : isCall (step (on r p.mem)) ≡ true → ours (r.x (16 # 5)) ≡ true
+      is_ours = both.1
+
+      Result : List Event × Threads → Type 0
+      Result x =
+          Onward S post Go me log v p x.1 logs trace x.0
+          ⊎ ((x.1.status ≢ Status.running) × post x.1.status (trace ++ x.0))
+
+      onward : (e : List Event) (q q' : Process)
+          → Shows v p.mem q q'
+          → Quiet me log v p logs trace e q
+          → Onward S post Go me log v p (shared p me (e, q')).1 logs trace e
+      onward e q q' shows quiet =
+          unfold shared withRegs in
+          record {
+            did = e;
+            regs = q.machine.regs;
+            view = q.machine.mem;
+            running = shows.status ∙ quiet.running;
+            mine = put_same p.regs me _ ∙ ap some shows.regs;
+            sees = shows.sees;
+            perms = shows.perms ∙ here.perms ∙ sym quiet.keeps;
+            fine = quiet.fine q'.machine.mem shows.within shows.sees;
+            good = quiet.good;
+            same = shows.within.perms;
+            bytes = λ a not. inl (shows.within.others a not);
+            threads = inl (record { count = refl; others = λ j not. put_else p.regs me j _ not });
+          }
+
+      finish : (d : Choice) (e : List Event) (q : Threads) (o o' : Option (List Event × Process))
+          → Process.step (live r v) d ≡ o
+          → Same v p.mem o o'
+          → (Option.isSome o' ≡ true → Option.isSome o ≡ true)
+          → Option.map (shared p me) o' ≡ some (e, q)
+          → Result (e, q)
+      finish d e q o none is same back goes = absurd (none-ne-some _ goes)
+      finish d e q none (some x) is same back goes = absurd (false≢true (back refl))
+      finish d e q (some (e1, q1)) (some x) is (q', same, shows) back goes =
+          subst Result (ap (shared p me) (sym (some-injective _ _ same)) ∙ some-injective _ _ goes)
+            (turn (after d e1 q1 is))
+        where
+          turn :
+              Quiet me log v p logs trace e1 q1
+                ⊎ ((q1.status ≢ Status.running) × post q1.status (trace ++ e1))
+              → Result (shared p me (e1, q'))
+          turn (inl quiet) = inl (onward e1 q1 q' shows quiet)
+          turn (inr (ended, holds)) =
+              unfold shared withRegs in
+              inr (
+                subst (λ st. (st ≢ Status.running) × post st (trace ++ e1)) (sym shows.status)
+                  (ended, holds))
