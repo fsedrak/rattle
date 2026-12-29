@@ -1,6 +1,6 @@
 # arm64-model
 
-A formal model of arm64 (AArch64) user code in Lean and in AnTT, for proofs about arm64 binaries: single functions, and whole Mach-O programs of macOS that only write and exit. It is a first counterpart of [`../x86-model`](../x86-model/README.md) and covers much less.
+A formal model of arm64 (AArch64) user code in Lean and in AnTT, for proofs about arm64 binaries: single functions, and whole Mach-O programs of macOS with one thread that use files and the arguments they are started with. It is a first counterpart of [`../x86-model`](../x86-model/README.md) and covers much less.
 
 | Path | Contents |
 |---|---|
@@ -16,7 +16,11 @@ A formal model of arm64 (AArch64) user code in Lean and in AnTT, for proofs abou
 
 `Machine.step` fetches the word at PC, decodes it and runs it. It gives the next state, or the reason why there is none: a system call, a breakpoint, a fault, or something that the model leaves out. An instruction is a tree of requests to memory (`Prog`), as in `x86-model`, so that a memory shared by several processors can be put under the same instructions later.
 
-`Process.step` adds macOS: the system calls `write` and `exit`. `parse` reads an executable, and `Started` is the state in which `main` begins, wherever the file is loaded. `Correct file post` says that however macOS loads the file and answers its calls, the program never faults or leaves the model, ends after a bounded number of steps, and `post` holds of its status and output. BRK #1 ends a program with SIGTRAP (`trapped`), as compilers expect of it. A write may take any number of the bytes, fail, or end the process with SIGPIPE, in each case after some bytes are out.
+`Process.step` adds macOS: the system calls `write` and `exit`, and ten on files: `read`, `pread`, `pwrite`, `openat`, `close`, `lseek`, `fstat`, `fstatat`, `unlinkat` and `renameatx_np`. `parse` reads an executable, and `Started` is the state in which `main` begins, wherever the file is loaded. `Correct file post` says that however macOS loads the file and answers its calls, the program never faults or leaves the model, ends after a bounded number of steps, and `post` holds of what it was started with, its status and its events. Those are what it wrote and what else it asked of macOS, with the answers. BRK #1 ends a program with SIGTRAP (`trapped`), as compilers expect of it. A write may take any number of the bytes, fail, or end the process with SIGPIPE, in each case after some bytes are out.
+
+The model knows nothing of what is in files. Each answer is one that macOS may give: any bytes from a read, up to as many as were asked for, any descriptor or position, or any error, also after a part of the bytes is there. So `Correct` holds whatever is in the files and whatever others do with them, and a program can't be proved to read back what it wrote. The events say what it was told, so a theorem can speak of the output for the bytes that were read.
+
+`main` gets the number of its arguments, and the addresses of the tables of its arguments and variables, which are above the stack.
 
 **Covered:** the integer instructions of Armv8.0, and pairs, literals, prefetches and all addressing modes of loads and stores, for general and vector registers. Also LDAR, STLR, LDAPR, LDAPUR and STLUR, the atomic instructions of LSE but CASP, the minimum, maximum and bit counts of CSSC, barriers, and the moves, copies, logic, bit counts and sums across lanes of vectors. Of floating point, the scalar instructions on numbers of 32 and 64 bits: arithmetic, fused multiply-add, square root, comparisons, FCSEL, rounding to whole numbers, and conversions between the two formats and to and from integers.
 
@@ -26,7 +30,7 @@ Floating point is as FPCR = 0 makes it, which is how macOS starts a program: res
 
 - Arithmetic on vectors, floating-point numbers of 16 bits, conversions with fixed-point numbers, FPCR and FPSR (so the flags for inexact results and the like are not kept), CRC32, cryptography, pointer authentication, exclusive loads and stores (LDXR, STXR), SVE and SME. `decode` gives `none` for these.
 - Other processors and threads. The machine runs one by itself. Loads and stores carry their ordering, but nothing gives it a meaning yet.
-- All system calls but `write` and `exit`, so also reading, allocating and mapping memory.
+- All other system calls, so also listing folders, clocks, sockets, and allocating and mapping memory. So too a call with an address that the program may not use in that way, or with a size that macOS refuses. A path is what comes before the first zero, of at most 1024 bytes with it.
 - Files for which dyld has more to do than map them: `parse` refuses pointers to fix up, calls into libraries, initializers, thread-local variables, universal files and arm64e. `clang -fno-stack-protector` avoids the most common call into libSystem.
 - Signals, but for the SIGPIPE of a write and the SIGTRAP of BRK #1. The model stops at any other breakpoint.
 - Addresses with a nonzero top byte, where the model is stuck.
@@ -54,7 +58,7 @@ It is not proved that `decode` finds every instruction that `encode` can write.
 - dyld and libSystem run before `main`, and leave the image as the file has it. Nothing else changes the memory or registers of the process, as a debugger or an inserted library would.
 - Nothing but its own calls ends the process. SIGKILL can end it at any time, and it has then written what it had written.
 - FPCR is zero when `main` starts.
-- `main` starts with SP a multiple of 16 and 64 KiB of stack below it.
+- `main` starts with SP a multiple of 16 and 64 KiB of stack below it. The arguments and variables are above it, in memory that is the program's own to read and write.
 
 ## What is tested
 
@@ -62,9 +66,9 @@ That processors do what the model says is tested, not proved. `test/run.sh` make
 
 The tests ran on one chip, an Apple M5 Pro under macOS, in user mode, one instruction at a time. Other processors may differ where the manual lets them. The first runs found one mistake in the model, now fixed: a prefetch from a misaligned SP does not fault.
 
-`test/syscalls.c` calls `write` with random registers, on files, full and broken pipes and bad descriptors. In 600,000 calls only X0, X1 and X18 changed. (The model lets the flags N, Z and V change too.)
+`test/syscalls.c` calls `write` with random registers, on files, full and broken pipes and bad descriptors. In 600,000 calls only X0, X1 and X18 changed. (The model lets the flags N, Z and V change too.) It also makes 300,000 random calls of the other ten, of which two thirds fail, and compares each answer and the memory with what the model lets happen.
 
-`test/programs.sh` runs `example/hello.c`, `example/numbers.c`, which uses the stack, data and recursion, and `example/trap.c`, which ends at a BRK #1, on the Mac and on the model, at five levels of optimization. Output and status were the same.
+`test/programs.sh` runs `example/hello.c`, `example/numbers.c`, which uses the stack, data and recursion, and `example/trap.c`, which ends at a BRK #1, on the Mac and on the model, at five levels of optimization. Output and status were the same. `example/files.c` uses all of the calls, its arguments and its variables. For that, `test/kernel.c` runs the program on the model and has macOS answer the calls.
 
 `arm64-check cover` counts how many words of a file of code the model decodes. In the 250,896 words of the Rattle test program for arm64 (`../rattle/bootstrap/apple`), 156 were not modelled, nearly all of them vector instructions: arithmetic, comparisons, and changes of the size or order of lanes.
 
@@ -81,13 +85,13 @@ cd lean && lake build                            # checks all proofs, and builds
 ../test/example.sh                               # compiles the proved examples again and compares
 ../test/antt.sh                                  # the AnTT proofs, and that both versions agree
 ../test/programs.sh                              # whole programs, on the Mac and on the model
-.lake/build/bin/arm64-run --steps EXECUTABLE     # runs a file on the model
+.lake/build/bin/arm64-run --steps EXECUTABLE     # runs a file on the model, with no files open but its output
 ```
 
 To prove a function, copy its words from `xcrun llvm-objdump -d` and follow `lean/Example/Sum.lean`: `step_code` finds the instruction at PC, and `run_instr` works out what it does. For a whole program, write its file with `test/embed.py`, and follow `lean/Example/Hello.lean`: `correct_of_safe` asks for `Safe`, which `Safe.at`, `Safe.write` and `Safe.exit` take apart. `test/embed.py` with `--antt` writes the file for AnTT, where `antt/Arm64/Example` has the same two proofs.
 
 ## What uses it in Rattle
 
-[The start of a proved arm64 backend](../rattle/bootstrap/arm64/README.md) is based on the AnTT version. It compiles the small language under Rattle's bootstrap backend, except for 128-bit division, functions made of it that call each other, and whole macOS programs of these that compute with floating-point numbers, write and exit, each with `Correct` proved of its executable. A translation that isn't proved lets it compile Rattle programs that use no threads or files.
+[The start of a proved arm64 backend](../rattle/bootstrap/arm64/README.md) is based on the AnTT version. It compiles the small language under Rattle's bootstrap backend, except for 128-bit division, functions made of it that call each other, and whole macOS programs of these that compute with floating-point numbers, use files and their arguments, and exit, each with `Correct` proved of its executable. A translation that isn't proved lets it compile Rattle programs that use no threads.
 
 Rattle's compiler still makes x86-64 programs, and proves them in AnTT against `../x86-model`. [The path to arm64 for Rattle programs](../rattle/bootstrap/apple/README.md) goes through C and clang and proves nothing.

@@ -2,14 +2,15 @@
 -- Loads and runs whole files, for the cases that `arm64-run --antt` of `../../../lean/Run.lean` makes
 -- with the Lean version. Lists are packed into numbers, 64 bits for each element, the first lowest.
 from Arm64.Compare use Flags-toNat, digit
-from Arm64.MacOS.Launch use launch, permAt
+from Arm64.MacOS.Launch use
+    addresses, eightBytes, inputBytes, joined, launch, numbers, permAt, textStart
 from Arm64.MacOS.MachO use File, Image, Segment, parse
 from Arm64.MacOS.Process use Choice, Event, Process, Reply, Status, step
 from Arm64.State use Flags-ofBits
 use X86.Base.Bits
 from X86.Init use
-    Bool, List, Nat, Option, [], addNat, divNat, eqNat, false, modNat, mulNat, none, some, suc,
-    zero, if◌then◌else◌, ◌#◌, ◌&&◌, ◌*◌, ◌++◌, ◌+◌, ◌/◌, ◌==◌, ◌^◌, ◌∷◌
+    BitVec, Bool, List, Nat, Option, [], addNat, divNat, eqNat, false, modNat, mulNat, none, some,
+    suc, zero, if◌then◌else◌, ◌#◌, ◌%◌, ◌&&◌, ◌*◌, ◌++◌, ◌+◌, ◌/◌, ◌==◌, ◌^◌, ◌∷◌
 use X86.Std.List
 
 -- `f` with another byte in one place
@@ -40,7 +41,12 @@ replyOf zero errno = Reply.done
 replyOf (suc zero) errno = Reply.fails (errno # 64)
 replyOf (suc (suc _)) errno = Reply.kills
 
--- Of six numbers: X18, X1, the errno, the bytes sent, the kind of reply, and the flags
+-- `size` bytes made of `seed`
+unfoldable pub made-up : (size seed : Nat) → List (BitVec 8)
+made-up size seed = List.map (λ i. (seed / 256 ^ (i % 8) + 31 * i) # 8) (List.range size)
+
+-- Of nine numbers: X18, X1, the errno, the bytes sent, the kind of reply, the flags, how many bytes come
+-- and what they are made of, and the answer
 unfoldable pub choice : Nat → Choice
 choice c = record {
   x18 = digit 64 c 0;
@@ -48,6 +54,8 @@ choice c = record {
   sent = Bits.toNat (digit 64 c 3);
   reply = replyOf (Bits.toNat (digit 64 c 4)) (Bits.toNat (digit 64 c 2));
   flags = Flags-ofBits (Bits.toNat (digit 64 c 5) # 4);
+  got = made-up (Bits.toNat (digit 64 c 6)) (Bits.toNat (digit 64 c 7));
+  answer = digit 64 c 8;
 }
 
 unfoldable pub Status-toNat : Status → Nat
@@ -57,7 +65,12 @@ Status-toNat (Status.exited b) = 2 + Bits.toNat b
 Status-toNat Status.trapped = 258
 
 unfoldable pub Event-numbers : Event → List Nat
-Event-numbers e = Bits.toNat e.fd ∷ List.length e.bytes ∷ List.map Bits.toNat e.bytes
+Event-numbers (Event.wrote fd bytes) =
+    0 ∷ Bits.toNat fd ∷ List.length bytes ∷ List.map Bits.toNat bytes
+Event-numbers (Event.asked number arguments taken got answer failed) =
+    1 ∷ number ∷ List.length arguments ∷ List.map Bits.toNat arguments
+    ++ (List.length taken ∷ List.flatMap (λ l. List.length l ∷ List.map Bits.toNat l) taken
+        ++ (List.length got ∷ List.map Bits.toNat got ++ [ Bits.toNat answer, Bool-toNat failed ]))
 
 -- Takes a step for each choice. If the model has no step for one, that must be the last. `out` is what
 -- the events so far come to.
@@ -66,7 +79,7 @@ unfoldable pub walk :
 walk zero p choices out = some (out, p)
 walk (suc n) p choices out = elim (step p (choice choices)) [
   | none ↦ if n == 0 then some (out, p) else none
-  | some r ↦ walk n r.1 (choices / 2 ^ 384) (out ++ List.flatMap Event-numbers r.0)
+  | some r ↦ walk n r.1 (choices / 2 ^ 576) (out ++ List.flatMap Event-numbers r.0)
 ]
 
 unfoldable pub Process-toNat : Process → Nat
@@ -77,10 +90,11 @@ Process-toNat p = packed (
     ∷ List.map (λ r. Bits.toNat (p.machine.regs.x (r # 5))) (List.range 32))
 
 -- Whether `n` choices lead from the start of the file to these events and this state
-unfoldable pub travels : File → (n choices out last : Nat) → Bool
-travels f n choices out last = elim (parse f) [
+unfoldable pub travels :
+    File → (arguments variables : List (List (BitVec 8))) (n choices out last : Nat) → Bool
+travels f arguments variables n choices out last = elim (parse f) [
   | none ↦ false
-  | some image ↦ elim (walk n (launch f image) choices []) [
+  | some image ↦ elim (walk n (launch f image arguments variables) choices []) [
     | none ↦ false
     | some r ↦ packed r.0 == out && Process-toNat r.1 == last
   ]
@@ -88,6 +102,7 @@ travels f n choices out last = elim (parse f) [
 
 -- `unfolding Arm64.Unfold.all all` evaluates a case.
 unfoldable pub all : Unit {0}
-unfolding launch permAt patched packed Bool-toNat Segment-numbers Option-image replyOf choice
-    Status-toNat Event-numbers walk Process-toNat travels
+unfolding launch permAt addresses joined eightBytes numbers textStart inputBytes patched packed
+    made-up Bool-toNat Segment-numbers Option-image replyOf choice Status-toNat Event-numbers walk
+    Process-toNat travels
 all = tt

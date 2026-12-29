@@ -94,7 +94,7 @@ def hints(main, lines):
     calls = [int(it.split()[1]) for text in lines.values() for it in text if it.startswith("calls ")]
     most = max(calls, default=0)
     # The backend's own functions come first, and then one for each number of arguments: `caller_number (suc most)`
-    numbers = [(it, 11 + most + 1 + n) for n, it in enumerate(of_kind["function"])]
+    numbers = [(it, 27 + most + 1 + n) for n, it in enumerate(of_kind["function"])]
     numbers += [(it, n) for n, it in enumerate(of_kind["filled"] + of_kind["empty"])]
     entries = sorted((int(lines[it][0].split()[1]), it, n) for it, n in numbers)
     if len({it[0] for it in entries}) != len(entries):

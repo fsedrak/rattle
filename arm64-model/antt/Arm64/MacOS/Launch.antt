@@ -1,46 +1,92 @@
 -- SPDX-License-Identifier: Apache-2.0
 -- A process in which a file has just started. It shows that `Started` can be met.
 from Arm64.MacOS.MachO use File, Image, Segment, byteAt, byteIn, low, parse, segmentAt
-from Arm64.MacOS.Process use Process, Started, Status, stackBytes
-from Arm64.MacOS.Safe use blt_of_lt
-from Arm64.State use Perm, put
+from Arm64.MacOS.Process use Process, Started, Status, Table, stackBytes
+from Arm64.MacOS.Safe use append_nil, blt_of_lt
+from Arm64.Proofs.Memory use read_of_bytes
+from Arm64.State use Memory, Perm, put, read
 from Prim.Native.Nat use ◌<◌, ◌≤◌
+use X86.Base.Bits
 from X86.Init use
-    BitVec, Bool, List, Nat, Option, addBits, addNat, eqBits, false, modNat, none, refl, some,
-    subBits, subNat, suc, true, if◌then◌else◌, ◌#◌, ◌&&◌, ◌+◌, ◌-◌, ◌^◌, ◌∷◌, ◌≡◌
+    BitVec, Bool, List, Nat, Option, [], addBits, addNat, divNat, eqBits, false, modNat, mulNat,
+    none, refl, some, subBits, subNat, suc, true, zero, if◌then◌else◌, ◌#◌, ◌%◌, ◌&&◌, ◌*◌, ◌++◌,
+    ◌+◌, ◌-◌, ◌/◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≢◌
 from X86.Proofs.Basics use and_left, and_right, by_option
 use X86.Std.BitVec
 use X86.Std.List
 use X86.Std.Nat
 use X86.Std.Option
 from std.Option use none-ne-some, some-injective
-from std.Path use ap, ap₂, sym, ◌∙◌
+from std.Path use ap, ap₂, subst, sym, ◌∙◌
 
 abbrev pub stackTop : Nat
 stackTop = 0x160000000000
 
--- The rights at an address: those of its segment, or of the stack.
-unfoldable pub permAt : Option Segment → Nat → Perm
-permAt (some s) a = s.perm
-permAt none a =
-    if Nat.ble (stackTop - stackBytes) a && Nat.blt a stackTop
+-- The addresses of these texts, which are one after another from `start` on, and then a zero
+unfoldable pub addresses : (start : Nat) → List (List (BitVec 8)) → List Nat
+addresses start [] = [ 0 ]
+addresses start (text ∷ rest) = start ∷ addresses (start + suc (List.length text)) rest
+
+-- These texts, each with a zero after it
+unfoldable pub joined : List (List (BitVec 8)) → List (BitVec 8)
+joined [] = []
+joined (text ∷ rest) = text ++ (0 # 8 ∷ joined rest)
+
+unfoldable pub eightBytes : Nat → List (BitVec 8)
+eightBytes n = [ n # 8, (n / 2 ^ 8) # 8, (n / 2 ^ 16) # 8, (n / 2 ^ 24) # 8, (n / 2 ^ 32) # 8,
+    (n / 2 ^ 40) # 8, (n / 2 ^ 48) # 8, (n / 2 ^ 56) # 8 ]
+
+unfoldable pub numbers : List Nat → List (BitVec 8)
+numbers [] = []
+numbers (n ∷ rest) = eightBytes n ++ numbers rest
+
+-- Where the texts start: after the two tables with their addresses
+unfoldable pub textStart : (arguments variables : List (List (BitVec 8))) → Nat
+textStart arguments variables =
+    stackTop + 8 * suc (List.length arguments) + 8 * suc (List.length variables)
+
+-- What is at SP and after it: the table of the arguments, that of the variables, and the texts
+unfoldable pub inputBytes : (arguments variables : List (List (BitVec 8))) → List (BitVec 8)
+inputBytes arguments variables =
+    let start = textStart arguments variables in
+    numbers (addresses start arguments)
+    ++ (numbers (addresses (start + List.length (joined arguments)) variables)
+        ++ (joined arguments ++ joined variables))
+
+-- The rights at an address: those of its segment, or of the stack, which ends at `top`.
+unfoldable pub permAt : (top : Nat) → Option Segment → Nat → Perm
+permAt top (some s) a = s.perm
+permAt top none a =
+    if Nat.ble (stackTop - stackBytes) a && Nat.blt a top
     then record { read = true; write = true; exec = false }
     else record { read = false; write = false; exec = false }
 
--- No slide, empty registers, and nothing in memory but the image and a stack of zeros.
-unfoldable pub launch : File → Image → Process
-launch f image = record {
+-- No slide, and nothing in the registers and memory but the image, a stack of zeros, and these arguments
+-- and variables
+unfoldable pub launch : File → Image → (arguments variables : List (List (BitVec 8))) → Process
+launch f image arguments variables = record {
   status = Status.running;
   machine = record {
     regs = record {
-      x = put (λ _. 0 # 64) (31 # 5) (stackTop # 64);
+      x =
+          put
+            (put
+              (put (put (λ _. 0 # 64) (31 # 5) (stackTop # 64)) (0 # 5)
+                (List.length arguments # 64))
+              (1 # 5) (stackTop # 64))
+            (2 # 5) ((stackTop + 8 * suc (List.length arguments)) # 64);
       v = λ _. 0 # 128;
       pc = image.entry # 64;
       flags = record { n = false; z = false; c = false; v = false };
     };
     mem = record {
-      byte = λ a. Option.getD (byteAt image f (BitVec.toNat a)) (0 # 8);
-      perm = λ a. permAt (segmentAt image (BitVec.toNat a)) (BitVec.toNat a);
+      byte = λ a.
+          if Nat.ble stackTop (BitVec.toNat a)
+          then List.getD (inputBytes arguments variables) (BitVec.toNat a - stackTop) (0 # 8)
+          else Option.getD (byteAt image f (BitVec.toNat a)) (0 # 8);
+      perm = λ a.
+          permAt (stackTop + List.length (inputBytes arguments variables))
+            (segmentAt image (BitVec.toNat a)) (BitVec.toNat a);
     };
   };
 }
@@ -99,44 +145,390 @@ under : (i : Nat) → i < stackBytes → BitVec.toNat (stackTop # 64 - suc i # 6
 unfolding BitVec.sub BitVec.ofNat BitVec.toNat
 under i h = omega h
 
--- `launch` is a start that `Correct` is about. `parse` accepts no segment that ends higher.
-pub launch_started : (f : File) (image : Image)
+-- ## The bytes of the inputs
+
+length-append : {A : Type 0} (a b : List A) → List.length (a ++ b) ≡ List.length a + List.length b
+length-append [] b = omega
+length-append (x ∷ a) b = omega (length-append a b)
+
+get_left : {A : Type 0} (a b : List A) (i : Nat) (x : A)
+    → List.get? a i ≡ some x
+    → List.get? (a ++ b) i ≡ some x
+get_left [] b i x h = absurd (none-ne-some x h)
+get_left (y ∷ a) b zero x h = h
+get_left (y ∷ a) b (suc i) x h = get_left a b i x h
+
+get_right :
+    {A : Type 0} (a b : List A) (i : Nat) → List.get? (a ++ b) (List.length a + i) ≡ List.get? b i
+get_right [] b i = ap (List.get? b) omega
+get_right (y ∷ a) b i =
+    ap (List.get? (y ∷ a ++ b)) {y = suc (List.length a + i)} omega ∙ get_right a b i
+
+get_less : {A : Type 0} (a : List A) (i : Nat) (x : A) → List.get? a i ≡ some x → i < List.length a
+get_less [] i x h = absurd (none-ne-some x h)
+get_less (y ∷ a) zero x h = omega
+get_less (y ∷ a) (suc i) x h = omega (get_less a i x h)
+
+addresses_length : (start : Nat) (texts : List (List (BitVec 8)))
+    → List.length (addresses start texts) ≡ suc (List.length texts)
+unfolding addresses
+addresses_length start [] = refl
+addresses_length start (text ∷ rest) =
+    ap suc (addresses_length (start + suc (List.length text)) rest)
+
+numbers_length : (l : List Nat) → List.length (numbers l) ≡ 8 * List.length l
+unfolding numbers eightBytes
+numbers_length [] = refl
+numbers_length (n ∷ rest) = omega (numbers_length rest)
+
+table_length : (start : Nat) (texts : List (List (BitVec 8)))
+    → List.length (numbers (addresses start texts)) ≡ 8 * suc (List.length texts)
+table_length start texts =
+    numbers_length (addresses start texts) ∙ ap (8 *◌) (addresses_length start texts)
+
+-- Byte `k` of a number is there, as a read of eight bytes wants it.
+eight_at : (n k : Nat) → k < 8 → List.get? (eightBytes n) k ≡ some (Bits.slice (n # 64) (8 * k) 8)
+unfolding eightBytes Bits.slice Bits.zext BitVec.◌>>>◌ BitVec.setWidth BitVec.ofNat BitVec.toNat
+eight_at n zero less = ap some (BitVec.ext _ _ omega)
+eight_at n (suc zero) less = ap some (BitVec.ext _ _ omega)
+eight_at n (suc (suc zero)) less = ap some (BitVec.ext _ _ omega)
+eight_at n (suc (suc (suc zero))) less = ap some (BitVec.ext _ _ omega)
+eight_at n (suc (suc (suc (suc zero)))) less = ap some (BitVec.ext _ _ omega)
+eight_at n (suc (suc (suc (suc (suc zero))))) less = ap some (BitVec.ext _ _ omega)
+eight_at n (suc (suc (suc (suc (suc (suc zero)))))) less = ap some (BitVec.ext _ _ omega)
+eight_at n (suc (suc (suc (suc (suc (suc (suc zero))))))) less = ap some (BitVec.ext _ _ omega)
+eight_at n (suc (suc (suc (suc (suc (suc (suc (suc k)))))))) less = absurd omega
+
+number_at : (l : List Nat) (i k n : Nat)
+    → List.get? l i ≡ some n
+    → k < 8
+    → List.get? (numbers l) (8 * i + k) ≡ some (Bits.slice (n # 64) (8 * k) 8)
+unfolding numbers eightBytes
+number_at [] i k n h less = absurd (none-ne-some n h)
+number_at (m ∷ l) zero k n h less =
+    ap (List.get? (eightBytes m ++ numbers l)) (none_before k)
+    ∙ get_left (eightBytes m) (numbers l) k _
+        (ap (λ m. List.get? (eightBytes m) k) (some-injective _ _ h) ∙ eight_at n k less)
+  where
+    none_before : (k : Nat) → 8 * 0 + k ≡ k
+    none_before k = omega
+number_at (m ∷ l) (suc i) k n h less =
+    ap (List.get? (eightBytes m ++ numbers l)) (next m i k)
+    ∙ get_right (eightBytes m) (numbers l) (8 * i + k)
+    ∙ number_at l i k n h less
+  where
+    next : (m i k : Nat) → 8 * suc i + k ≡ List.length (eightBytes m) + (8 * i + k)
+    next m i k = omega (eight m)
+      where
+        eight : (m : Nat) → List.length (eightBytes m) ≡ 8
+        eight m = numbers_length [ m ]
+
+last_address : (start : Nat) (texts : List (List (BitVec 8)))
+    → List.get? (addresses start texts) (List.length texts) ≡ some 0
+unfolding addresses
+last_address start [] = refl
+last_address start (text ∷ rest) = last_address (start + suc (List.length text)) rest
+
+-- Text `i` is where its address says.
+text_at : (texts : List (List (BitVec 8))) (start i : Nat) (text : List (BitVec 8))
+    → List.get? texts i ≡ some text
+    → (offset : Nat) × (List.get? (addresses start texts) i ≡ some (start + offset))
+      × (offset + List.length text < List.length (joined texts))
+      × ((k : Nat) (b : BitVec 8)
+          → List.get? text k ≡ some b
+          → List.get? (joined texts) (offset + k) ≡ some b)
+      × (List.get? (joined texts) (offset + List.length text) ≡ some (0 # 8))
+unfolding addresses joined
+text_at [] start i text h = absurd (none-ne-some text h)
+text_at (t ∷ texts) start zero text h =
+    let same = some-injective _ _ h in
+    subst
+      (λ text.
+        (offset : Nat) × (some start ≡ some (start + offset))
+        × (offset + List.length text < List.length (t ++ (0 # 8 ∷ joined texts)))
+        × ((k : Nat) (b : BitVec 8)
+            → List.get? text k ≡ some b
+            → List.get? (t ++ (0 # 8 ∷ joined texts)) (offset + k) ≡ some b)
+        × (List.get? (t ++ (0 # 8 ∷ joined texts)) (offset + List.length text) ≡ some (0 # 8)))
+      same (0, ap some omega, omega (length-append t (0 # 8 ∷ joined texts)),
+        λ k b there.
+          ap (List.get? (t ++ 0 # 8 ∷ joined texts)) (none_before k)
+          ∙ get_left t (0 # 8 ∷ joined texts) k b there,
+        ap (List.get? (t ++ (0 # 8 ∷ joined texts))) (plus_none (List.length t))
+          ∙ get_right t (0 # 8 ∷ joined texts) 0)
+  where
+    plus_none : (n : Nat) → 0 + n ≡ n + 0
+    plus_none n = omega
+
+    none_before : (k : Nat) → 0 + k ≡ k
+    none_before k = omega
+text_at (t ∷ texts) start (suc i) text h =
+    let (offset, address, less, bytes, last) =
+      text_at texts (start + suc (List.length t)) i text h in
+    let over : (k : Nat)
+        → List.get? (t ++ (0 # 8 ∷ joined texts)) (suc (List.length t) + offset + k)
+          ≡ List.get? (joined texts) (offset + k) =
+      λ k.
+        ap (List.get? (t ++ (0 # 8 ∷ joined texts))) (moved (List.length t) offset k)
+        ∙ get_right t (0 # 8 ∷ joined texts) (suc (offset + k)) in
+    (suc (List.length t) + offset, address ∙ ap some omega,
+      omega (less, length-append t (0 # 8 ∷ joined texts)), λ k b there. over k ∙ bytes k b there,
+      over (List.length text) ∙ last)
+  where
+    moved : (n offset k : Nat) → suc n + offset + k ≡ n + suc (offset + k)
+    moved n offset k = omega
+
+place : (n i k : Nat) → (stackTop + n + 8 * i) # 64 + k # 64 ≡ (stackTop + (n + (8 * i + k))) # 64
+unfolding BitVec.add BitVec.ofNat BitVec.toNat
+place n i k = BitVec.ext _ _ omega
+
+-- A table and its texts in memory from `stackTop` on
+table_of :
+    (m : Memory) (texts : List (List (BitVec 8))) (bytes before between after : List (BitVec 8))
+    (start : Nat)
+    → bytes ≡ before ++ (numbers (addresses start texts) ++ (between ++ (joined texts ++ after)))
+    → start ≡ stackTop + List.length before + 8 * suc (List.length texts) + List.length between
+    → ((i : Nat) (b : BitVec 8) → List.get? bytes i ≡ some b → m.byte ((stackTop + i) # 64) ≡ b)
+    → List.length bytes < 2 ^ 40
+    → ((i k : Nat) (text : List (BitVec 8)) (b : BitVec 8)
+        → List.get? texts i ≡ some text
+        → List.get? text k ≡ some b
+        → b ≢ 0 # 8)
+    → Table m stackTop (stackTop + List.length bytes) (stackTop + List.length before) texts
+table_of m texts bytes before between after start whole is_start has small no_zero =
+    let table = numbers (addresses start texts) in
+    let late = between ++ (joined texts ++ after) in
+    let size : List.length bytes
+        ≡ List.length before
+          + (8 * suc (List.length texts)
+              + (List.length between + (List.length (joined texts) + List.length after))) =
+      omega (ap List.length whole, length-append before (table ++ late), length-append table late,
+        table_length start texts, length-append between (joined texts ++ after),
+        length-append (joined texts) after) in
+    let word : (i n : Nat)
+        → List.get? (addresses start texts) i ≡ some n
+        → read m ((stackTop + List.length before + 8 * i) # 64) 8 ≡ n # 64 =
+      λ i n there. read_of_bytes 8 m _ (n # 64) λ k less.
+        ap m.byte (place (List.length before) i k)
+        ∙ has _ _ (
+            ap (λ l. List.get? l (List.length before + (8 * i + k))) whole
+            ∙ get_right before (table ++ late) (8 * i + k)
+            ∙ get_left table late (8 * i + k) _
+                (number_at (addresses start texts) i k n there less)) in
+    let text_byte : (o : Nat) (b : BitVec 8)
+        → List.get? (joined texts) o ≡ some b
+        → m.byte ((start + o) # 64) ≡ b =
+      λ o b there.
+        ap (λ a. m.byte (a # 64))
+          {y = stackTop + (List.length before + (List.length table + (List.length between + o)))}
+          (omega (is_start, table_length start texts))
+        ∙ has _ _ (
+            ap
+              (λ l.
+                List.get? l (List.length before + (List.length table + (List.length between + o))))
+              whole
+            ∙ get_right before (table ++ late) _
+            ∙ get_right table late _
+            ∙ get_right between (joined texts ++ after) o
+            ∙ get_left (joined texts) after o b there) in
+    record {
+      above = omega;
+      below = omega size;
+      each = λ i text there.
+          let (offset, address, less, letters, last) = text_at texts start i text there in
+          (start + offset, word i _ address, omega is_start, omega (is_start, less, size),
+            λ k b here.
+              (ap (λ a. m.byte (a # 64)) (grouped start offset k)
+                  ∙ text_byte (offset + k) b (letters k b here),
+                no_zero i k text b there here),
+            ap (λ a. m.byte (a # 64)) (grouped start offset (List.length text))
+              ∙ text_byte (offset + List.length text) _ last);
+      last = word (List.length texts) 0 (last_address start texts);
+    }
+  where
+    grouped : (a b c : Nat) → a + b + c ≡ a + (b + c)
+    grouped a b c = omega
+
+start_is : (arguments variables : List (List (BitVec 8)))
+    → textStart arguments variables
+      ≡ stackTop + 8 * suc (List.length arguments) + 8 * suc (List.length variables)
+unfolding textStart
+start_is arguments variables = refl
+
+sizes : (arguments variables : List (List (BitVec 8)))
+    → List.length (inputBytes arguments variables)
+      ≡ 8 * suc (List.length arguments)
+        + (8 * suc (List.length variables)
+            + (List.length (joined arguments) + List.length (joined variables)))
+unfolding inputBytes
+sizes arguments variables =
+    let start = textStart arguments variables in
+    let first = numbers (addresses start arguments) in
+    let second = numbers (addresses (start + List.length (joined arguments)) variables) in
+    omega (length-append first (second ++ (joined arguments ++ joined variables)),
+      length-append second (joined arguments ++ joined variables),
+      length-append (joined arguments) (joined variables), table_length start arguments,
+      table_length (start + List.length (joined arguments)) variables)
+
+over : (i : Nat) → i < 2 ^ 40 → BitVec.toNat (stackTop # 64 + i # 64) ≡ stackTop + i
+unfolding BitVec.add BitVec.ofNat BitVec.toNat
+over i h = omega h
+
+on_stack : (image : Image) (bytes : List (BitVec 8)) (a n : Nat)
+    → low image.segments ≡ true
+    → n ≡ a
+    → stackTop - stackBytes ≤ a
+    → a < stackTop + List.length bytes
+    → permAt (stackTop + List.length bytes) (segmentAt image n) n
+      ≡ record { read = true; write = true; exec = false }
+unfolding permAt
+on_stack image bytes a n small is above below =
+    ap₂ (permAt (stackTop + List.length bytes))
+      (ap (segmentAt image) is ∙ outside image a small (omega above)) is
+    ∙ λ j.
+        if Nat.ble_of_le (stackTop - stackBytes) a above j
+          && blt_of_lt a (stackTop + List.length bytes) below j
+        then record { read = true; write = true; exec = false }
+        else record { read = false; write = false; exec = false }
+
+bytes_are : (arguments variables : List (List (BitVec 8)))
+    → inputBytes arguments variables
+      ≡ numbers (addresses (textStart arguments variables) arguments)
+        ++ (numbers
+              (addresses (textStart arguments variables + List.length (joined arguments)) variables)
+            ++ (joined arguments ++ joined variables))
+unfolding inputBytes
+bytes_are arguments variables = refl
+
+-- `launch` is a start that `Correct` is about, for all arguments and variables of less than 2^40 bytes.
+-- `parse` accepts no segment that ends higher.
+pub launch_started : (f : File) (image : Image) (arguments variables : List (List (BitVec 8)))
     → parse f ≡ some image
     → low image.segments ≡ true
-    → Started f image (0 # 64) (launch f image)
-unfolding launch put permAt BitVec.add BitVec.ofNat BitVec.toNat
-launch_started f image parsed small = record {
-  parsed = parsed;
-  running = refl;
-  slideAligned = refl;
-  slideLow = omega;
-  loaded = record {
-    perm =
-        λ a s e. ap₂ permAt (ap (segmentAt image) (at_zero a (inside image a s small e)) ∙ e) refl;
-    byte = λ a b e.
-        ap (λ o. Option.getD o (0 # 8))
-          (ap (byteAt image f) (at_zero a (with_byte f image a b small e)) ∙ e);
-  };
-  pc = BitVec.ext _ _ omega;
-  stackAligned = refl;
-  stackLow = (omega, omega);
-  stack = λ i h.
-      ap₂ permAt (ap (segmentAt image) (under i h) ∙ outside image _ small (omega h)) (under i h)
-      ∙ λ j.
-          if Nat.ble_of_le (stackTop - stackBytes) (stackTop - suc i) (omega h) j
-            && blt_of_lt (stackTop - suc i) stackTop omega j
-          then record { read = true; write = true; exec = false }
-          else record { read = false; write = false; exec = false };
-  apart = λ i a h here e.
-      by_option (segmentAt image a) (λ n. absurd (missing (segmentAt image a) n here))
-        λ s q.
-          collide i a h (inside image a s small q)
-            (sym (under i h) ∙ ap BitVec.toNat e ∙ at_zero a (inside image a s small q));
-}
+    → List.length (inputBytes arguments variables) < 2 ^ 40
+    → List.length arguments < 2 ^ 31
+    → ((i k : Nat) (text : List (BitVec 8)) (b : BitVec 8)
+        → List.get? (arguments ++ variables) i ≡ some text
+        → List.get? text k ≡ some b
+        → b ≢ 0 # 8)
+    → Started f image
+        (0 # 64)
+        (record {
+          arguments = arguments;
+          variables = variables;
+          room = List.length (inputBytes arguments variables);
+        })
+        (launch f image arguments variables)
+unfolding launch put permAt BitVec.add BitVec.ofNat BitVec.toNat Bits.zext BitVec.setWidth
+launch_started f image arguments variables parsed small few_bytes few no_zero =
+    let bytes = inputBytes arguments variables in
+    let start = textStart arguments variables in
+    let first = numbers (addresses start arguments) in
+    let second = numbers (addresses (start + List.length (joined arguments)) variables) in
+    let m = (launch f image arguments variables).machine.mem in
+    let size : List.length bytes
+        ≡ 8 * suc (List.length arguments)
+          + (8 * suc (List.length variables)
+              + (List.length (joined arguments) + List.length (joined variables))) =
+      sizes arguments variables in
+    let has : (i : Nat) (b : BitVec 8)
+        → List.get? bytes i ≡ some b
+        → m.byte ((stackTop + i) # 64) ≡ b =
+      λ i b there.
+        let is : (stackTop + i) % 2 ^ 64 ≡ stackTop + i =
+          omega (get_less bytes i b there, few_bytes) in
+        (λ j.
+          if Nat.ble stackTop (is j)
+          then List.getD bytes (is j - stackTop) (0 # 8)
+          else Option.getD (byteAt image f (is j)) (0 # 8))
+        ∙ (λ j.
+            if Nat.ble_of_le stackTop (stackTop + i) omega j
+            then List.getD bytes (stackTop + i - stackTop) (0 # 8)
+            else Option.getD (byteAt image f (stackTop + i)) (0 # 8))
+        ∙ ap (λ i. List.getD bytes i (0 # 8)) omega
+        ∙ ap (λ o. Option.getD o (0 # 8)) there in
+    let top : stackTop % 2 ^ 64 ≡ stackTop = refl in
+    record {
+      parsed = parsed;
+      running = refl;
+      slideAligned = refl;
+      slideLow = omega;
+      loaded = record {
+        perm = λ a s e.
+            ap₂ (permAt (stackTop + List.length bytes))
+              (ap (segmentAt image) (at_zero a (inside image a s small e)) ∙ e) refl;
+        byte = λ a b e.
+            let less = with_byte f image a b small e in
+            let is = at_zero a less in
+            (λ j.
+              if Nat.ble stackTop (is j)
+              then List.getD bytes (is j - stackTop) (0 # 8)
+              else Option.getD (byteAt image f (is j)) (0 # 8))
+            ∙ (λ j.
+                if ble_false stackTop a (omega less) j
+                then List.getD bytes (a - stackTop) (0 # 8)
+                else Option.getD (byteAt image f a) (0 # 8))
+            ∙ ap (λ o. Option.getD o (0 # 8)) e;
+      };
+      pc = BitVec.ext _ _ omega;
+      stackAligned = refl;
+      stackLow = (omega, omega);
+      stack = λ i h.
+          on_stack image bytes (stackTop - suc i) (BitVec.toNat (stackTop # 64 - suc i # 64)) small
+            (under i h) (omega h) omega;
+      apart = λ i a h here e.
+          by_option (segmentAt image a) (λ n. absurd (missing (segmentAt image a) n here))
+            λ s q.
+              collide i a h (inside image a s small q)
+                (sym (under i h) ∙ ap BitVec.toNat e ∙ at_zero a (inside image a s small q));
+      roomLow = omega few_bytes;
+      room = λ i h.
+          on_stack image bytes (stackTop + i) (BitVec.toNat (stackTop # 64 + i # 64)) small
+            (over i (omega (h, few_bytes))) omega (omega h);
+      roomApart = λ i a h here e.
+          by_option (segmentAt image a) (λ n. absurd (missing (segmentAt image a) n here))
+            λ s q. collide_above i a (inside image a s small q) (
+              sym (over i (omega (h, few_bytes)))
+              ∙ ap BitVec.toNat e
+              ∙ at_zero a (inside image a s small q));
+      few = few;
+      count = BitVec.ext _ _ omega;
+      arguments =
+          table_of m arguments bytes [] second (joined variables) start
+            (bytes_are arguments variables)
+            (omega (start_is arguments variables,
+              table_length (start + List.length (joined arguments)) variables))
+            has few_bytes
+            λ i k text b there here.
+              no_zero i k text b (get_left arguments variables i text there) here;
+      variables =
+          subst (λ table. Table m stackTop (stackTop + List.length bytes) table variables)
+            {x = stackTop + List.length first}
+            (omega (table_length start arguments, size, few_bytes))
+            (table_of m variables bytes first (joined arguments) []
+              (start + List.length (joined arguments))
+              (bytes_are arguments variables
+                ∙ ap (λ l. first ++ (second ++ (joined arguments ++ l)))
+                    (sym (append_nil (joined variables))))
+              (omega (start_is arguments variables, table_length start arguments)) has few_bytes
+              λ i k text b there here.
+                no_zero (List.length arguments + i) k text b
+                  (get_right arguments variables i ∙ there) here);
+    }
   where
+    ble_false : (a b : Nat) → b < a → Nat.ble a b ≡ false
+    ble_false a b less = go (Nat.ble a b) refl
+      where
+        go : (t : Bool) → Nat.ble a b ≡ t → t ≡ false
+        go true is = absurd (omega (Nat.le_of_ble a b is, less))
+        go false is = refl
+
     missing : (o : Option Segment) → o ≡ none → Option.isSome o ≡ true → ⊥
     missing none n t = grind
     missing (some s) n t = none-ne-some s (sym n)
 
     collide : (i a : Nat) → i < stackBytes → a < 2 ^ 40 → stackTop - suc i ≡ a → ⊥
     collide i a p q r = omega
+
+    collide_above : (i a : Nat) → a < 2 ^ 40 → stackTop + i ≡ a → ⊥
+    collide_above i a q r = omega

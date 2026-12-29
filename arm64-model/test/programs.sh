@@ -23,6 +23,24 @@ for name in hello numbers trap; do
   done
 done
 
+# Files, arguments and variables, where macOS answers the model's calls too
+clang -O1 -Wall -o "$work/kernel" ../test/kernel.c
+printf 'some text\n%2000s\n' end > "$work/text"
+for level in 0 1 2 3 s; do
+  # clang would call libSystem's strlen.
+  clang "-O$level" -fno-stack-protector -fno-builtin -Wall -o "$work/files" ../example/files.c
+  given=(./files text nowhere . "" text)
+  (
+    cd "$work"
+    status=0; echo "from the input" | env -i ONE=1 TWO= "${given[@]}" > out 2> err || status=$?
+    model=0; echo "from the input" | env -i ONE=1 TWO= ./kernel "$run" "${given[@]}" > model-out 2> model-err || model=$?
+    if cmp out model-out && cmp err model-err && [[ $status == "$model" && $status == 46 ]]
+    then echo "files -O$level: same output, status $status"
+    else echo "files -O$level: DIFFERS (status $status, model $model)"; cat model-err; exit 1
+    fi
+  )
+done
+
 refuse() {
   status=0; "$run" "$1" > "$work/out" 2>&1 || status=$?
   [[ $status == 65 ]] || { echo "$2 was not refused"; exit 1; }

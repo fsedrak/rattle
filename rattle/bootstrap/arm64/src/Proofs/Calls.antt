@@ -1,0 +1,592 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The system calls of `ask`, and `quit`, from the instruction before SVC on.
+
+from Arm64.Exec use holds
+from Arm64.MacOS.Calls use Call, Extent, Extent-size, Passed, callOf, fill, pathBytes
+use Arm64.MacOS.Process as Process
+from Arm64.MacOS.Process use
+    Event, Status, argument, bytesAt, event, fits, readable, returned, sizeOf, taken, usable
+use Arm64.MacOS.Safe as Safe
+from Arm64.MacOS.Safe use blt_of_lt
+from Arm64.Machine use Machine
+from Arm64.Proofs.Memory use allows_congr, read_congr
+from Arm64.Proofs.Run use CodeAt, get?_lt, run_movz, toNat_wordAt, wordAt, wordAt_next
+from Arm64.Proofs.Words use toNat_plus
+from Arm64.State use Flags, Memory, Perm, allows
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌<◌, ◌^◌, ◌≤◌
+from RattleArm64.Assembly use both, words
+from RattleArm64.Functions use ask_code, exit_number, quit_code
+from RattleArm64.Meaning use
+    Bytes, CanFill, CanRead, Gives, Returns, Tells, Usable, answer_of, asked_for, bytes_at,
+    extent_size, filled, filled_at, passed_size, path_size
+from RattleArm64.Proofs.Asking use
+    Asked, above_zero, answer_there, byte_of, holds_when, in_range, inside, negated, number_of,
+    others_stay, run_svc, well_formed
+from RattleArm64.Proofs.Instructions use run_negate_unless
+from RattleArm64.Proofs.Memory use Has, address_number, allows_all, next_address, number_address
+from RattleArm64.Proofs.Scene use
+    Goes, Lies, Setting, Stands, bare, differs, lies_head, lies_tail, put_register, register,
+    stands_at, stands_on, step_bare
+from RattleArm64.Proofs.Stores use words_length
+from RattleMiniProof.Machine.Meaning use AllIn
+use X86.Base.Bits
+from X86.Init use
+    BitVec, addBits, addNat, eqBits, eqNat, inl, inr, modNat, subBits, subNat, if◌then◌else◌, ~~~◌,
+    ◌#◌, ◌%◌, ◌+◌, ◌-◌, ◌==◌, ◌⊎◌
+from X86.Proofs.Basics use and_right, beq_false_of_ne, beq_self, eq_of_beq, map_congr_left
+use X86.Std.BitVec
+from X86.Std.BitVec use toNat, toNat_lt
+use X86.Std.List
+from X86.Std.List use get?, length
+use X86.Std.Nat
+use X86.Std.Option
+from native.Bool use eqb, leb, ltb
+from native.Decide use dec_lt, ℕ_discrete
+from std.Bool use Bool, cond, false, false≢true, true, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use ◌≢◌
+from std.Option use Option, none, some
+from std.Path use ap, ap₂, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- How many bytes there are
+
+zero_byte : (x : BitVec 8) (n : ℕ) → toNat x ≡ n → (x == 0 # 8) ≡ eqb n 0
+unfolding BitVec.ofNat BitVec.toNat
+zero_byte x n is = elim (ℕ_discrete n 0) [
+  | yes none_there ↦
+      ap (◌== 0 # 8) (BitVec.ext x (0 # 8) (omega (is, none_there)))
+      ∙ beq_self (0 # 8)
+      ∙ eqb_yes n none_there
+  | no other ↦
+      beq_false_of_ne x (0 # 8) (λ same. other (sym is ∙ ap (toNat {n = 8}) same)) ∙ eqb_no n other
+]
+  where
+    eqb_yes : (n : ℕ) → n ≡ 0 → true ≡ eqb n 0
+    eqb_yes n h = grind
+
+    eqb_no : (n : ℕ) → n ≢ 0 → false ≡ eqb n 0
+    eqb_no n h = grind
+
+path_is : (m : Memory) (bytes : Bytes) (most a : ℕ)
+    → Has m bytes
+    → a + path_size a most bytes ≤ 2 ^ 47
+    → pathBytes m (a # 64) most ≡ path_size a most bytes
+unfolding pathBytes path_size
+path_is m bytes zero a has low = refl
+path_is m bytes (suc most) a has low =
+    ap (λ b. if b then 1 else suc (pathBytes m (a # 64 + 1 # 64) most))
+      (zero_byte (m.byte (a # 64)) (bytes a) (has a omega))
+    ∙ go (path_is m bytes most (a + 1) has) (eqb (bytes a) 0) low
+  where
+    go :
+        (a + 1 + path_size (a + 1) most bytes ≤ 2 ^ 47
+          → pathBytes m ((a + 1) # 64) most ≡ path_size (a + 1) most bytes)
+        → (b : Bool) → a + cond b 1 (suc (path_size (a + 1) most bytes)) ≤ 2 ^ 47
+        → (if b then 1 else suc (pathBytes m (a # 64 + 1 # 64) most))
+          ≡ cond b 1 (suc (path_size (a + 1) most bytes))
+    go rest true low = refl
+    go rest false low =
+        ap (λ a. suc (pathBytes m a most)) (next_address a 1) ∙ ap suc (rest (omega low))
+
+ltb_true : (a b : ℕ) → ltb a b ≡ true → a < b
+ltb_true a b h = grind
+
+leb_true : (a b : ℕ) → leb a b ≡ true → a ≤ b
+leb_true a b h = grind
+
+-- The machine's registers have these arguments.
+abbrev pub Given : (t : Machine) (given : ℕ → ℕ) (count : ℕ) → Type 0
+Given t given count = (n : ℕ) → n < count → register t n ≡ given n
+
+extent_is : (t : Machine) (bytes : Bytes) (given : ℕ → ℕ) (count index : ℕ) (extent : Extent)
+    → Has t.mem bytes
+    → Given t given count
+    → inside count (record { index = index; extent = extent }) ≡ true
+    → given index + extent_size given (given index) extent bytes ≤ 2 ^ 47
+    → Extent-size t.mem (argument t) (argument t index) extent
+      ≡ extent_size given (given index) extent bytes
+unfolding Extent-size argument extent_size inside
+extent_is t bytes given count index Extent.path has are ok low =
+    ap (λ a. pathBytes t.mem a 1024)
+      (number_of (t.regs.x (index # 5)) _ (are index (ltb_true _ _ (both ok).0)))
+    ∙ path_is t.mem bytes 1024 (given index) has low
+extent_is t bytes given count index (Extent.argument j) has are ok low =
+    are j (ltb_true _ _ (both ok).1)
+extent_is t bytes given count index (Extent.exactly n) has are ok low = refl
+
+abbrev pub Fine : (count : ℕ) (given : ℕ → ℕ) → Passed → Bytes → Type 0
+Fine count given it bytes =
+    (inside count it ≡ true) × (given it.index + passed_size given it bytes ≤ 2 ^ 47)
+
+size_is : (t : Machine) (bytes : Bytes) (given : ℕ → ℕ) (count : ℕ) (it : Passed)
+    → Has t.mem bytes
+    → Given t given count
+    → Fine count given it bytes
+    → sizeOf t it ≡ passed_size given it bytes
+unfolding sizeOf
+size_is t bytes given count it has are fine =
+    extent_is t bytes given count it.index it.extent has are fine.0 fine.1
+
+address_is : (t : Machine) (bytes : Bytes) (given : ℕ → ℕ) (count : ℕ) (it : Passed)
+    → Given t given count
+    → Fine count given it bytes
+    → argument t it.index ≡ given it.index # 64
+unfolding argument inside
+address_is t bytes given count it are fine =
+    number_of (t.regs.x (it.index # 5)) _ (are it.index (ltb_true _ _ (both fine.0).0))
+
+-- ---- What macOS may use
+
+usable_is : (m : Memory) (right : Perm → Bool) (a : BitVec 64) (from n : ℕ)
+    → a ≡ from # 64
+    → n < 2 ^ 31
+    → from + n ≤ 2 ^ 47
+    → ((k : ℕ) → k < n → right (m.perm ((from + k) # 64)) ≡ true)
+    → usable m right a n ≡ true
+unfolding usable
+usable_is m right a from n is few low each =
+    let place : toNat a ≡ from = ap toNat is ∙ address_number from omega in
+    λ j.
+      (blt_of_lt n (2 ^ 31) few j && Nat.ble_of_le (toNat a + n) (2 ^ 47) (omega (place, low)) j)
+      && (ap (λ a. allows m right a n) is ∙ allows_all m right from n each) j
+
+mod _ (at : Setting) {i : ℕ} {bytes : Bytes} {t : Machine} (it : Stands at i bytes t)
+    (given : ℕ → ℕ) (count : ℕ) (are : Given t given count) where
+  reads_all : (reads : List Passed)
+      → List.all reads (inside count) ≡ true
+      → CanRead at.rights.may_read given bytes reads
+      → List.all reads (λ it. usable t.mem (λ p. p.read) (argument t it.index) (sizeOf t it)) ≡ true
+  unfolding CanRead
+  reads_all [] ok can = refl
+  reads_all (one ∷ rest) ok can =
+      let ((few, low, may), others) = can in
+      let fine : Fine count given one bytes = ((both ok).0, low) in
+      λ j.
+        (ap (usable t.mem (λ p. p.read) (argument t one.index))
+              (size_is t bytes given count one it.has are fine)
+            ∙ usable_is t.mem (λ p. p.read) (argument t one.index) (given one.index)
+                (passed_size given one bytes) (address_is t bytes given count one are fine) few low
+                λ k less.
+                  ap (λ perm. (perm ((given one.index + k) # 64)).read) it.perms
+                  ∙ (at.reads (given one.index + k) (may (given one.index + k) omega omega)).1)
+          j
+        && reads_all rest (both ok).1 others j
+
+  taken_all : (reads : List Passed)
+      → List.all reads (inside count) ≡ true
+      → CanRead at.rights.may_read given bytes reads
+      → List.map (λ it. bytesAt t.mem (argument t it.index) (sizeOf t it)) reads
+        ≡ List.map (λ it. bytes_at (given it.index) (passed_size given it bytes) bytes) reads
+  unfolding CanRead bytesAt
+  taken_all [] ok can = refl
+  taken_all (one ∷ rest) ok can =
+      let ((few, low, may), others) = can in
+      let fine : Fine count given one bytes = ((both ok).0, low) in
+      let from = given one.index in
+      let n = passed_size given one bytes in
+      ap₂ ◌∷◌
+        (ap₂ (bytesAt t.mem) (address_is t bytes given count one are fine)
+            (size_is t bytes given count one it.has are fine)
+          ∙ map_congr_left _ _ (List.range n) λ k there.
+            let less = (in_range 0 n k there).1 in
+            ap t.mem.byte (next_address from k)
+            ∙ byte_of _ _ (it.has (from + k) (omega (less, low))))
+        (taken_all rest (both ok).1 others)
+
+  fills_one : (one : Passed)
+      → inside count one ≡ true
+      → Usable at.rights.may_write (given one.index) (passed_size given one bytes)
+      → usable t.mem (λ p. p.write) (argument t one.index) (sizeOf t one) ≡ true
+  fills_one one ok can =
+      let (few, low, may) = can in
+      let fine : Fine count given one bytes = (ok, low) in
+      ap (usable t.mem (λ p. p.write) (argument t one.index))
+        (size_is t bytes given count one it.has are fine)
+      ∙ usable_is t.mem (λ p. p.write) (argument t one.index) (given one.index)
+          (passed_size given one bytes) (address_is t bytes given count one are fine) few low
+          λ k less.
+            ap (λ perm. (perm ((given one.index + k) # 64)).write) it.perms
+            ∙ (at.writes (given one.index + k) (may (given one.index + k) omega omega)).1
+
+  arguments_are :
+      count ≤ 8
+      → List.map (argument t) (List.range count) ≡ List.map (λ i. given i # 64) (List.range count)
+  unfolding argument
+  arguments_are few =
+      map_congr_left _ _ (List.range count)
+        λ k there. number_of (t.regs.x (k # 5)) _ (are k (omega (in_range 0 count k there).1))
+
+-- ---- Memory after it
+
+nothing_there : {A : Type 0} (l : List A) (k : ℕ) → length l ≤ k → get? l k ≡ none
+nothing_there [] k less = refl
+nothing_there (x ∷ l) zero less = absurd omega
+nothing_there (x ∷ l) (suc k) less = nothing_there l k omega
+
+something_there : (l : List (BitVec 8)) (k : ℕ) (old : BitVec 8)
+    → k < length l
+    → Option.getD (get? l k) old ≡ List.getD l k (0 # 8)
+something_there [] k old less = absurd omega
+something_there (x ∷ l) zero old less = refl
+something_there (x ∷ l) (suc k) old less = something_there l k old omega
+
+further : (a from : ℕ)
+    → a < 2 ^ 64
+    → from ≤ 2 ^ 47
+    → toNat (a # 64 - from # 64) ≡ (a + (2 ^ 64 - from)) % 2 ^ 64
+unfolding BitVec.sub BitVec.ofNat BitVec.toNat
+further a from small low = omega
+
+fill_byte : (m : Memory) (got : List (BitVec 8)) (a from : ℕ)
+    → a < 2 ^ 64
+    → from + length got ≤ 2 ^ 47
+    → (a < from) ⊎ (from + length got ≤ a)
+    → (fill m (from # 64) got).byte (a # 64) ≡ m.byte (a # 64)
+unfolding fill
+fill_byte m got a from small low (inl before) =
+    ap (λ o. Option.getD o (m.byte (a # 64)))
+      (nothing_there got _ (omega (further a from small omega, before)))
+fill_byte m got a from small low (inr behind) =
+    ap (λ o. Option.getD o (m.byte (a # 64)))
+      (nothing_there got _ (omega (further a from small omega, behind)))
+
+is_there : (m : Memory) (got : List (BitVec 8)) (a from : ℕ)
+    → toNat (a # 64 - from # 64) ≡ a - from
+    → a < from + length got
+    → from ≤ a
+    → (fill m (from # 64) got).byte (a # 64) ≡ List.getD got (a - from) (0 # 8)
+unfolding fill
+is_there m got a from is under above =
+    ap (λ k. Option.getD (get? got k) (m.byte (a # 64))) is
+    ∙ something_there got (a - from) (m.byte (a # 64)) (omega (under, above))
+
+has_filled : (m : Memory) (bytes : Bytes) (got : List (BitVec 8)) (from : ℕ)
+    → from + length got ≤ 2 ^ 47
+    → Has m bytes
+    → Has (fill m (from # 64) got) (filled_at from got bytes)
+unfolding filled_at
+has_filled m bytes got from low has a small = elim (dec_lt a from) [
+  | yes before ↦
+      ap toNat (fill_byte m got a from small low (inl before)) ∙ has a small ∙ outside omega
+  | no after ↦ elim (dec_lt a (from + length got)) [
+    | yes within ↦ ap toNat (there omega within) ∙ in_it omega within
+    | no behind ↦
+        ap toNat (fill_byte m got a from small low (inr omega)) ∙ has a small ∙ outside omega
+  ]
+]
+  where
+    outside :
+        ¬ ((from ≤ a) × (a < from + length got))
+        → bytes a
+          ≡ cond
+              (leb from a && ltb a (from + length got))
+              (toNat (List.getD got (a - from) (0 # 8)))
+              (bytes a)
+    outside other = go (leb from a && ltb a (from + length got)) refl
+      where
+        go : (b : Bool)
+            → (leb from a && ltb a (from + length got)) ≡ b
+            → bytes a ≡ cond b (toNat (List.getD got (a - from) (0 # 8))) (bytes a)
+        go false _ = refl
+        go true is = absurd (
+            other (leb_true from a (both {a = leb from a} is).0,
+              ltb_true a (from + length got) (both {a = leb from a} is).1))
+
+    in_it :
+        from ≤ a
+        → a < from + length got
+        → toNat (List.getD got (a - from) (0 # 8))
+          ≡ cond
+              (leb from a && ltb a (from + length got))
+              (toNat (List.getD got (a - from) (0 # 8)))
+              (bytes a)
+    in_it above under = grind
+
+    there :
+        from ≤ a
+        → a < from + length got
+        → (fill m (from # 64) got).byte (a # 64) ≡ List.getD got (a - from) (0 # 8)
+    there above under =
+        is_there m got a from (further a from small omega ∙ omega (small, above, low)) under above
+
+mod _ (at : Setting) where
+  -- Code is where nothing may be written.
+  fill_keeps_code : (m : Memory) (got : List (BitVec 8)) (from : ℕ)
+      → from + length got ≤ 2 ^ 47
+      → AllIn at.rights.may_write from (length got)
+      → CodeAt m at.entry (words at.code)
+      → CodeAt (fill m (from # 64) got) at.entry (words at.code)
+  unfolding fill
+  fill_keeps_code m got from low may it = record {
+    aligned = it.aligned;
+    low = it.low;
+    words = λ i w found.
+        let less = get?_lt (words at.code) i w found in
+        let place = toNat_wordAt at.entry i (length (words at.code)) it.low less in
+        read_congr (fill m (from # 64) got) m (wordAt at.entry i) 4 (λ k small.
+          let x = toNat at.entry + (4 * i + k) in
+          let one : toNat (wordAt at.entry i + k # 64) ≡ x =
+            toNat_plus (wordAt at.entry i) k (omega (place, it.low, less, small)) ∙ omega place in
+          let is : wordAt at.entry i + k # 64 ≡ x # 64 = number_of _ x one in
+          ap (fill m (from # 64) got).byte is
+          ∙ fill_byte m got x from (omega (it.low, less, small)) low
+              (away x (omega (words_length at.code, less, small)))
+          ∙ ap m.byte (sym is))
+        ∙ it.words i w found;
+    rights = λ i less.
+        allows_congr (fill m (from # 64) got) m (λ p. p.exec) (wordAt at.entry i) 4 refl
+        ∙ it.rights i less;
+  }
+    where
+      away : (x : ℕ)
+          → (toNat at.entry ≤ x) × (x < toNat at.entry + 4 * length at.code)
+          → (x < from) ⊎ (from + length got ≤ x)
+      away x inside_it = elim (dec_lt x from) [
+        | yes before ↦ inl before
+        | no after ↦ elim (dec_lt x (from + length got)) [
+          | no behind ↦ inr omega
+          | yes within ↦ elim ((at.writes x (may x omega within)).2) [
+            | inl low_one ↦ absurd (omega (low_one, inside_it.0))
+            | inr high_one ↦ absurd (omega (high_one, inside_it.1))
+          ]
+        ]
+      ]
+
+  stands_filled : {i : ℕ} {bytes : Bytes} {t : Machine} (got : List (BitVec 8)) (from : ℕ)
+      → from + length got ≤ 2 ^ 47
+      → AllIn at.rights.may_write from (length got)
+      → Stands at i bytes t
+      → Stands at i (filled_at from got bytes) (record t { mem = fill t.mem (from # 64) got })
+  unfolding fill
+  stands_filled {t = t} got from low may it = record {
+    place = it.place;
+    pointer = it.pointer;
+    thread = it.thread;
+    image = it.image;
+    loaded = fill_keeps_code t.mem got from low may it.loaded;
+    perms = it.perms;
+    has = has_filled t.mem _ got from low it.has;
+    stack = it.stack;
+    others = it.others;
+    link = it.link;
+  }
+
+-- ---- What can come of a call
+
+zeros : ℕ → List (BitVec 8)
+zeros zero = []
+zeros (suc n) = 0 # 8 ∷ zeros n
+
+zeros_length : (n : ℕ) → length (zeros n) ≡ n
+unfolding zeros
+zeros_length zero = refl
+zeros_length (suc n) = ap suc (zeros_length n)
+
+abbrev example_of : Option Passed → List (BitVec 8)
+example_of none = []
+example_of (some it) = elim it.extent [ Extent.exactly n ↦ zeros n | _ ↦ [] ]
+
+example_gives : (given : ℕ → ℕ) (bytes : Bytes) (fills : Option Passed)
+    → Gives given bytes fills (example_of fills)
+unfolding Gives extent_size
+example_gives given bytes none = refl
+example_gives given bytes (some it) = go it.extent
+  where
+    go : (extent : Extent)
+        → length (elim extent [ Extent.exactly n ↦ zeros n | _ ↦ [] ])
+          ≤ extent_size given (given it.index) extent bytes
+    go Extent.path = omega
+    go (Extent.argument _) = omega
+    go (Extent.exactly n) = omega (zeros_length n)
+
+example_answers : (fills : Option Passed) → Process.answers (example_of fills) (0 # 64) fills ≡ true
+unfolding Process.answers Process.answersAs
+example_answers none = refl
+example_answers (some it) = go it.extent
+  where
+    go : (extent : Extent)
+        → Process.answersAs (elim extent [ Extent.exactly n ↦ zeros n | _ ↦ [] ]) (0 # 64) extent
+          ≡ true
+    go Extent.path = refl
+    go (Extent.argument _) = beq_self (0 # 64)
+    go (Extent.exactly n) = ap (◌== n) (zeros_length n) ∙ beq_self n
+
+small_length : (x : BitVec 64) (n : ℕ) → n < 2 ^ 31 → x ≡ n # 64 → toNat x ≡ n
+small_length x n small is = ap toNat is ∙ address_number n omega
+
+mod _ (given : ℕ → ℕ) (bytes : Bytes) (kind : Call) (may : ℕ → Bool) where
+  returns_is : (got : List (BitVec 8)) (x0 : BitVec 64) (failed : Bool)
+      → CanFill may given bytes kind.fills
+      → Gives given bytes kind.fills got
+      → Safe.Answered kind got x0 failed
+      → Returns kind.fills got (toNat x0) failed
+  unfolding Safe.Answered Returns Tells Process.answers Process.answersAs CanFill Gives
+  returns_is got x0 true can gives came = (above_zero x0 came.0, came.1)
+  returns_is got x0 false can gives came = go kind.fills can gives came
+    where
+      tells : (extent : Extent)
+          → length got < 2 ^ 31
+          → Process.answersAs got x0 extent ≡ true
+          → Tells got (toNat x0) extent
+      tells Extent.path few came = tt
+      tells (Extent.argument _) few came = small_length x0 (length got) few (eq_of_beq _ _ came)
+      tells (Extent.exactly n) few came = eq_of_beq _ _ came
+
+      go : (fills : Option Passed)
+          → CanFill may given bytes fills
+          → Gives given bytes fills got
+          → Process.answers got x0 fills ≡ true
+          → Returns fills got (toNat x0) false
+      go none can gives came = toNat_lt x0
+      go (some it) can gives came = (toNat_lt x0, tells it.extent (omega (gives, can.0)) came)
+
+mod _ (at : Setting) {i : ℕ} {bytes : Bytes} {t : Machine} (it : Stands at i bytes t)
+    (given : ℕ → ℕ) (count : ℕ) (are : Given t given count) where
+  fits_is : (fills : Option Passed) (got : List (BitVec 8))
+      → elim fills [ some it ↦ inside count it | none ↦ true ] ≡ true
+      → CanFill at.rights.may_write given bytes fills
+      → Gives given bytes fills got
+      → fits t got fills ≡ true
+  unfolding fits CanFill Gives
+  fits_is none got ok can gives = ap (λ l. length l == 0) gives
+  fits_is (some one) got ok can gives =
+      let size = size_is t bytes given count one it.has are (ok, can.1) in
+      λ j.
+        fills_one at it given count are one ok can j
+        && Nat.ble_of_le (length got) (sizeOf t one) (omega (size, gives)) j
+
+  gives_is : (fills : Option Passed) (got : List (BitVec 8))
+      → elim fills [ some it ↦ inside count it | none ↦ true ] ≡ true
+      → CanFill at.rights.may_write given bytes fills
+      → fits t got fills ≡ true
+      → Gives given bytes fills got
+  unfolding fits CanFill Gives
+  gives_is none [] ok can fit = refl
+  gives_is none (x ∷ got) ok can fit = absurd (omega (eq_of_beq (length (x ∷ got)) 0 fit))
+  gives_is (some one) got ok can fit =
+      let size = size_is t bytes given count one it.has are (ok, can.1) in
+      omega (size, Nat.le_of_ble (length got) (sizeOf t one) (and_right _ _ fit))
+
+  stands_after : (fills : Option Passed) (got : List (BitVec 8))
+      → elim fills [ some it ↦ inside count it | none ↦ true ] ≡ true
+      → CanFill at.rights.may_write given bytes fills
+      → Gives given bytes fills got
+      → Stands at i (filled given fills got bytes) (record t { mem = Process.filled t got fills })
+  unfolding Process.filled filled CanFill Gives
+  stands_after none got ok can gives = it
+  stands_after (some one) got ok can gives =
+      subst
+        (λ a.
+          Stands at i (filled_at (given one.index) got bytes) (record t { mem = fill t.mem a got }))
+        (sym (address_is t bytes given count one are (ok, can.1)))
+        (stands_filled at got (given one.index) (omega (gives, can.1))
+          (λ a above under. can.2 a above (omega (under, gives))) it)
+
+wide : (n : ℕ) → n < 2 ^ 16 → toNat (Bits.zext 64 (n # 16)) ≡ n
+unfolding Bits.zext BitVec.setWidth BitVec.ofNat BitVec.toNat
+wide n small = omega small
+
+chosen : (x : BitVec 64) (failed : Bool) (flags : Flags)
+    → (failed ≡ true → x ≢ 0 # 64)
+    → toNat (if holds (3 # 4) (record flags { c = failed }) then x else ~~~ x + 1 # 64)
+      ≡ answer_of (toNat x) failed
+unfolding answer_of
+chosen x false flags other =
+    ap (λ b. toNat (if b then x else ~~~ x + 1 # 64)) (holds_when flags false)
+chosen x true flags other =
+    ap (λ b. toNat (if b then x else ~~~ x + 1 # 64)) (holds_when flags true)
+    ∙ negated x (other refl)
+
+pub low_byte : (x : BitVec 64) (n : ℕ) → toNat x ≡ n → Bits.zext 8 x ≡ n # 8
+unfolding Bits.zext BitVec.setWidth BitVec.ofNat BitVec.toNat
+low_byte x n is = BitVec.ext _ _ (omega is)
+
+mod _ {P : List Event → Machine → Type 0} {stops : Status → List Event → Type 0}
+    (asked : Asked P stops) (at : Setting) where
+  pub runs_call :
+      {i : ℕ} {out : List Event} {bytes : Bytes} {s : Machine} (kind : Call) (given : ℕ → ℕ)
+      → well_formed kind ≡ true
+      → callOf kind.number ≡ some kind
+      → Stands at i bytes s
+      → Lies at.code i (ask_code kind.number)
+      → Given s given kind.count
+      → CanRead at.rights.may_read given bytes kind.reads
+      → CanFill at.rights.may_write given bytes kind.fills
+      → ((got : List (BitVec 8)) (x0 : ℕ) (failed : Bool) (out' : List Event)
+          → Gives given bytes kind.fills got
+          → Returns kind.fills got x0 failed
+          → out' ≡ out ++ [ asked_for kind given bytes got x0 failed ]
+          → (t : Machine) → Stands at (i + 3) (filled given kind.fills got bytes) t
+          → register t 0 ≡ answer_of x0 failed
+          → Goes (P out') t)
+      → Goes (P out) s
+  unfolding ask_code returned readable event taken asked_for well_formed Safe.Answered
+  runs_call {i} {out} {bytes} {s} kind given wf known it lies are can_read can_fill rest =
+      let ok = both wf in
+      let small = ltb_true kind.number (2 ^ 16) (both ok.0).0 in
+      let ok2 = both ok.1 in
+      let ok3 = both ok2.1 in
+      let count = kind.count in
+      let few = leb_true count 8 ok2.0 in
+      put_register at 16 omega it (lies_head lies)
+        (run_movz s (kind.number # 16) (16 # 5) (differs 16 31 omega omega omega))
+        λ t it1 number same.
+          let nonzero = differs 0 31 omega omega omega in
+          let l2 = lies_tail lies in
+          let are1 : Given t given count = λ n less. same n omega omega ∙ are n less in
+          asked.calls out t kind (step_bare at (bare at it1) (lies_head l2) ∙ run_svc t)
+            (number_of _ kind.number (number ∙ wide kind.number small)) wf known
+            (reads_all at it1 given count are1 kind.reads ok3.0 can_read) (example_of kind.fills)
+            (0 # 64)
+            (fits_is at it1 given count are1 kind.fills (example_of kind.fills) ok3.1 can_fill
+              (example_gives given bytes kind.fills))
+            (example_answers kind.fills)
+            λ got c x0 failed fit came.
+              let gives = gives_is at it1 given count are1 kind.fills got ok3.1 can_fill fit in
+              let t' : Machine = record t { mem = Process.filled t got kind.fills } in
+              let r = returned t' c x0 failed in
+              let now = filled given kind.fills got bytes in
+              let it2 : Stands at (suc (suc i)) now r =
+                stands_on at (suc (suc i)) r.regs
+                  (stands_after at it1 given count are1 kind.fills got ok3.1 can_fill gives)
+                  (wordAt_next at.entry (suc i) t.regs.pc it1.place) (others_stay t' c x0 failed) in
+              put_register at 0 omega it2 (lies_head (lies_tail l2))
+                (run_negate_unless r (3 # 4) (0 # 5) (0 # 5) (0 # 5) nonzero nonzero nonzero)
+                λ u it3 value _.
+                  rest got (toNat x0) failed _ gives
+                    (returns_is given bytes kind at.rights.may_write got x0 failed can_fill gives
+                      came)
+                    (λ j.
+                      out
+                      ++ [ Event.asked kind.number (arguments_are at it1 given count are1 few j)
+                            (taken_all at it1 given count are1 kind.reads ok3.0 can_read j) got
+                            (sym (number_address x0) j) failed ])
+                    u (stands_at at omega it3)
+                    (value
+                      ∙ ap (λ x. toNat (if holds (3 # 4) r.regs.flags then x else ~~~ x + 1 # 64))
+                          (answer_there t' c x0 failed)
+                      ∙ chosen x0 failed c.flags (is_not_zero got x0 failed came))
+    where
+      is_not_zero : (got : List (BitVec 8)) (x0 : BitVec 64) (failed : Bool)
+          → Safe.Answered kind got x0 failed
+          → failed ≡ true
+          → x0 ≢ 0 # 64
+      is_not_zero got x0 true came _ = came.0
+      is_not_zero got x0 false came h = absurd (false≢true h)
+
+  pub runs_quit : {i : ℕ} {out : List Event} {bytes : Bytes} {s : Machine} (status : ℕ)
+      → Stands at i bytes s
+      → Lies at.code i quit_code
+      → register s 0 ≡ status
+      → stops (Status.exited (status # 8)) out
+      → Goes (P out) s
+  unfolding quit_code
+  runs_quit {i} {out} {s = s} status it lies is wanted =
+      put_register at 16 omega it (lies_head lies)
+        (run_movz s (exit_number # 16) (16 # 5) (differs 16 31 omega omega omega))
+        λ t it1 number same.
+          asked.ends out t (step_bare at (bare at it1) (lies_head (lies_tail lies)) ∙ run_svc t)
+            (number_of _ 1 (number ∙ wide 1 omega))
+            (subst (λ b. stops (Status.exited b) out)
+              (sym (low_byte _ status (same 0 omega omega ∙ is))) wanted)

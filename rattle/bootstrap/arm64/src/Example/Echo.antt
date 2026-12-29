@@ -1,0 +1,364 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A program that reads, looks at its arguments and exits early, and a proof about its executable file.
+
+from Arm64.MacOS.Calls use Call, Extent, callOf, calls
+from Arm64.MacOS.Process use Correct, Event, Inputs, Status
+from Prim.Native.Nat use ℕ, ◌%◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Instructions use Bits64
+from Rattle.assembler.specs.Machine use load, stored
+from RattleArm64.Example.Hello use byte_again, one_by_one
+from RattleArm64.Functions use Function, Statement, spilled_count
+from RattleArm64.Meaning use
+    Bytes, Called, CanFill, CanPass, CanRead, Gives, Returns, Runs, Tells, answer_of, asked_for,
+    entered, extent_size, filled, filled_at, given_by, spilled, written_to
+from RattleArm64.Program use Program, data_start, file, links, stack_size
+from RattleArm64.Proofs.Arguments use load_apart, load_same, load_stored, stored_apart
+from RattleArm64.Proofs.Asking use in_range
+from RattleArm64.Theorem.Programs use
+    Begins, Means, data_is_mine, is_mine, programs_correct, stack_is_mine, world_of
+from RattleMini.Item use Item
+from RattleMini.Words use Binary, Word
+from RattleMiniProof.Machine.Meaning use AllIn, CanCompute, apply, value
+from X86.Init use BitVec, addNat, inl, inr, ◌#◌, ◌+◌, ◌⊎◌
+from X86.Proofs.Basics use map_congr_left
+use X86.Std.BitVec
+from X86.Std.BitVec use toNat
+use X86.Std.List
+from X86.Std.List use length
+from native.Bool use leb, ltb
+from native.Decide use dec_lt
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use ◌≢◌
+from std.Option use some, some-injective
+from std.Path use ap, refl, subst, ◌∙◌, ◌≡◌
+
+arguments : Word
+arguments = Word.load Bits64 (Word.below 8)
+
+answer : Word
+answer = Word.below 32
+
+-- Reads at most 16 bytes from standard input and writes them to standard output. Then it exits with the
+-- number of its arguments, or with 1 if it couldn't read.
+pub main : Function
+main = record {
+  parameters = 3;
+  size = 32;
+  body =
+      Statement.then
+        (Statement.ask 3 [ Word.number 0, Word.address_of (Item.static_item 0), Word.number 16 ]
+          answer)
+        (Statement.branch (Word.binary Binary.is_below (Word.number 16) (Word.load Bits64 answer))
+          (Statement.quit (Word.number 1))
+          (Statement.then
+            (Statement.write (Word.number 1) (Word.address_of (Item.static_item 0))
+              (Word.load Bits64 answer) answer)
+            (Statement.quit arguments)));
+}
+
+pub echo : Program
+echo = record { functions = [ main ]; initial = []; size = 16; statics = [ 0 ] }
+
+-- A `read` of at most 16 bytes from standard input to address `a`
+abbrev pub reading : (a : ℕ) (got : List (BitVec 8)) (x0 : ℕ) (failed : Bool) → Event
+reading a got x0 failed = Event.asked 3 [ 0 # 64, a # 64, 16 # 64 ] [] got (x0 # 64) failed
+
+-- It read these bytes, and so many of them went to standard output.
+abbrev pub Echoed : (got : List (BitVec 8)) (sent : ℕ) → List Event → Type 0
+Echoed got sent out =
+    (a : ℕ) × (sent ≤ length got)
+    × (out ≡ [ reading a got (length got) false, Event.wrote (1 # 32) (List.take sent got) ])
+
+abbrev pub Refused : List Event → Type 0
+Refused out = (a : ℕ) × (got : List (BitVec 8)) × (error : ℕ) × (out ≡ [ reading a got error true ])
+
+-- Whatever is there to read, it exits with the number of its arguments and has written a beginning of what it
+-- read, or with 1 if it couldn't read, or it was killed because nobody reads what it writes.
+abbrev pub echoes : Inputs → Status → List Event → Type 0
+echoes inputs (Status.exited code) out =
+    ((code ≡ length inputs.arguments # 8)
+      × (got : List (BitVec 8)) × (sent : ℕ) × Echoed got sent out)
+    ⊎ ((code ≡ 1 # 8) × Refused out)
+echoes _ Status.killed out = (got : List (BitVec 8)) × (sent : ℕ) × Echoed got sent out
+echoes _ _ out = ⊥
+
+pub echo_links : links echo ≡ true
+unfolding RattleArm64.Unfold.all echo main answer arguments
+echo_links = refl
+
+abbrev known : Call
+known = record {
+  number = 3;
+  count = 3;
+  reads = [];
+  fills = some (record { index = 1; extent = Extent.argument 2 });
+}
+
+is_known : callOf 3 ≡ some known
+unfolding callOf calls
+is_known = refl
+
+low_same : (a b : ℕ) → a % 2 ^ 32 ≡ b → a # 8 ≡ b # 8
+unfolding BitVec.ofNat toNat
+low_same a b is = BitVec.ext _ _ (omega is)
+
+is_there : (from i : ℕ) (got : List (BitVec 8)) (bytes : Bytes)
+    → i < length got
+    → filled_at from got bytes (from + i) ≡ toNat (List.getD got i (0 # 8))
+unfolding filled_at
+is_there from i got bytes less =
+    let same : from + i - from ≡ i = omega in
+    let h : (leb from (from + i) && ltb (from + i) (from + length got)) ≡ true = grind in
+    ap (λ b. cond b (toNat (List.getD got (from + i - from) (0 # 8))) (bytes (from + i))) h
+    ∙ ap (λ n. toNat (List.getD got n (0 # 8))) same
+
+elsewhere : (from b : ℕ) (got : List (BitVec 8)) (bytes : Bytes)
+    → (b < from) ⊎ (from + length got ≤ b)
+    → filled_at from got bytes b ≡ bytes b
+unfolding filled_at
+elsewhere from b got bytes apart = grind
+
+mod _ (image top : ℕ) (inputs : Inputs) (given : ℕ → ℕ) (bytes : Bytes)
+    (begins : Begins echo image top inputs given bytes) where
+  from : ℕ
+  from = image + data_start
+
+  outside :
+      (i a : ℕ) → i < 16 → top - stack_size ≤ a → a + 8 ≤ top → (from + i < a) ⊎ (a + 8 ≤ from + i)
+  unfolding from echo
+  outside i a few above under = elim (dec_lt (from + i) a) [
+    | yes before ↦ inl before
+    | no from_a ↦ elim (dec_lt (from + i) (a + 8)) [
+      | no past ↦ inr (omega past)
+      | yes inside ↦
+          elim (begins.apart (from + i) (omega (from_a, above)) (omega (inside, under))) [
+            | inl low ↦ absurd (omega low)
+            | inr high ↦ absurd (omega (high, few))
+          ]
+    ]
+  ]
+
+  written : (got : List (BitVec 8)) (sent a word : ℕ) (now : Bytes)
+      → length got ≤ 16
+      → sent ≤ length got
+      → top - stack_size ≤ a
+      → a + 8 ≤ top
+      → List.map (λ i. stored 8 a word (filled_at from got now) (from + i) # 8) (List.range sent)
+        ≡ List.take sent got
+  written got sent a word now few less above under =
+      map_congr_left _ _ (List.range sent) (λ i there.
+        let here : i < length got = omega ((in_range 0 sent i there).1, less) in
+        ap (◌# 8) (
+          stored_apart 8 a word (filled_at from got now) (from + i)
+            (outside i a (omega (here, few)) above under)
+          ∙ is_there from i got now here)
+        ∙ byte_again (List.getD got i (0 # 8)))
+      ∙ one_by_one got 0 sent (omega less)
+
+  before_it : (b : ℕ) → b < image + data_start → b < from
+  unfolding from
+  before_it b h = h
+
+  past_it : (b size : ℕ) → image + data_start + echo.size ≤ b → size ≤ 16 → from + size ≤ b
+  unfolding from echo
+  past_it b size h few = omega (h, few)
+
+  -- What `read` puts into memory doesn't change a word of the stack.
+  unread : (a : ℕ) (got : List (BitVec 8)) (now : Bytes)
+      → length got ≤ 16
+      → top - stack_size ≤ a
+      → a + 8 ≤ top
+      → load 8 a (filled_at from got now) ≡ load 8 a now
+  unread a got now few above under = load_same 8 a (filled_at from got now) now λ b low high.
+      elsewhere from b got now (elim (begins.apart b (omega (low, above)) (omega (high, under))) [
+        | inl before ↦ inl (before_it b before)
+        | inr past ↦ inr (past_it b (length got) past few)
+      ])
+
+two_events : (all first : List Event) (a b a' b' : Event)
+    → all ≡ first ++ [ b ]
+    → first ≡ [ a ]
+    → a ≡ a'
+    → b ≡ b'
+    → all ≡ [ a', b' ]
+two_events all first a b a' b' h k p q = h ∙ ap (◌++ [ b ]) k ∙ λ j. [ p j, q j ]
+
+-- What X0 has after the call, as the program sees it
+abbrev Answered : (got : List (BitVec 8)) (x0 : ℕ) (failed : Bool) → Type 0
+Answered got x0 true = (0 < x0) × (x0 < 4096)
+Answered got x0 false = x0 ≡ length got
+
+read_enough : (got : List (BitVec 8)) (x0 : ℕ) (failed : Bool)
+    → length got ≤ 16
+    → Answered got x0 failed
+    → (failed ≡ true) ⊎ ((failed ≡ false) × (x0 ≡ length got))
+read_enough got x0 true few h = inl refl
+read_enough got x0 false few h = inr (refl, h)
+
+more_than : (now : ℕ) → 16 < now → apply Binary.is_below 16 now ≢ 0
+unfolding apply
+more_than now h = grind
+
+no_more_than : (now : ℕ) → now ≤ 16 → apply Binary.is_below 16 now ≡ 0
+unfolding apply
+no_more_than now h = grind
+
+is_small : (got : List (BitVec 8)) (x0 : ℕ) (failed : Bool)
+    → length got ≤ 16
+    → Answered got x0 failed
+    → answer_of x0 failed < 2 ^ 64
+unfolding answer_of
+is_small got x0 true few h = omega h
+is_small got x0 false few h = omega (few, h)
+
+-- If the answer is at most 16, then the call succeeded, and that is how much it read.
+no_error : (got : List (BitVec 8)) (x0 : ℕ) (failed : Bool)
+    → Answered got x0 failed
+    → answer_of x0 failed ≤ 16
+    → (failed ≡ false) × (x0 ≡ length got)
+unfolding answer_of
+no_error got x0 true h less = absurd (omega (h, less))
+no_error got x0 false h less = (refl, h)
+
+an_error : (got : List (BitVec 8)) (x0 : ℕ) (failed : Bool)
+    → length got ≤ 16
+    → Answered got x0 failed
+    → 16 < answer_of x0 failed
+    → failed ≡ true
+unfolding answer_of
+an_error got x0 true few h more = refl
+an_error got x0 false few h more = absurd (omega (few, h, more))
+
+has_answered : (got : List (BitVec 8)) (x0 : ℕ) (failed : Bool)
+    → Returns (some (record { index = 1; extent = Extent.argument 2 })) got x0 failed
+    → Answered got x0 failed
+unfolding Returns Tells
+has_answered got x0 true h = h
+has_answered got x0 false h = h.1
+
+pub means : Means echo echoes
+unfolding echo main answer arguments value CanCompute entered spilled spilled_count CanPass from
+    given_by CanRead CanFill Gives filled extent_size answer_of asked_for
+means image top inputs given bytes f begins is =
+    subst
+      (λ f.
+        Called (world_of echo image top inputs.room) (echoes inputs) f top 0 given [] bytes
+          λ result out _. echoes inputs (Status.exited (result # 8)) out)
+      (some-injective _ _ is) (λ none_left. none_left (omega begins.stack),
+        λ room link small.
+          let pointer = top - 16 in
+          let start = image + data_start in
+          let first =
+            stored 8 (pointer - 8) (given 0)
+              (stored 8 (pointer + 8) link (stored 8 pointer 0 bytes)) in
+          let memory =
+            stored 8 (pointer - 24) (given 2) (stored 8 (pointer - 16) (given 1) first) in
+          let on_stack : (a : ℕ)
+              → top - 56 ≤ a
+              → a + 8 ≤ top
+              → AllIn (is_mine image 16 top inputs.room) a 8 =
+            λ a low high b above under.
+              stack_is_mine image 16 top inputs.room b begins.stack
+                (omega (above, low, begins.stack)) (omega (under, high)) in
+          let count_there : load 8 (pointer - 8) memory ≡ given 0 =
+            load_apart 8 (pointer - 8) 8 (pointer - 24) (given 2)
+              (stored 8 (pointer - 16) (given 1) first) (omega begins.stack)
+            ∙ load_apart 8 (pointer - 8) 8 (pointer - 16) (given 1) first (omega begins.stack)
+            ∙ load_stored 8 (pointer - 8) (given 0) _ begins.count.0 in
+          Runs.then
+            (λ out now.
+              (got : List (BitVec 8)) × (x0 : ℕ) × (failed : Bool) × (length got ≤ 16)
+              × Answered got x0 failed
+              × (out ≡ [ reading start got x0 failed ])
+              × (now ≡ stored 8 (pointer - 32) (answer_of x0 failed) (filled_at start got memory)))
+            (Runs.ask known _ refl is_known refl (tt, (tt, (tt, tt))) tt (omega,
+                omega begins.image_low,
+                λ a above under. data_is_mine image 16 top inputs.room a above under)
+              λ got x0 failed out' now few answered events same. (omega begins.stack,
+                on_stack (pointer - 32) (omega begins.stack) (omega begins.stack), (got, x0, failed,
+                few, has_answered got x0 failed answered, events,
+                ap (stored 8 (pointer - 32) (answer_of x0 failed)) same)))
+            λ out now facts.
+              let (got, x0, failed, few, answered, events, same) = facts in
+              let read = filled_at start got memory in
+              let is_answer : load 8 (pointer - 32) now ≡ answer_of x0 failed =
+                ap (load 8 (pointer - 32)) same
+                ∙ load_stored 8 (pointer - 32) (answer_of x0 failed) read
+                    (is_small got x0 failed few answered) in
+              let is_count : load 8 (pointer - 8) now ≡ given 0 =
+                ap (load 8 (pointer - 8)) same
+                ∙ load_apart 8 (pointer - 8) 8 (pointer - 32) (answer_of x0 failed) read
+                    (omega begins.stack)
+                ∙ unread image top inputs given bytes begins (pointer - 8) got memory few
+                    (omega begins.stack) (omega begins.stack)
+                ∙ count_there in
+              Runs.branch (tt, (omega begins.stack,
+                    on_stack (pointer - 32) (omega begins.stack) (omega begins.stack)),
+                  tt)
+                (λ more. Runs.quit refl tt (
+                  inr (refl, (start, got, x0,
+                    events
+                      ∙ ap (λ b. [ reading start got x0 b ])
+                          (elim (dec_lt 16 (load 8 (pointer - 32) now)) [
+                            | yes h ↦ an_error got x0 failed few answered (omega (h, is_answer))
+                            | no h ↦
+                                absurd (more (no_more_than (load 8 (pointer - 32) now) (omega h)))
+                          ])))))
+                λ enough.
+                  let fits : load 8 (pointer - 32) now ≤ 16 =
+                    elim (dec_lt 16 (load 8 (pointer - 32) now)) [
+                      | yes h ↦ absurd (more_than (load 8 (pointer - 32) now) h enough)
+                      | no h ↦ omega h
+                    ] in
+                  let right = no_error got x0 failed answered (omega (fits, is_answer)) in
+                  let all : load 8 (pointer - 32) now ≡ length got =
+                    is_answer ∙ ap (answer_of x0) right.0 ∙ right.1 in
+                  let printed : (sent : ℕ) (out' : List Event)
+                      → sent ≤ length got
+                      → out' ≡ out ++ [ written_to 1 start sent now ]
+                      → out' ≡ [ reading start got (length got) false,
+                          Event.wrote (1 # 32) (List.take sent got) ] =
+                    λ sent out' less events'.
+                      two_events out' out _ _ _ _ events' events
+                        (ap (λ b. reading start got x0 b) right.0
+                          ∙ ap (λ n. reading start got n false) right.1)
+                        (ap (written_to 1 start sent) same
+                          ∙ ap (Event.wrote (1 # 32)) (
+                              written image top inputs given bytes begins got sent (pointer - 32)
+                                (answer_of x0 failed) memory few less (omega begins.stack)
+                                (omega begins.stack))) in
+                  Runs.then
+                    (λ out' later.
+                      (sent : ℕ) × (sent ≤ length got)
+                      × (out' ≡ [ reading start got (length got) false,
+                          Event.wrote (1 # 32) (List.take sent got) ])
+                      × (load 8 (pointer - 8) later ≡ given 0))
+                    (Runs.write start (length got) refl refl all (tt, (tt,
+                        ((omega begins.stack,
+                          on_stack (pointer - 32) (omega begins.stack) (omega begins.stack)),
+                        tt)))
+                      (omega few) (omega (few, begins.image_low))
+                      (λ a above under.
+                        data_is_mine image 16 top inputs.room a above (omega (under, few)))
+                      λ sent out' less events'. ((got, sent, (start, less,
+                          printed sent out' less events')),
+                        λ answer came. (omega begins.stack,
+                          on_stack (pointer - 32) (omega begins.stack) (omega begins.stack), (sent,
+                          less, printed sent out' less events',
+                          load_apart 8 (pointer - 8) 8 (pointer - 32) answer now
+                              (omega begins.stack)
+                            ∙ is_count))))
+                    λ out' later facts'.
+                      let (sent, less, events', count) = facts' in
+                      Runs.quit refl (omega begins.stack,
+                          on_stack (pointer - 8) (omega begins.stack) (omega begins.stack))
+                        (inl
+                          (ap (◌# 8) count
+                              ∙ low_same (given 0) (length inputs.arguments) begins.count.1,
+                            got, sent, (start, less, events'))))
+
+-- Whatever the signature is, wherever macOS loads it, whatever it is started with, and whatever is there to read
+pub echo_correct : (signature : ℕ → BitVec 8) → Correct (file echo signature) echoes
+echo_correct = programs_correct echo echoes echo_links means

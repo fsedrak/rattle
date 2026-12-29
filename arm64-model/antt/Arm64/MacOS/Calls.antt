@@ -1,0 +1,95 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- The system calls of macOS on files, but for `write`. For each it says what macOS reads from the
+-- program's memory and where it puts something. One definition in `Process.antt` gives all of them a
+-- meaning.
+from Arm64.State use Addr, Memory
+from X86.Init use
+    BitVec, List, Nat, Option, [], addBits, addNat, eqBits, eqNat, none, some, subBits, suc, zero,
+    if◌then◌else◌, ◌#◌, ◌+◌, ◌-◌, ◌==◌, ◌∷◌
+use X86.Std.BitVec
+use X86.Std.List
+use X86.Std.Option
+
+-- How many bytes there are at an address that a program passes.
+pub data Extent : Type 0 where
+  -- A path, which ends with a zero. macOS reads no more than 1024 bytes of it.
+  path : Extent
+  -- As many as this argument says
+  argument : (index : Nat) → Extent
+  exactly : (size : Nat) → Extent
+
+-- An address that a program passes
+pub record Passed : Type 0 where
+  pub index : Nat
+  pub extent : Extent
+
+-- A system call. Its arguments are in X0 and the registers after it.
+pub record Call : Type 0 where
+  -- In X16
+  pub number : Nat
+  -- How many arguments it has
+  pub count : Nat
+  -- The arguments that are addresses of what macOS reads
+  pub reads : List Passed
+  -- The argument that is the address of what macOS puts there. If the size is an argument, macOS may put
+  -- less, and answers how much.
+  pub fills : Option Passed
+
+-- The size of `struct stat`
+abbrev pub statBytes : Nat
+statBytes = 144
+
+abbrev passed : (index : Nat) → Extent → Passed
+passed index extent = record { index = index; extent = extent }
+
+abbrev call : (number count : Nat) → List Passed → Option Passed → Call
+call number count reads fills = record {
+  number = number;
+  count = count;
+  reads = reads;
+  fills = fills;
+}
+
+unfoldable pub calls : List Call
+calls = [
+  -- read(file, to, size)
+  call 3 3 [] (some (passed 1 (Extent.argument 2))),
+  -- close(file)
+  call 6 1 [] none,
+  -- pread(file, to, size, offset)
+  call 153 4 [] (some (passed 1 (Extent.argument 2))),
+  -- pwrite(file, from, size, offset)
+  call 154 4 [ passed 1 (Extent.argument 2) ] none,
+  -- lseek(file, offset, origin)
+  call 199 3 [] none,
+  -- fstat64(file, to)
+  call 339 2 [] (some (passed 1 (Extent.exactly statBytes))),
+  -- openat(folder, path, flags, mode)
+  call 463 4 [ passed 1 Extent.path ] none,
+  -- fstatat64(folder, path, to, flags)
+  call 470 4 [ passed 1 Extent.path ] (some (passed 2 (Extent.exactly statBytes))),
+  -- unlinkat(folder, path, flags)
+  call 472 3 [ passed 1 Extent.path ] none,
+  -- renameatx_np(folder, from, folder, to, flags)
+  call 488 5 [ passed 1 Extent.path, passed 3 Extent.path ] none,
+]
+
+unfoldable pub callOf : (number : Nat) → Option Call
+callOf number = List.find? (λ call. call.number == number) calls
+
+-- How many of these bytes there are up to the first zero, and with it
+unfoldable pub pathBytes : Memory → Addr → (most : Nat) → Nat
+pathBytes m a zero = 0
+pathBytes m a (suc most) = if m.byte a == 0 # 8 then 1 else suc (pathBytes m (a + 1 # 64) most)
+
+-- How many bytes are at `a`, for these arguments
+unfoldable pub Extent-size : Memory → (Nat → BitVec 64) → Addr → Extent → Nat
+Extent-size m x a Extent.path = pathBytes m a 1024
+Extent-size m x a (Extent.argument index) = BitVec.toNat (x index)
+Extent-size m x a (Extent.exactly size) = size
+
+-- `m` with these bytes from `a`
+unfoldable pub fill : Memory → Addr → List (BitVec 8) → Memory
+fill m a bytes = record m {
+  byte = λ b. Option.getD (List.get? bytes (BitVec.toNat (b - a))) (m.byte b);
+}

@@ -3,6 +3,7 @@
 -- What functions mean: how they change memory, which holds the stack too, and what they write to files. The
 -- meaning of a word or a command is `RattleMiniProof.Machine.Meaning`'s, which the x86-64 proof uses.
 
+from Arm64.MacOS.Calls use Call, Extent, Passed, callOf
 from Arm64.MacOS.Process use Event, Status
 from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
 from Rattle.assembler.specs.Machine use load, stored
@@ -13,12 +14,14 @@ from RattleArm64.Functions use
 from RattleMini.Item use Places
 from RattleMini.Words use Command, Word
 from RattleMiniProof.Machine.Meaning use AllIn, CanCompute, CanRun, Frame, Rights, after, value
-from X86.Init use addNat, ◌#◌, ◌+◌, ◌⊎◌
+from X86.Init use BitVec, addNat, ◌#◌, ◌+◌, ◌⊎◌
+from X86.Std.BitVec use toNat
 use X86.Std.List
 from X86.Std.List use get?, length
-from std.Bool use Bool, true
+from native.Bool use eqb, leb, ltb
+from std.Bool use Bool, cond, false, true, ◌&&◌
 from std.List use List, [], ◌++◌, ◌∷◌
-from std.Option use some
+from std.Option use Option, none, some
 from std.Path use ◌≡◌
 
 -- What stays the same while a program runs
@@ -29,7 +32,7 @@ pub record World : Type 0 where
   pub thread : ℕ
   pub limit : ℕ  -- the lowest address that the stack may use
   pub rights : Rights
-  -- Whether functions may ask macOS for something. Else `write` has no meaning.
+  -- Whether functions may ask macOS for something. Else `write`, `ask` and `quit` have no meaning.
   pub may_ask : Bool
 
 -- One call of a function
@@ -81,12 +84,87 @@ abbrev pub Answers : (sent answer : ℕ) → Type 0
 Answers sent answer =
     (answer ≡ sent) ⊎ ((error : ℕ) × (0 < error) × (error < 4096) × (answer ≡ 2 ^ 64 - error))
 
+abbrev pub bytes_at : (address count : ℕ) → Bytes → List (BitVec 8)
+bytes_at address count bytes = List.map (λ i. bytes (address + i) # 8) (List.range count)
+
 -- The first `sent` bytes from `address`, to a file
 abbrev pub written_to : (file address sent : ℕ) → Bytes → Event
-written_to file address sent bytes = record {
-  fd = file # 32;
-  bytes = List.map (λ i. bytes (address + i) # 8) (List.range sent);
-}
+written_to file address sent bytes = Event.wrote (file # 32) (bytes_at address sent bytes)
+
+-- ---- The other system calls. `given` has the arguments.
+
+-- How many bytes a path has, with the zero at its end. macOS reads at most `most` of them.
+unfoldable pub path_size : (address most : ℕ) → Bytes → ℕ
+path_size address zero bytes = 0
+path_size address (suc most) bytes =
+    cond (eqb (bytes address) 0) 1 (suc (path_size (address + 1) most bytes))
+
+unfoldable pub extent_size : (given : ℕ → ℕ) (address : ℕ) → Extent → Bytes → ℕ
+extent_size given address Extent.path bytes = path_size address 1024 bytes
+extent_size given address (Extent.argument index) bytes = given index
+extent_size given address (Extent.exactly size) bytes = size
+
+-- How many bytes macOS may use at an address that it is given
+abbrev pub passed_size : (given : ℕ → ℕ) → Passed → Bytes → ℕ
+passed_size given it bytes = extent_size given (given it.index) it.extent bytes
+
+-- That the program may use them itself
+abbrev pub Usable : (may : ℕ → Bool) (address size : ℕ) → Type 0
+Usable may address size = (size < 2 ^ 31) × (address + size ≤ 2 ^ 47) × AllIn may address size
+
+unfoldable pub CanRead :
+    (may_read : ℕ → Bool) (given : ℕ → ℕ) → Bytes → (reads : List Passed) → Type 0
+CanRead may_read given bytes [] = Unit
+CanRead may_read given bytes (it ∷ rest) =
+    Usable may_read (given it.index) (passed_size given it bytes)
+    × CanRead may_read given bytes rest
+
+unfoldable pub CanFill :
+    (may_write : ℕ → Bool) (given : ℕ → ℕ) → Bytes → (fills : Option Passed) → Type 0
+CanFill may_write given bytes none = Unit
+CanFill may_write given bytes (some it) =
+    Usable may_write (given it.index) (passed_size given it bytes)
+
+-- These bytes at `address`, and the rest as it was
+unfoldable pub filled_at : (address : ℕ) → List (BitVec 8) → Bytes → Bytes
+filled_at address got bytes a =
+    cond (leb address a && ltb a (address + length got))
+      (toNat (List.getD got (a - address) (0 # 8))) (bytes a)
+
+-- What macOS may have put into memory, even if the call then failed
+unfoldable pub Gives : (given : ℕ → ℕ) → Bytes → (fills : Option Passed) → List (BitVec 8) → Type 0
+Gives given bytes none got = got ≡ []
+Gives given bytes (some it) got = length got ≤ passed_size given it bytes
+
+-- Memory after that
+unfoldable pub filled : (given : ℕ → ℕ) (fills : Option Passed) → List (BitVec 8) → Bytes → Bytes
+filled given none got bytes = bytes
+filled given (some it) got bytes = filled_at (given it.index) got bytes
+
+unfoldable pub Tells : List (BitVec 8) → (x0 : ℕ) → Extent → Type 0
+Tells got x0 Extent.path = Unit
+Tells got x0 (Extent.argument _) = x0 ≡ length got
+Tells got x0 (Extent.exactly size) = length got ≡ size
+
+-- What X0 may be then: the answer, or the number of an error. If macOS puts something into memory, it
+-- answers how much, or it is always the same.
+unfoldable pub Returns :
+    (fills : Option Passed) → List (BitVec 8) → (x0 : ℕ) (failed : Bool) → Type 0
+Returns _ got x0 true = (0 < x0) × (x0 < 4096)
+Returns none got x0 false = x0 < 2 ^ 64
+Returns (some it) got x0 false = (x0 < 2 ^ 64) × Tells got x0 it.extent
+
+-- What the program sees of it
+unfoldable pub answer_of : (x0 : ℕ) (failed : Bool) → ℕ
+answer_of x0 failed = cond failed (2 ^ 64 - x0) x0
+
+-- The call, as the model of macOS records it
+unfoldable pub asked_for :
+    Call → (given : ℕ → ℕ) → Bytes → (got : List (BitVec 8)) (x0 : ℕ) (failed : Bool) → Event
+asked_for kind given bytes got x0 failed =
+    Event.asked kind.number (List.map (λ i. given i # 64) (List.range kind.count))
+      (List.map (λ it. bytes_at (given it.index) (passed_size given it bytes) bytes) kind.reads) got
+      (x0 # 64) failed
 
 mod _ (world : World) where
   abbrev pub frame_at : (pointer : ℕ) → Frame
@@ -109,7 +187,7 @@ mod _ (world : World) where
       CanCompute (frame_at pointer) world.rights bytes a × CanPass pointer bytes rest
 
   -- `stops` is what is wanted if the program ends before its functions do: with SIGTRAP if there is no
-  -- room for a function's frame, or with SIGPIPE at a `write` that nobody can read any more.
+  -- room for a function's frame, with SIGPIPE at a `write` that nobody can read any more, or by `quit`.
   mod _ (stops : Status → List Event → Type 0) where
     -- `Runs here a out bytes wanted`: if `a` starts with these bytes in the frame `here`, and `out` has
     -- been written, then it comes to an end, and all is then as wanted. So a loop that never ends has no
@@ -209,6 +287,30 @@ mod _ (world : World) where
                       × wanted.onward out'
                           (stored 8 (value (frame_at here.pointer) bytes to) answer bytes)))
           → Runs here (Statement.write file address size to) out bytes wanted
+      ask :
+          {here : Activation} {number : ℕ} {arguments : List Word} {to : Word} {out : List Event}
+          {bytes : Bytes} {wanted : Wanted} (kind : Call) (given : ℕ → ℕ)
+          → world.may_ask ≡ true
+          → callOf number ≡ some kind
+          → given ≡ given_by here.pointer bytes arguments
+          → CanPass here.pointer bytes arguments
+          → CanRead world.rights.may_read given bytes kind.reads
+          → CanFill world.rights.may_write given bytes kind.fills
+          → ((got : List (BitVec 8)) (x0 : ℕ) (failed : Bool) (out' : List Event) (now : Bytes)
+              → Gives given bytes kind.fills got
+              → Returns kind.fills got x0 failed
+              → out' ≡ out ++ [ asked_for kind given bytes got x0 failed ]
+              → now ≡ filled given kind.fills got bytes
+              → CanCompute (frame_at here.pointer) world.rights now to
+                × AllIn world.rights.may_write (value (frame_at here.pointer) now to) 8
+                × wanted.onward out'
+                    (stored 8 (value (frame_at here.pointer) now to) (answer_of x0 failed) now))
+          → Runs here (Statement.ask number arguments to) out bytes wanted
+      quit : {here : Activation} {a : Word} {out : List Event} {bytes : Bytes} {wanted : Wanted}
+          → world.may_ask ≡ true
+          → CanCompute (frame_at here.pointer) world.rights bytes a
+          → stops (Status.exited (value (frame_at here.pointer) bytes a # 8)) out
+          → Runs here (Statement.quit a) out bytes wanted
       compute :
           {here : Activation} {op : Operation} {arguments : List Word} {to : Word}
           {out : List Event} {bytes : Bytes} {wanted : Wanted}

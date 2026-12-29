@@ -2,17 +2,21 @@
 
 -- The functions that every program has. Their numbers come before those of the program's own.
 --
+-- Those that answer for Linux about files are in `Files.antt`.
+--
 -- Pages come from the program's own memory, since the proof knows no other. They are taken one after
 -- another, and only the last can be given back.
 
 from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
 from Rattle.assembler.specs.Instructions use Bits64, Bits8
 from RattleArm64.Functions use Function, Statement, parameter, spilled_count
-from RattleArm64Front.Draft use
-    Routine, divide, float_remainder, from_long, map_pages, remap_pages, to_long, unmap_pages,
-    write_file
+from RattleArm64Front.Draft use inputs_number, map_pages, routine_number, trap_number
+from RattleArm64Front.Files use
+    answer_function, close_function, long_status_function, look_function, open_function,
+    read_at_function, read_function, remove_function, rename_function, seek_function,
+    status_at_function, status_function, status_of_function, write_at_function, write_function
 from RattleArm64Front.FloatRoutines use from_long_function, remainder_function, to_long_function
-from RattleArm64Front.Short use at, function, give, set, when, ◌minus◌, ◌plus◌, ◌⨟◌
+from RattleArm64Front.Short use at, function, give, nothing, set, when, ◌minus◌, ◌plus◌, ◌⨟◌
 from RattleIeee.Float use binary32, binary64
 from RattleMini.Control use round_up
 from RattleMini.Item use static_item
@@ -22,29 +26,7 @@ from RattleMini.Words use
 from native.List use drop, length, take
 from std.Bool use Bool, cond
 from std.List use List, [], ◌++◌, ◌∷◌
-
--- ---- Numbers
-
-abbrev pub start_number : ℕ
-start_number = 0
-
-abbrev pub trap_number : ℕ
-trap_number = 1
-
-abbrev pub routine_number : Routine → ℕ
-routine_number map_pages = 2
-routine_number unmap_pages = 3
-routine_number remap_pages = 4
-routine_number write_file = 5
-routine_number divide = 6
-routine_number float_remainder = 7
-routine_number (from_long binary32) = 8
-routine_number (from_long binary64) = 9
-routine_number to_long = 10
-
--- Of the function that calls another by its number, with this many arguments
-abbrev pub caller_number : (arguments : ℕ) → ℕ
-caller_number arguments = 11 + arguments
+from std.Option use Option, none, some
 
 -- The statics that the routines use
 abbrev pub used_index : ℕ  -- how much of the pages is taken
@@ -113,27 +95,6 @@ remap_function = function 3 48 (
     ⨟ Statement.call (routine_number map_pages) [ at 24 ] (below 40)
     ⨟ when (at 40) (Statement.run (Words.move_bytes (at 40) (at 8) (at 16)))
     ⨟ Statement.return (at 40))
-
--- ---- Writing
-
-minus_error : ℕ → Word
-minus_error n = number (2 ^ 64 - n)
-
--- The library knows Linux's numbers for errors. macOS has the same up to 34, but for one that no write
--- gives. 35 is Linux's 11, and any other becomes an error of the device.
-linux_answer : Word → Word
-linux_answer it =
-    choose (binary is_below (minus_error 4096) it)
-      (choose (binary is_equal it (minus_error 35)) (minus_error 11)
-        (choose (binary is_below it (minus_error 34)) (minus_error 5) it))
-      it
-
--- macOS refuses to write 2 GiB at once, and Linux writes less.
-write_function : Function
-write_function = function 3 32 (
-    when (binary is_below (number 0x7FFFF000) (at 24)) (set 24 (number 0x7FFFF000))
-    ⨟ Statement.write (at 8) (at 16) (at 24) (below 32)
-    ⨟ Statement.return (linux_answer (at 32)))
 
 -- ---- Division
 
@@ -216,15 +177,87 @@ caller arguments functions =
 
 -- ---- The start
 
--- Runs `first`, and then `main`. A result that is no word is a byte at an address.
-start : (main : ℕ) (gives_word : Bool) (first : Statement) → Function
-start main gives_word first = function 0 64 (
-    first
-    ⨟ set 64 (number 0)
-    ⨟ cond gives_word (Statement.call main [] (below 8) ⨟ Statement.return (at 8))
-        (Statement.call main [ below 64 ] (below 8) ⨟ Statement.return (load Bits8 (below 64))))
+-- `at depth` is the address of a table, which this goes through. For each text it does `one` with that text's
+-- address at `text`.
+for_texts : (depth text : ℕ) (one : Statement) → Statement
+for_texts depth text one = Statement.loop (
+    set text (load Bits64 (at depth))
+    ⨟ when (binary is_equal (at text) (number 0)) (Statement.exit 0)
+    ⨟ one
+    ⨟ set depth (at depth plus number 8))
 
-pub runtime : (main : ℕ) (gives_word : Bool) (first : Statement) → List Function
-runtime main gives_word first = [ start main gives_word first, trap, map_function, unmap_function,
-    remap_function, write_function, divide_function, remainder_function,
-    from_long_function binary32, from_long_function binary64, to_long_function ]
+-- For each byte of a text, with the zero at its end
+for_bytes : (text : ℕ) (one : Statement) → Statement
+for_bytes text one = Statement.loop (
+    one
+    ⨟ when (binary is_equal (load Bits8 (at text)) (number 0)) (Statement.exit 0)
+    ⨟ set text (at text plus number 1))
+
+-- The library wants the arguments and then the variables in one block, as Linux has them. From the addresses
+-- of their two tables, this makes one. At the third argument go the first byte of the arguments, the ends of
+-- both, the two arrays of pointers, and the end of the second.
+inputs_function : Function
+inputs_function =
+    let arguments : ℕ = 8 in
+    let variables : ℕ = 16 in
+    let next : ℕ = 32 in
+    let text : ℕ = 40 in
+    let size : ℕ = 48 in  -- of the texts, and later where the next byte goes
+    let pointers : ℕ = 56 in  -- the size of both arrays, and later where the next pointer goes
+    let count : Statement =
+      set pointers (at pointers plus number 8)
+      ⨟ for_bytes text (set size (at size plus number 1)) in
+    let keep : Statement =
+      Statement.run (store Bits64 (at pointers) (at size))
+      ⨟ set pointers (at pointers plus number 8)
+      ⨟ for_bytes text (
+          Statement.run (store Bits8 (at size) (load Bits8 (at text)))
+          ⨟ set size (at size plus number 1)) in
+    let give_place : (index depth : ℕ) → Statement =
+      λ index depth. Statement.run (store Bits64 (at 24 plus number (8 * index)) (at depth)) in
+    function 3 64 (
+      set size (number 1)
+      ⨟ set pointers (number 16)
+      ⨟ set next (at arguments)
+      ⨟ for_texts next text count
+      ⨟ set next (at variables)
+      ⨟ for_texts next text count
+      ⨟ Statement.call (routine_number map_pages) [ at size plus at pointers ] (below text)
+      ⨟ when (binary is_equal (at text) (number 0)) trapped
+      ⨟ set size (at text plus at pointers)
+      ⨟ set pointers (at text)
+      ⨟ give_place 0 size
+      ⨟ give_place 3 pointers
+      ⨟ for_texts arguments text keep
+      ⨟ set pointers (at pointers plus number 8)
+      ⨟ give_place 1 size
+      ⨟ give_place 4 pointers
+      ⨟ for_texts variables text keep
+      ⨟ set pointers (at pointers plus number 8)
+      ⨟ give_place 2 size
+      ⨟ give_place 5 pointers
+      ⨟ give 0)
+
+-- Runs `first`, and then `main`. A result that is no word is a byte at an address. `inputs` is the static for
+-- what the program is started with, if it uses that.
+start : (main : ℕ) (gives_word : Bool) (first : Statement) (inputs : Option ℕ) → Function
+start main gives_word first inputs = function 3 64 (
+    first
+    ⨟ elim inputs [
+      | some index ↦
+          Statement.call inputs_number [ at 16, at 24, address_of (static_item index) ] (below 32)
+      | none ↦ nothing
+    ]
+    ⨟ set 64 (number 0)
+    ⨟ cond gives_word (Statement.call main [] (below 32) ⨟ Statement.return (at 32))
+        (Statement.call main [ below 64 ] (below 32) ⨟ Statement.return (load Bits8 (below 64))))
+
+-- In the order of their numbers
+pub runtime : (main : ℕ) (gives_word : Bool) (first : Statement) (inputs : Option ℕ) → List Function
+runtime main gives_word first inputs = [ start main gives_word first inputs, trap, map_function,
+    unmap_function, remap_function, write_function, divide_function, remainder_function,
+    from_long_function binary32, from_long_function binary64, to_long_function, answer_function,
+    look_function, status_function, inputs_function, read_function, read_at_function,
+    write_at_function, open_function, close_function, seek_function, status_of_function,
+    status_at_function, long_status_function, rename_function, remove_function,
+    function 1 16 (Statement.quit (at 8)) ]

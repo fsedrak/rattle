@@ -3,8 +3,9 @@
 from Arm64.Example.Hello use image, parsed
 from Arm64.Example.HelloFile use helloFile
 from Arm64.Example.Sum use Called, code
-from Arm64.MacOS.Launch use launch, launch_started, permAt
-from Arm64.MacOS.Process use Process, Started, plainChoice, step
+from Arm64.MacOS.Launch use
+    addresses, eightBytes, inputBytes, joined, launch, launch_started, numbers, permAt, textStart
+from Arm64.MacOS.Process use Inputs, Process, Started, plainChoice, step
 from Arm64.Machine use Machine, Stop, runFor
 use Arm64.Proofs.Run
 from Arm64.Proofs.Run use wordAt
@@ -13,15 +14,17 @@ from Arm64.State use allows, put, read
 from Prim.Native.Nat use ◌<◌
 use X86.Base.Bits
 from X86.Init use
-    Bool, Nat, [], addBits, addNat, divNat, eqBits, eqNat, eqOption, false, modNat, mulNat, refl,
-    some, subNat, true, if◌then◌else◌, ◌#◌, ◌%◌, ◌&&◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌==◌, ◌∷◌, ◌≡◌
-from X86.Proofs.Basics use eq_of_beq
+    BitVec, Bool, List, Nat, [], addBits, addNat, divNat, eqBits, eqNat, eqOption, false, modNat,
+    mulNat, refl, some, subNat, suc, true, zero, !◌, if◌then◌else◌, ◌#◌, ◌%◌, ◌&&◌, ◌*◌, ◌+◌, ◌-◌,
+    ◌/◌, ◌==◌, ◌∷◌, ◌≡◌, ◌≢◌
+from X86.Proofs.Basics use and_left, and_right, eq_of_beq
 use X86.Std.BitVec
 use X86.Std.List
 use X86.Std.Nat
 use X86.Std.Option
-from std.Option use some-injective
-from std.Path use sym, ◌∙◌
+from std.Bool use false≢true
+from std.Option use none-ne-some, some-injective
+from std.Path use ap, sym, ◌∙◌
 
 -- `sum` at 0x1000 and the array 3, 5, 7, 11 at 0x2000. The caller goes on at 0x4000.
 unfoldable pub called : Machine
@@ -96,8 +99,46 @@ pub runs :
 unfolding Arm64.Unfold.all called
 runs = (refl, (refl, refl))
 
--- `hello_correct` of `Hello` speaks of something: the file can be started, and it takes at least one step.
+-- An argument and a variable
+unfoldable texts : List (List (BitVec 8))
+texts = [ [ 104 # 8 ], [ 65 # 8, 61 # 8 ] ]
+
+no_zero : (i k : Nat) (text : List (BitVec 8)) (b : BitVec 8)
+    → List.get? texts i ≡ some text
+    → List.get? text k ≡ some b
+    → b ≢ 0 # 8
+unfolding texts BitVec.ofNat BitVec.toNat
+no_zero i k text b h g is = in_text i h
+  where
+    letter : (l : List (BitVec 8)) (k : Nat)
+        → List.all l (λ b. ! b == 0 # 8) ≡ true
+        → List.get? l k ≡ some b
+        → ⊥
+    letter [] k ok g = none-ne-some _ g
+    letter (x ∷ l) zero ok g =
+        false≢true (sym (ap (λ b. ! b == 0 # 8) (some-injective _ _ g ∙ is)) ∙ and_left _ _ ok)
+    letter (x ∷ l) (suc k) ok g = letter l k (and_right _ _ ok) g
+
+    in_text : (i : Nat) → List.get? texts i ≡ some text → ⊥
+    in_text zero h = letter [ 104 # 8 ] k refl (ap (λ t. List.get? t k) (some-injective _ _ h) ∙ g)
+    in_text (suc zero) h =
+        letter [ 65 # 8, 61 # 8 ] k refl (ap (λ t. List.get? t k) (some-injective _ _ h) ∙ g)
+    in_text (suc (suc i)) h = none-ne-some _ h
+
+-- `hello_correct` of `Hello` speaks of something: the file can be started, with an argument and a variable,
+-- and it takes at least one step.
 pub hello_starts :
-    (p : Process) × (Started helloFile image (0 # 64) p × Option.isSome (step p plainChoice) ≡ true)
-unfolding Arm64.Unfold.all launch permAt helloFile image
-hello_starts = (launch helloFile image, (launch_started helloFile image parsed refl, refl))
+    (inputs : Inputs) × (p : Process) × (Started helloFile image (0 # 64) inputs p
+      × Option.isSome (step p plainChoice) ≡ true)
+unfolding Arm64.Unfold.all launch permAt addresses joined eightBytes numbers textStart inputBytes
+    helloFile image texts
+hello_starts =
+    let arguments = [ [ 104 # 8 ] ] in
+    let variables = [ [ 65 # 8, 61 # 8 ] ] in
+    (record {
+      arguments = arguments;
+      variables = variables;
+      room = List.length (inputBytes arguments variables);
+    },
+      launch helloFile image arguments variables,
+      (launch_started helloFile image arguments variables parsed refl omega omega no_zero, refl))

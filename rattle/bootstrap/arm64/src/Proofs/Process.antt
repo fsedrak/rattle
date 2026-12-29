@@ -3,21 +3,32 @@
 -- From `Goes`, which follows one machine, to `Safe`, which follows a process whatever macOS chooses, and
 -- within so many steps.
 
-from Arm64.MacOS.Process use Choice, Event, Reply, Status, bytesAt, returned, withX18
-from Arm64.MacOS.Safe use Post, Safe, Safe-more, Safe-step, Safe-trap, Safe-write, going
+from Arm64.MacOS.Calls use Call, Passed, callOf
+use Arm64.MacOS.Process as Process
+from Arm64.MacOS.Process use
+    Choice, Event, Reply, Status, answers, bytesAt, event, fits, returned, sizeOf, withX18
+from Arm64.MacOS.Safe use
+    Answered, Post, Safe, Safe-call, Safe-exit, Safe-more, Safe-step, Safe-trap, Safe-write, going
 from Arm64.Machine use Machine
 from Prim.Native.Nat use suc, zero, ℕ, ◌<◌, ◌^◌, ◌≤◌
-from RattleArm64.Proofs.Asking use Asked, Came
+from RattleArm64.Assembly use both
+from RattleArm64.Proofs.Asking use Asked, AskedCall, AskedEnd, AskedWrite, Came, well_formed
 from RattleArm64.Proofs.Frames use Trapped
 from RattleArm64.Proofs.Memory use address_number, number_address
 from RattleArm64.Proofs.Scene use Goes
 use X86.Base.Bits
-from X86.Init use BitVec, addNat, ◌#◌, ◌+◌
+from X86.Init use BitVec, addNat, eqBits, eqNat, !◌, ◌#◌, ◌+◌, ◌==◌
+from X86.Proofs.Basics use and_right, beq_false_of_ne, eq_of_beq
+use X86.Std.BitVec
 from X86.Std.BitVec use toNat, toNat_lt
-from native.Decide use ℕ_discrete
-from std.Bool use Bool, false, true
+from X86.Std.List use length
+use X86.Std.Nat
+from native.Bool use eqb, ltb
+from native.Decide use dec_lt, ℕ_discrete
+from std.Bool use Bool, false, false≢true, true, ◌||◌
 from std.List use List, [], ◌++◌, ◌∷◌
 from std.Logic use ◌≢◌
+from std.Option use Option, none, some
 from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 
 -- ---- One bound for many cases
@@ -67,6 +78,8 @@ abbrev choice : (x18 x1 : BitVec 64) (n z v : Bool) → Choice
 choice x18 x1 n z v = record {
   x18 = x18;
   sent = 0;
+  got = [];
+  answer = 0 # 64;
   reply = Reply.done;
   x1 = x1;
   flags = record { n = n; z = z; c = false; v = v };
@@ -91,6 +104,46 @@ for_choices Q grows each =
                   λ z.
                     for_bools (λ v n. Q (choice x18 x1 n' z v) n) (λ v. grows _)
                       λ v. each (choice x18 x1 n' z v)
+
+-- Something that need only be so in some cases
+when : (A : Type 0) (Q : ℕ → Type 0) → Dec A → (A → (n : ℕ) × Q n) → (n : ℕ) × (A → Q n)
+when A Q (yes a) each = let (n, it) = each a in (n, λ _. it)
+when A Q (no none_there) each = (0, λ a. absurd (none_there a))
+
+is_true : (b : Bool) → Dec (b ≡ true)
+is_true true = yes refl
+is_true false = no false≢true
+
+byte_again : (b : BitVec 8) → toNat b # 8 ≡ b
+unfolding BitVec.ofNat BitVec.toNat
+byte_again b = BitVec.ext _ _ (omega (toNat_lt b))
+
+for_lists : (Q : List (BitVec 8) → ℕ → Type 0) (count : ℕ)
+    → ((l : List (BitVec 8)) → Grows (Q l))
+    → ((l : List (BitVec 8)) → (n : ℕ) × Q l n)
+    → (n : ℕ) × ((l : List (BitVec 8)) → length l ≤ count → Q l n)
+for_lists Q zero grows each =
+    let (n, it) = each [] in
+    (n,
+      λ l less.
+        elim l as (λ l. length l ≤ 0 → Q l n) [ [] ↦ λ _. it | _ ∷ _ ↦ λ less. absurd omega ] less)
+for_lists Q (suc count) grows each =
+    let (n, it) = each [] in
+    let (m, all) =
+      below (λ b n. (l : List (BitVec 8)) → length l ≤ count → Q (b # 8 ∷ l) n) 256
+        (λ b n k le h l less. grows _ n k le (h l less))
+        λ b _. for_lists (λ l. Q (b # 8 ∷ l)) count (λ l. grows _) λ l. each (b # 8 ∷ l) in
+    (n + m, go n m it all)
+  where
+    go : (n m : ℕ)
+        → Q [] n
+        → ((b : ℕ) → b < 256 → (l : List (BitVec 8)) → length l ≤ count → Q (b # 8 ∷ l) m)
+        → (l : List (BitVec 8)) → length l ≤ suc count
+        → Q l (n + m)
+    go n m it all [] less = grows [] n (n + m) omega it
+    go n m it all (b ∷ l) less =
+        grows (b ∷ l) m (n + m) omega
+          (subst (λ b. Q (b ∷ l) m) (byte_again b) (all (toNat b) (toNat_lt b) l omega))
 
 small_number : (n : ℕ) → n < 4096 → toNat (n # 64) ≡ n
 small_number n small = address_number n omega
@@ -129,15 +182,13 @@ mod _ (post : Post) where
       (out : List Event) (t : Machine) → post Status.trapped out → Trapped t → Goes (Ends out) t
   trapped_ends out t wanted stopped = Goes.here (1, Safe-trap post 0 t out stopped wanted)
 
-  pub writes : Asked Ends post
+  writes : AskedWrite Ends post
   unfolding returned
   writes out s from count stops number from_is count_is few low readable rest =
-      let sent_to : ℕ → List Event = λ sent. out ++ [
-        record {
-          fd = Bits.zext 32 (s.regs.x (0 # 5));
-          bytes = bytesAt s.mem (s.regs.x (1 # 5)) sent;
-        },
-      ] in
+      let sent_to : ℕ → List Event = λ sent.
+        out
+        ++ [ Event.wrote (Bits.zext 32 (s.regs.x (0 # 5)))
+              (bytesAt s.mem (s.regs.x (1 # 5)) sent) ] in
       let After : ℕ → (c : Choice) (x0 : BitVec 64) (failed : Bool) → ℕ → Type 0 =
         λ sent c x0 failed n. Safe post n (going (returned s c x0 failed)) (sent_to sent) in
       let grows =
@@ -195,3 +246,101 @@ mod _ (post : Post) where
                   subst (λ x. After sent c x true m) same
                     (bad sent omega e below_it c.x18 c.x1 c.flags.n c.flags.z c.flags.v)),
               (rest sent (sent_to sent) less refl).0))
+
+  -- How many bytes a call can put into memory
+  abbrev room_for : Machine → Option Passed → ℕ
+  room_for s none = 0
+  room_for s (some it) = sizeOf s it
+
+  fits_room : (s : Machine) (got : List (BitVec 8)) (fills : Option Passed)
+      → fits s got fills ≡ true
+      → length got ≤ room_for s fills
+  unfolding fits
+  fits_room s got none fit = omega (eq_of_beq (length got) 0 fit)
+  fits_room s got (some it) fit = Nat.le_of_ble (length got) (sizeOf s it) (and_right _ _ fit)
+
+  can_be : (kind : Call) (got : List (BitVec 8)) (x0 : BitVec 64) (failed : Bool)
+      → Dec (Answered kind got x0 failed)
+  unfolding Answered
+  can_be kind got x0 false = is_true (answers got x0 kind.fills)
+  can_be kind got x0 true = elim (ℕ_discrete (toNat x0) 0) [
+    | yes none_there ↦ no λ it. it.0 (sym (number_address x0) ∙ ap (◌# 64) none_there)
+    | no other ↦ elim (dec_lt (toNat x0) 4096) [
+      | yes few ↦ yes (λ is. other (ap toNat is ∙ small_number 0 omega), few)
+      | no many ↦ no λ it. many it.1
+    ]
+  ]
+
+  differ : (n m : ℕ) → n < 2 ^ 16 → m < 2 ^ 16 → n ≢ m → (n # 64 == m # 64) ≡ false
+  differ n m small small' other =
+      beq_false_of_ne (n # 64) (m # 64)
+        λ same. other (sym (address_number n omega) ∙ ap toNat same ∙ address_number m omega)
+
+  asks : AskedCall Ends
+  unfolding returned well_formed
+  asks out s kind stops number wf known readable got answer fit right rest =
+      let After : (got : List (BitVec 8)) (x0 : BitVec 64) (failed : Bool) (c : Choice)
+          → ℕ
+          → Type 0 =
+        λ got x0 failed c n.
+          Safe post n
+            (going (returned (record s { mem = Process.filled s got kind.fills }) c x0 failed))
+            (out ++ [ event s kind got x0 failed ]) in
+      let grows =
+        λ (got : List (BitVec 8)) (x0 : BitVec 64) (failed : Bool) (c : Choice) (n k : ℕ)
+            (le : n ≤ k) (h : After got x0 failed c n).
+          Safe-more post n k _ (out ++ [ event s kind got x0 failed ]) h le in
+      let Case : (got : List (BitVec 8)) (x0 : BitVec 64) (failed : Bool) → Type 0 =
+        λ got x0 failed. (fits s got kind.fills ≡ true) × Answered kind got x0 failed in
+      let All : (got : List (BitVec 8)) (x0 : BitVec 64) (failed : Bool) → ℕ → Type 0 =
+        λ got x0 failed n.
+          Case got x0 failed
+          → (x18 x1 : BitVec 64) (n' z v : Bool) → After got x0 failed (choice x18 x1 n' z v) n in
+      let all_grow =
+        λ (got : List (BitVec 8)) (x0 : BitVec 64) (failed : Bool) (n k : ℕ) (le : n ≤ k)
+            (h : All got x0 failed n) (it : Case got x0 failed) (x18 x1 : BitVec 64)
+            (n' z v : Bool).
+          grows got x0 failed (choice x18 x1 n' z v) n k le (h it x18 x1 n' z v) in
+      let (n, good) =
+        for_lists (λ got n. (x0 : BitVec 64) (failed : Bool) → All got x0 failed n)
+          (room_for s kind.fills)
+          (λ got n k le h x0 failed. all_grow got x0 failed n k le (h x0 failed))
+          λ got.
+            for_words (λ x0 n. (failed : Bool) → All got x0 failed n)
+              (λ x0 n k le h failed. all_grow got x0 failed n k le (h failed))
+              λ x0.
+                for_bools (λ failed. All got x0 failed) (λ failed. all_grow got x0 failed)
+                  λ failed.
+                    when (Case got x0 failed) _
+                      (both_ways (is_true (fits s got kind.fills)) (can_be kind got x0 failed))
+                      λ it.
+                        for_choices (After got x0 failed) (grows got x0 failed)
+                          λ c. ends (rest got c x0 failed it.0 it.1) in
+      let ok = both (both wf).0 in
+      let small = ltb_true _ _ ok.0 in
+      Goes.here (suc n,
+        Safe-call post n s out kind stops number
+          (ap callOf (address_number kind.number omega) ∙ known)
+          (differ kind.number 1 small omega (other_number kind.number ok.1).0)
+          (differ kind.number 4 small omega (other_number kind.number ok.1).1) readable got answer
+          fit right
+          λ c x0 failed fit' came.
+            good c.got (fits_room s c.got kind.fills fit') x0 failed (fit', came) c.x18 c.x1
+              c.flags.n c.flags.z c.flags.v)
+    where
+      both_ways : {A B : Type 0} → Dec A → Dec B → Dec (A × B)
+      both_ways (yes a) (yes b) = yes (a, b)
+      both_ways (no a) _ = no λ it. a it.0
+      both_ways _ (no b) = no λ it. b it.1
+
+      ltb_true : (a b : ℕ) → ltb a b ≡ true → a < b
+      ltb_true a b h = grind
+
+      other_number : (n : ℕ) → (! (eqb n 1 || eqb n 4)) ≡ true → (n ≢ 1) × (n ≢ 4)
+      other_number n h = (grind, grind)
+
+  quits : AskedEnd Ends post
+  quits out s stops number wanted = Goes.here (1, Safe-exit post 0 s out stops number wanted)
+
+  pub answers_all : Asked Ends post
+  answers_all = record { writes = writes; calls = asks; ends = quits }

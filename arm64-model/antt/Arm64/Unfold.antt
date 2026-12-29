@@ -46,9 +46,15 @@ unfolding X86.Std.BitVec.toNat X86.Std.BitVec.ofNat X86.Std.BitVec.ofInt X86.Std
     Arm64.MacOS.MachO.noFixups Arm64.MacOS.MachO.parseCommand Arm64.MacOS.MachO.parseCommands
     Arm64.MacOS.MachO.ascending Arm64.MacOS.MachO.low Arm64.MacOS.MachO.build
     Arm64.MacOS.MachO.parse Arm64.MacOS.MachO.segmentAt Arm64.MacOS.MachO.byteIn
-    Arm64.MacOS.MachO.byteAt Arm64.MacOS.Process.plainChoice Arm64.MacOS.Process.bytesAt
+    Arm64.MacOS.MachO.byteAt Arm64.MacOS.Calls.calls Arm64.MacOS.Calls.callOf
+    Arm64.MacOS.Calls.pathBytes Arm64.MacOS.Calls.Extent-size Arm64.MacOS.Calls.fill
+    Arm64.MacOS.Process.plainChoice Arm64.MacOS.Process.Event-bytes Arm64.MacOS.Process.bytesAt
     Arm64.MacOS.Process.withX18 Arm64.MacOS.Process.returned Arm64.MacOS.Process.answered
-    Arm64.MacOS.Process.write Arm64.MacOS.Process.call Arm64.MacOS.Process.continue
+    Arm64.MacOS.Process.write Arm64.MacOS.Process.argument Arm64.MacOS.Process.usable
+    Arm64.MacOS.Process.sizeOf Arm64.MacOS.Process.fits Arm64.MacOS.Process.filled
+    Arm64.MacOS.Process.answersAs Arm64.MacOS.Process.answers Arm64.MacOS.Process.taken
+    Arm64.MacOS.Process.readable Arm64.MacOS.Process.event Arm64.MacOS.Process.replied
+    Arm64.MacOS.Process.ask Arm64.MacOS.Process.call Arm64.MacOS.Process.continue
     Arm64.MacOS.Process.step Arm64.Compare.digit Arm64.Compare.pack Arm64.Compare.inside
     Arm64.Compare.Flags-toNat Arm64.Compare.start Arm64.Compare.Stop-toNat Arm64.Compare.ends
     Arm64.Compare.goesTo Arm64.Compare.knows

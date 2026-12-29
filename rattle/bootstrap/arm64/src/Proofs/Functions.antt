@@ -7,6 +7,7 @@ from Arm64.Encode use encode
 use Arm64.Exec
 from Arm64.Instr use Instr
 from Arm64.Instr.Instr use branch
+from Arm64.MacOS.Calls use Call, callOf
 from Arm64.MacOS.Process use Event, Status, withX18
 from Arm64.Machine use Machine, Result, run
 from Arm64.Proofs.Run use jumped, self, wordAt, wordAt_next, wrote
@@ -22,11 +23,12 @@ from RattleArm64.Floats use arity, float_code
 from RattleArm64.Functions use
     Function, Statement, after_registers, ask_code, call_code, can_pass, enter_code, far,
     function_code, function_compiles, keep_code, leave_code, leave_on_stack, pass,
-    register_arguments, registered, spilled_count, statement_code, statement_compiles
+    register_arguments, registered, spilled_count, statement_code, statement_compiles, write_number
 from RattleArm64.Meaning use
-    Activation, Bytes, CanPass, Intact, Runs, Wanted, World, entered, frame_at, given_by,
+    Activation, Bytes, CanPass, Intact, Runs, Wanted, World, entered, filled, frame_at, given_by,
     leaving_block
-from RattleArm64.Proofs.Asking use Asked, runs_ask
+from RattleArm64.Proofs.Asking use Asked, known_call, runs_ask
+from RattleArm64.Proofs.Calls use runs_call, runs_quit
 from RattleArm64.Proofs.Commands use runs_command
 from RattleArm64.Proofs.Floats use runs_float
 from RattleArm64.Proofs.Frames use Left, Trapped, count_few, runs_enter, runs_leave
@@ -52,7 +54,7 @@ from std.Bool use Bool, cond, false, false≢true, true, ◌&&◌
 from std.List use List, [], ◌++◌, ◌∷◌
 from std.Logic use ◌≢◌
 from std.Option use Option, none, none-ne-some, some, some-injective
-from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 
 -- ---- Where the code of a program is
 
@@ -117,6 +119,15 @@ in_registers : (all : List Word) (parameters : ℕ)
     → length (registered register_arguments all) ≡ spilled_count parameters
 unfolding spilled_count
 in_registers all parameters same = registered_length 8 all ∙ ap (λ n. cond (ltb n 8) n 8) same
+
+-- That the compiler has checked how many arguments a call gets
+right_count : (o : Option Call) (kind : Call) (n : ℕ)
+    → o ≡ some kind
+    → elim o [ some kind ↦ eqb n kind.count | none ↦ false ] ≡ true
+    → n ≡ kind.count
+right_count none kind n is ok = absurd (false≢true ok)
+right_count (some it) kind n is ok =
+    eqb_true n it.count ok ∙ ap (λ k. k.count) (some-injective _ _ is)
 
 -- BL
 linked : Machine → BitVec 64 → Machine
@@ -663,7 +674,7 @@ mod _ {world : World} (this : Placed world) where
         let passes = pass world.places this.starts this.count here.size stop all 0 in
         let keeps = keep_code world.places this.starts this.count here.size stop to in
         let there = value frame bytes to in
-        let split = length-append passes (ask_code ++ keeps) in
+        let split = length-append passes (ask_code write_number ++ keeps) in
         let split2 = length-append (word_code world.places to 1) [ store_code Bits64 0 1 0 ] in
         let l2 = lies_second lies in
         runs_pass here sits this.starts this.count here.size stop all 0 (both ok).0 it
@@ -677,7 +688,7 @@ mod _ {world : World} (this : Placed world) where
                 (next.0,
                   λ answer t2 came it2 v2.
                     let wants = next.1 answer came in
-                    let l3 = lies_second {a = ask_code} {b = keeps} l2 in
+                    let l3 = lies_second {a = ask_code write_number} {b = keeps} l2 in
                     runs_word at to 1 (both ok).1 it2 (lies_first l3) wants.0 λ t3 it3 v3 k3.
                       runs_store at Bits64 0 1 0 there omega omega omega it3
                         (lies_head (lies_second l3)) (omega v3) wants.1
@@ -685,6 +696,49 @@ mod _ {world : World} (this : Placed world) where
                           stands_at at (omega (split, split2)) (
                             stands_with at (ap (λ r. stored 8 there r bytes) (k3 0 omega ∙ v2))
                               it4)))
+    runs_statement {here = here} (Runs.quit {a = a} {bytes = bytes} may can wanted_it) sits exits
+          later stop ok inside_it place it lies ways =
+        let at = body_setting here sits in
+        runs_word at a 0 ok it (lies_first lies) can λ t it1 v1 _.
+          runs_quit {P = P} {stops = stops} (asked may) at
+            (value (frame_at world here.pointer) bytes a) it1 (lies_second lies) v1 wanted_it
+    runs_statement {here = here}
+          (Runs.ask {number = number} {arguments = arguments} {to = to} {bytes = bytes} kind given
+            may found given_is can can_read can_fill answered)
+          sits exits later stop {i} {s} ok inside_it place it lies ways =
+        let at = body_setting here sits in
+        let frame = frame_at world here.pointer in
+        let passes = pass world.places this.starts this.count here.size stop arguments 0 in
+        let keeps = keep_code world.places this.starts this.count here.size stop to in
+        let split = length-append passes (ask_code number ++ keeps) in
+        let split2 = length-append (word_code world.places to 1) [ store_code Bits64 0 1 0 ] in
+        let l2 = lies_second lies in
+        let ok2 = both (both ok).1 in
+        let (wf, same_number) = known_call number kind found in
+        let enough = right_count (callOf number) kind (length arguments) found (both ok).0 in
+        runs_pass here sits this.starts this.count here.size stop arguments 0 ok2.0 it
+          (lies_first lies) can
+          λ t1 it1 v1 _.
+            runs_call {P = P} {stops = stops} (asked may) at kind given wf
+              (ap callOf same_number ∙ found) it1
+              (lies_first
+                (subst (λ n. Lies this.code _ (ask_code n ++ keeps)) (sym same_number) l2))
+              (λ n less.
+                ap (register t1) {x = n} omega
+                ∙ v1 n (omega (less, enough))
+                ∙ ap (λ f. f n) (sym given_is))
+              can_read can_fill
+              λ got x0 failed out' gives returns events t2 it2 v2.
+                let wants = answered got x0 failed out' _ gives returns events refl in
+                let now = filled given kind.fills got bytes in
+                let there = value frame now to in
+                let l3 = lies_second {a = ask_code number} {b = keeps} l2 in
+                runs_word at to 1 ok2.1 it2 (lies_first l3) wants.0 λ t3 it3 v3 k3.
+                  runs_store at Bits64 0 1 0 there omega omega omega it3
+                    (lies_head (lies_second l3)) (omega v3) wants.1
+                    λ t4 it4 _. ways.onward _ _ t4 wants.2 (
+                      stands_at at (omega (split, split2))
+                        (stands_with at (ap (λ r. stored 8 there r now) (k3 0 omega ∙ v2)) it4))
     runs_statement {here = here}
           (Runs.compute {op = op} {arguments = arguments} {to = to} {bytes = bytes} can can_store
             writable done)

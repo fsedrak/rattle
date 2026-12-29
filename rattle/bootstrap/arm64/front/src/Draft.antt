@@ -2,9 +2,9 @@
 
 -- Functions before they are linked: `RattleArm64.Functions`, but calls and words name items.
 
-from Prim.Native.Nat use ℕ
+from Prim.Native.Nat use ℕ, ◌+◌
 from RattleArm64.Floats use Operation
-from RattleIeee.Float use Format
+from RattleIeee.Float use Format, binary32, binary64
 from RattleLanguage.Value use Callee
 from RattleMini.Words use Command, Word, skip
 from std.Bool use Bool
@@ -20,6 +20,61 @@ pub data Routine : Type 0 where
   from_long : Format → Routine
   -- From a number of 64 bits to such an integer, which goes to the address that comes last
   to_long : Routine
+  -- Linux's system calls, with their arguments, but that `open_file` always has a folder
+  read_file read_at write_at open_file close_file seek : Routine
+  status_of status_at long_status rename_file remove_file : Routine
+  exit_program : Routine
+
+-- ---- Their numbers
+
+abbrev pub start_number : ℕ
+start_number = 0
+
+abbrev pub trap_number : ℕ
+trap_number = 1
+
+abbrev pub routine_number : Routine → ℕ
+routine_number map_pages = 2
+routine_number unmap_pages = 3
+routine_number remap_pages = 4
+routine_number write_file = 5
+routine_number divide = 6
+routine_number float_remainder = 7
+routine_number (from_long binary32) = 8
+routine_number (from_long binary64) = 9
+routine_number to_long = 10
+routine_number read_file = 15
+routine_number read_at = 16
+routine_number write_at = 17
+routine_number open_file = 18
+routine_number close_file = 19
+routine_number seek = 20
+routine_number status_of = 21
+routine_number status_at = 22
+routine_number long_status = 23
+routine_number rename_file = 24
+routine_number remove_file = 25
+routine_number exit_program = 26
+
+-- These are only for the others: Linux's answer for macOS's, what macOS knows of a file, Linux's struct for
+-- macOS's, and what the program is started with.
+abbrev pub answer_number : ℕ
+answer_number = 11
+
+abbrev pub look_number : ℕ
+look_number = 12
+
+abbrev pub status_number : ℕ
+status_number = 13
+
+abbrev pub inputs_number : ℕ
+inputs_number = 14
+
+-- Of the function that calls another by its number, with this many arguments
+abbrev pub caller_number : (arguments : ℕ) → ℕ
+caller_number arguments = 27 + arguments
+
+-- ---- Drafts
 
 pub data Draft : Type 0 where
   run : Command → Draft

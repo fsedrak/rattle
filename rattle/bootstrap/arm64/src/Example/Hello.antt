@@ -2,7 +2,7 @@
 
 -- A whole program that prints a text, and a proof about its executable file.
 
-from Arm64.MacOS.Process use Correct, Event, Status
+from Arm64.MacOS.Process use Correct, Event, Inputs, Status
 from Prim.Native.Nat use bit_xor, suc, zero, ℕ, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
 from Rattle.assembler.specs.Instructions use Bits64
 from Rattle.assembler.specs.Machine use bit, load, stored
@@ -60,7 +60,7 @@ hello = record { functions = [ main ]; initial = text; size = 26; statics = [ 0 
 
 -- So many bytes of the text went to standard output.
 abbrev pub Printed : ℕ → List Event → Type 0
-Printed sent out = out ≡ [ record { fd = 1 # 32; bytes = List.take sent text } ]
+Printed sent out = out ≡ [ Event.wrote (1 # 32) (List.take sent text) ]
 
 -- It exits with 0 and has printed the text, or with 1 and has printed a beginning of it, or it was killed
 -- because nobody reads what it prints. It never runs out of stack.
@@ -84,7 +84,7 @@ from_place [] i less = absurd (omega less)
 from_place (x ∷ l) zero less = refl
 from_place (x ∷ l) (suc i) less = from_place l i (omega less)
 
-one_by_one : (l : List (BitVec 8)) (start n : ℕ)
+pub one_by_one : (l : List (BitVec 8)) (start n : ℕ)
     → start + n ≤ length l
     → List.map (λ i. List.getD l i (0 # 8)) (List.range' start n) ≡ List.take n (List.drop start l)
 one_by_one l start zero less = refl
@@ -92,13 +92,13 @@ one_by_one l start (suc n) less =
     ap (List.getD l start (0 # 8) ∷◌) (one_by_one l (suc start) n (omega less))
     ∙ ap (List.take (suc n)) (sym (from_place l start (omega less)))
 
-byte_again : (b : BitVec 8) → toNat b # 8 ≡ b
+pub byte_again : (b : BitVec 8) → toNat b # 8 ≡ b
 unfolding BitVec.ofNat BitVec.toNat
 byte_again b = BitVec.ext _ _ (omega (toNat_lt b))
 
 -- What is written comes from the data, which the stack doesn't touch.
-written_text : (image top link sent : ℕ) (bytes : Bytes)
-    → Begins hello image top bytes
+written_text : (image top link sent : ℕ) (inputs : Inputs) (given : ℕ → ℕ) (bytes : Bytes)
+    → Begins hello image top inputs given bytes
     → sent ≤ 26
     → List.map
         (λ i.
@@ -106,7 +106,7 @@ written_text : (image top link sent : ℕ) (bytes : Bytes)
         (List.range sent)
       ≡ List.take sent text
 unfolding hello
-written_text image top link sent bytes begins less =
+written_text image top link sent inputs given bytes begins less =
     map_congr_left _ _ (List.range sent) (λ i there.
       let few : i < 26 = omega ((in_range 0 sent i there).1, less) in
       ap (◌# 8) (
@@ -166,12 +166,12 @@ ends_well sent answer now out less came printed is = go came (ℕ_discrete now 2
     go (inr (error, some_error, few, same)) (yes h) = absurd (omega (some_error, few, same, h, is))
     go _ (no h) = inr (ap (λ b. bit_xor (bit b) 1 # 8) (not_all h), sent, less, printed)
 
-means : Means hello greets
+means : Means hello λ _. greets
 unfolding hello main answer value CanCompute entered spilled spilled_count CanPass
-means image top bytes f begins is =
+means image top inputs given bytes f begins is =
     subst
       (λ f.
-        Called (world_of hello image top) greets f top 0 (λ _. 0) [] bytes
+        Called (world_of hello image top inputs.room) greets f top 0 given [] bytes
           λ result out _. greets (Status.exited (result # 8)) out)
       (some-injective _ _ is) (λ none_left. none_left (omega begins.stack),
         λ room link small.
@@ -182,9 +182,9 @@ means image top bytes f begins is =
               → sent ≤ 26
               → out ≡ [ written_to 1 from sent memory ]
               → Printed sent out =
-            λ sent out less events. events ∙ λ j. [
-              record { fd = 1 # 32; bytes = written_text image top link sent bytes begins less j },
-            ] in
+            λ sent out less events. events ∙ λ j.
+            [ Event.wrote (1 # 32)
+                (written_text image top link sent inputs given bytes begins less j) ] in
           Runs.then
             (λ out now.
               (sent : ℕ) × (answer : ℕ) × (sent ≤ 26)
@@ -193,12 +193,12 @@ means image top bytes f begins is =
               × (load 8 (pointer - 8) now ≡ answer)
               × Intact pointer 0 link now)
             (Runs.write from 26 refl refl refl (tt, (tt, (tt, tt))) omega (omega begins.image_low)
-              (λ a above under. data_is_mine image 26 top a above under)
+              (λ a above under. data_is_mine image 26 top inputs.room a above under)
               λ sent out' less events. ((sent, less, printed_it sent out' less events),
                 λ answer came. (omega begins.stack,
                   λ a above under.
-                    stack_is_mine image 26 top a begins.stack (omega (above, begins.stack))
-                      (omega (under, begins.stack)),
+                    stack_is_mine image 26 top inputs.room a begins.stack
+                      (omega (above, begins.stack)) (omega (under, begins.stack)),
                   (sent, answer, less, came, printed_it sent out' less events,
                   load_stored 8 (pointer - 8) answer memory (small_answer sent answer less came),
                   (load_apart 8 pointer 8 (pointer - 8) answer memory omega
@@ -210,13 +210,13 @@ means image top bytes f begins is =
               let (sent, answer, less, came, printed, is_answer, intact) = facts in
               Runs.return (((omega begins.stack,
                       λ a above under.
-                        stack_is_mine image 26 top a begins.stack (omega (above, begins.stack))
-                          (omega (under, begins.stack))),
+                        stack_is_mine image 26 top inputs.room a begins.stack
+                          (omega (above, begins.stack)) (omega (under, begins.stack))),
                     tt, tt),
                   tt, tt)
                 (intact,
                   ends_well sent answer (load 8 (pointer - 8) now) out less came printed is_answer))
 
 -- Whatever the signature is, wherever macOS loads it, and whatever it answers
-pub hello_correct : (signature : ℕ → BitVec 8) → Correct (file hello signature) greets
-hello_correct = programs_correct hello greets hello_links means
+pub hello_correct : (signature : ℕ → BitVec 8) → Correct (file hello signature) λ _. greets
+hello_correct = programs_correct hello (λ _. greets) hello_links means

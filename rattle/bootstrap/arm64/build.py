@@ -19,18 +19,18 @@ NAME = b"program\0"
 BLOCK = 4096  # how many bytes each hash is of
 
 
-def numbers(text, names):
-    """The lists of numbers that `names` are in a module with this text. It is in the library for this run only."""
-    path, lib = here / "src/Random.antt", here / "src/Lib.antt"
+def numbers(text, names, folder=here):
+    """The lists of numbers that `names` are in a module with this text. It is in that folder's library for this run only."""
+    path, lib = folder / "src/Random.antt", folder / "src/Lib.antt"
     old = lib.read_text()
     try:
         path.write_text(text)
         lib.write_text(old + "pub mod Random\n")
         out = []
         for name in names:
-            got = subprocess.run([antt, "nf", "src/Random.antt", name], cwd=here, capture_output=True, text=True)
+            got = subprocess.run([antt, "nf", "src/Random.antt", name], cwd=folder, capture_output=True, text=True)
             if got.returncode:
-                why = subprocess.run([antt, "check", "src/Random.antt"], cwd=here, capture_output=True, text=True)
+                why = subprocess.run([antt, "check", "src/Random.antt"], cwd=folder, capture_output=True, text=True)
                 raise SystemExit((why.stdout + why.stderr)[:3000] + got.stdout[:2000] + got.stderr[:2000])
             out.append([int(n) for n in re.findall(r"\d+", got.stdout)])
         return out

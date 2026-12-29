@@ -1,0 +1,35 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//= 2
+//= [two words]
+//= []
+//= [a value]
+//= NotPresent
+//= returns 7
+
+// What a program is started with, and an exit from inside a function. The tests give each program these arguments
+// and this variable.
+
+#![dialect(Rust)]
+
+use std::env;
+
+fn leave(status: i32) -> u8 {
+    if status > 3 {
+        std::process::exit(status);
+    }
+    1
+}
+
+fn main() -> u8 {
+    let given = env::args().skip(1).collect::<Vec<String>>();
+    println!("{}", given.len());
+    for it in given.iter() {
+        println!("[{it}]");
+    }
+    println!("[{}]", env::var("RATTLE_TEST").unwrap());
+    println!("{:?}", env::var("RATTLE_TES").err().unwrap());
+    leave(7);
+    println!("not reached");
+    0
+}

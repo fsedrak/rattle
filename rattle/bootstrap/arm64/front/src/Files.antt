@@ -1,0 +1,292 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What Rattle's library asks of Linux about files, answered by macOS.
+--
+-- The library knows x86-64 Linux's numbers and structs, so each of these functions takes and gives those. An
+-- answer from -4095 to -1 is minus Linux's number for an error. This follows `../../../apple/runtime/runtime.c`.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌^◌
+from Rattle.assembler.specs.Instructions use Bits16, Bits32, Bits64, Bits8, Width
+from RattleArm64.Functions use Function, Statement
+from RattleArm64Front.Draft use answer_number, look_number, status_number
+from RattleArm64Front.Short use at, function, give, nothing, set, when, ◌plus◌, ◌⨟◌
+use RattleMini.Words as Words
+from RattleMini.Words use Word, below, binary, choose, is_below, is_equal, load, number, store
+from std.List use List, [], ◌∷◌
+
+pub minus : ℕ → Word
+minus n = number (2 ^ 64 - n)
+
+masked : Word → ℕ → Word
+masked it mask = binary Words.and it (number mask)
+
+-- Whether these are the same `int`
+is_int : Word → ℕ → Word
+is_int it n = binary is_equal (masked it 0xFFFF_FFFF) (number n)
+
+in_all : List Statement → Statement
+in_all [] = nothing
+in_all (first ∷ rest) = first ⨟ in_all rest
+
+-- ---- Errors
+
+-- macOS's numbers above 34 and Linux's. The rest become errors of the device. Up to 34 they are the same, but
+-- for 11.
+errors : List (ℕ × ℕ)
+errors = [
+  (11, 35),  -- EDEADLK
+  (35, 11),  -- EAGAIN
+  (36, 115),  -- EINPROGRESS
+  (45, 95),  -- ENOTSUP
+  (54, 104),  -- ECONNRESET
+  (55, 105),  -- ENOBUFS
+  (60, 110),  -- ETIMEDOUT
+  (62, 40),  -- ELOOP
+  (63, 36),  -- ENAMETOOLONG
+  (66, 39),  -- ENOTEMPTY
+  (69, 122),  -- EDQUOT
+  (70, 116),  -- ESTALE
+  (77, 37),  -- ENOLCK
+  (78, 38),  -- ENOSYS
+  (84, 75),  -- EOVERFLOW
+  (89, 125),  -- ECANCELED
+  (92, 84),  -- EILSEQ
+  (93, 61),  -- ENOATTR
+  (94, 74),  -- EBADMSG
+  (100, 71),  -- EPROTO
+  (102, 95),  -- EOPNOTSUPP
+]
+
+pub answer_function : Function
+answer_function = function 1 16 (
+    when (binary is_below (at 8) (minus 4095)) (Statement.return (at 8))
+    ⨟ in_order errors
+    ⨟ when (binary is_below (at 8) (minus 34)) (Statement.return (minus 5))
+    ⨟ Statement.return (at 8))
+  where
+    in_order : List (ℕ × ℕ) → Statement
+    in_order [] = nothing
+    in_order ((own, linux) ∷ rest) =
+        when (binary is_equal (at 8) (minus own)) (Statement.return (minus linux)) ⨟ in_order rest
+
+-- Asks macOS, and returns what Linux would answer.
+ask : (number : ℕ) → List Word → (free : ℕ) → Statement
+ask n arguments free =
+    Statement.ask n arguments (below free)
+    ⨟ Statement.call answer_number [ at free ] (below free)
+    ⨟ Statement.return (at free)
+
+-- ---- Reading and writing
+
+-- macOS refuses to move 2 GiB at once, and Linux moves less.
+less_at_once : (size : ℕ) → Statement
+less_at_once size =
+    when (binary is_below (number 0x7FFFF000) (at size)) (set size (number 0x7FFFF000))
+
+pub read_function : Function
+read_function = function 3 32 (less_at_once 24 ⨟ ask 3 [ at 8, at 16, at 24 ] 32)
+
+pub write_function : Function
+write_function = function 3 32 (
+    less_at_once 24
+    ⨟ Statement.write (at 8) (at 16) (at 24) (below 32)
+    ⨟ Statement.call answer_number [ at 32 ] (below 32)
+    ⨟ Statement.return (at 32))
+
+pub read_at_function : Function
+read_at_function = function 4 48 (less_at_once 24 ⨟ ask 153 [ at 8, at 16, at 24, at 32 ] 40)
+
+pub write_at_function : Function
+write_at_function = function 4 48 (less_at_once 24 ⨟ ask 154 [ at 8, at 16, at 24, at 32 ] 40)
+
+pub close_function : Function
+close_function = function 1 16 (ask 6 [ at 8 ] 16)
+
+pub seek_function : Function
+seek_function = function 3 32 (
+    when (binary is_below (number 2) (masked (at 24) 0xFFFF_FFFF)) (Statement.return (minus 22))
+    ⨟ ask 199 [ at 8, at 16, at 24 ] 32)
+
+-- ---- Paths
+
+-- Linux has -100 for the folder where the program runs, and macOS has -2.
+folder : Word → Word
+folder it = choose (is_int it (2 ^ 32 - 100)) (minus 2) it
+
+-- Linux's flags for `open` and macOS's. Linux's O_SYNC contains its O_DSYNC, so it comes first.
+open_flags : List (ℕ × ℕ)
+open_flags = [
+  (0x40, 0x200),  -- O_CREAT
+  (0x80, 0x800),  -- O_EXCL
+  (0x100, 0x20000),  -- O_NOCTTY
+  (0x200, 0x400),  -- O_TRUNC
+  (0x400, 8),  -- O_APPEND
+  (0x800, 4),  -- O_NONBLOCK
+  (0x10000, 0x100000),  -- O_DIRECTORY
+  (0x20000, 0x100),  -- O_NOFOLLOW
+  (0x80000, 0x1000000),  -- O_CLOEXEC
+  (0x101000, 0x80),  -- O_SYNC
+  (0x1000, 0x400000),  -- O_DSYNC
+]
+
+-- A flag that macOS has nothing like is an error, such as O_TMPFILE or O_PATH.
+pub open_function : Function
+open_function =
+    let left : ℕ = 40 in
+    let own : ℕ = 48 in
+    let translated : List (ℕ × ℕ) → List Statement = λ flags. each flags in
+    function 4 64 (
+      set own (masked (at 24) 3)
+      ⨟ set left (masked (at 24) (0xFFFF_FFFF - 0x8003))  -- O_LARGEFILE says nothing here.
+      ⨟ in_all (translated open_flags)
+      ⨟ when (at left) (Statement.return (minus 95))
+      ⨟ ask 463 [ folder (at 8), at 16, at own, at 32 ] 56)
+  where
+    each : List (ℕ × ℕ) → List Statement
+    each [] = []
+    each ((linux, own) ∷ rest) =
+        when (binary is_equal (masked (at 40) linux) (number linux)) (
+          set 48 (binary Words.or (at 48) (number own))
+          ⨟ set 40 (masked (at 40) (0xFFFF_FFFF - linux)))
+        ∷ each rest
+
+pub rename_function : Function
+rename_function = function 5 48 (
+    when (binary is_below (number 2) (masked (at 40) 0xFFFF_FFFF)) (Statement.return (minus 22))
+    -- 1 is not to replace, which is 4 on macOS, and 2 is to swap, which is 2 there too.
+    ⨟ when (is_int (at 40) 1) (set 40 (number 4))
+    ⨟ ask 488 [ folder (at 8), at 16, folder (at 24), at 32, at 40 ] 48)
+
+-- ---- What is known of a file
+
+abbrev stat_size : ℕ
+stat_size = 144
+
+-- The folder, the path, Linux's flags, and where macOS's `struct stat` goes. With the flag 0x1000 an empty
+-- path is the descriptor itself.
+pub look_function : Function
+look_function = function 4 48 (
+    when (masked (at 24) 0x1000)
+      (when (binary is_equal (load Bits8 (at 16)) (number 0)) (ask 339 [ at 8, at 32 ] 40))
+    ⨟ ask 470
+        [ folder (at 8), at 16, at 32, choose (masked (at 24) 0x100) (number 0x20) (number 0) ] 40)
+
+pub remove_function : Function
+remove_function =
+    let buffer : ℕ = 48 + stat_size in
+    let answer : ℕ = 32 in
+    let seen : ℕ = 40 in
+    function 3 buffer (
+      Statement.ask 472
+        [ folder (at 8), at 16, choose (masked (at 24) 0x200) (number 0x80) (number 0) ]
+        (below answer)
+      ⨟ Statement.call answer_number [ at answer ] (below answer)
+      -- Linux says that a folder is one, and macOS that it isn't permitted.
+      ⨟ when (choose (masked (at 24) 0x200) (number 0) (binary is_equal (at answer) (minus 1))) (
+          Statement.call look_number [ at 8, at 16, number 0x100, below buffer ] (below seen)
+          ⨟ when (binary is_equal (at seen) (number 0)) (
+              when
+                (binary is_equal (masked (load Bits16 (below (buffer - 4))) 0xF000) (number 0x4000))
+                (Statement.return (minus 21))))
+      ⨟ Statement.return (at answer))
+
+-- A field of macOS's struct at the first argument goes to a field of the one at the second.
+field : (from_width : Width) (from : ℕ) (to_width : Width) (to : ℕ) → Statement
+field from_width from to_width to =
+    Statement.run (store to_width (at 16 plus number to) (load from_width (at 8 plus number from)))
+
+-- Linux's number of a device, from macOS's
+device : Word → Word
+device it =
+    binary Words.or
+      (binary Words.or
+        (binary Words.shift_left (masked (binary Words.shift_right it (number 24)) 0xFF) (number 8))
+        (masked it 0xFF))
+      (binary Words.shift_left (masked (binary Words.shift_right it (number 8)) 0xFFFF) (number 20))
+
+major : Word → Word
+major it = masked (binary Words.shift_right it (number 24)) 0xFF
+
+minor : Word → Word
+minor it = masked it 0xFF_FFFF
+
+device_at : (from : ℕ) → Word
+device_at from = load Bits32 (at 8 plus number from)
+
+cleared : (size : ℕ) → Statement
+cleared size = Statement.run (Words.fill_bytes (at 16) (number 0) (number size))
+
+-- macOS's struct is at the first argument, and Linux's `struct stat` goes to the second.
+pub status_function : Function
+status_function = function 2 16 (
+    cleared 144
+    ⨟ Statement.run (store Bits64 (at 16) (device (device_at 0)))
+    ⨟ field Bits64 8 Bits64 8  -- the inode
+    ⨟ field Bits16 6 Bits64 16  -- links
+    ⨟ field Bits16 4 Bits32 24  -- the mode
+    ⨟ field Bits32 16 Bits32 28  -- the user
+    ⨟ field Bits32 20 Bits32 32  -- the group
+    ⨟ Statement.run (store Bits64 (at 16 plus number 40) (device (device_at 24)))
+    ⨟ field Bits64 96 Bits64 48  -- the size
+    ⨟ field Bits32 112 Bits64 56  -- the size of a block
+    ⨟ field Bits64 104 Bits64 64  -- blocks
+    ⨟ times [ 0, 8, 16, 24, 32, 40 ]
+    ⨟ give 0)
+  where
+    -- When it was read, written and changed
+    times : List ℕ → Statement
+    times [] = nothing
+    times (n ∷ rest) = field Bits64 (32 + n) Bits64 (72 + n) ⨟ times rest
+
+-- Looks, and gives the struct to the address in `to`.
+looked : (look : Statement) (seen buffer to : ℕ) → Statement
+looked look seen buffer to =
+    look
+    ⨟ when (at seen) (Statement.return (at seen))
+    ⨟ Statement.call status_number [ below buffer, at to ] (below seen)
+    ⨟ give 0
+
+pub status_of_function : Function
+status_of_function = function 2 (32 + stat_size) (
+    looked
+      (Statement.ask 339 [ at 8, below (32 + stat_size) ] (below 24)
+        ⨟ Statement.call answer_number [ at 24 ] (below 24))
+      24 (32 + stat_size) 16)
+
+pub status_at_function : Function
+status_at_function = function 4 (48 + stat_size) (
+    looked (Statement.call look_number [ at 8, at 16, at 32, below (48 + stat_size) ] (below 40)) 40
+      (48 + stat_size) 24)
+
+-- The folder, the path, the flags, which fields are wanted, and where Linux's `struct statx` goes
+pub long_status_function : Function
+long_status_function =
+    let buffer : ℕ = 48 + stat_size in
+    let seen : ℕ = 48 in
+    let own : Width → ℕ → Word = λ w from. load w (below (buffer - from)) in
+    let to : Width → ℕ → Word → Statement =
+      λ w offset it. Statement.run (store w (at 40 plus number offset) it) in
+    let time : (offset from : ℕ) → Statement = λ offset from.
+      to Bits64 offset (own Bits64 from) ⨟ to Bits32 (offset + 8) (own Bits64 (from + 8)) in
+    function 5 buffer (
+      Statement.call look_number [ at 8, at 16, at 24, below buffer ] (below seen)
+      ⨟ when (at seen) (Statement.return (at seen))
+      ⨟ Statement.run (Words.fill_bytes (at 40) (number 0) (number 256))
+      ⨟ to Bits32 0 (number 0xFFF)  -- the basic fields and the time that it was made
+      ⨟ to Bits32 4 (own Bits32 112)
+      ⨟ to Bits32 16 (own Bits16 6)
+      ⨟ to Bits32 20 (own Bits32 16)
+      ⨟ to Bits32 24 (own Bits32 20)
+      ⨟ to Bits16 28 (own Bits16 4)
+      ⨟ to Bits64 32 (own Bits64 8)
+      ⨟ to Bits64 40 (own Bits64 96)
+      ⨟ to Bits64 48 (own Bits64 104)
+      ⨟ time 64 32
+      ⨟ time 80 80
+      ⨟ time 96 64
+      ⨟ time 112 48
+      ⨟ to Bits32 128 (major (own Bits32 24))
+      ⨟ to Bits32 132 (minor (own Bits32 24))
+      ⨟ to Bits32 136 (major (own Bits32 0))
+      ⨟ to Bits32 140 (minor (own Bits32 0))
+      ⨟ give 0)

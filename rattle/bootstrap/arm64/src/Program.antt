@@ -15,14 +15,15 @@ from X86.Init use BitVec, addNat, eqBool, eqNat, ◌#◌, ◌+◌
 from X86.Std.BitVec use toNat
 use X86.Std.List
 from X86.Std.List use get?, length
-from native.Bool use eqb, leb, ltb
+from native.Bool use leb, ltb
 from std.Bool use Bool, cond, false, true, ◌&&◌
 from std.List use List, [], map, ◌++◌, ◌∷◌
 from std.Option use none, some
 
 pub record Program : Type 0 where
-  -- The first one runs when the program starts. It has no parameters, and the program exits with the low
-  -- byte of its result.
+  -- The first one runs when the program starts, and the program exits with the low byte of its result. It has
+  -- at most three parameters, as C's `main`: how many arguments the program was given, and the addresses of
+  -- the tables of its arguments and its variables.
   pub functions : List Function
   -- The program's own memory: these bytes, and then zeros, `size` in all
   pub initial : List (BitVec 8)
@@ -216,7 +217,7 @@ image program = record {
 
 unfoldable pub starts_well : List Function → Bool
 starts_well [] = false
-starts_well (f ∷ _) = eqb f.parameters 0
+starts_well (f ∷ _) = leb f.parameters 3
 
 unfoldable pub links : Program → Bool
 links program =

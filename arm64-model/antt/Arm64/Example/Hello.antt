@@ -7,7 +7,8 @@ from Arm64.Example.HelloFile use helloFile
 from Arm64.Exec use holds
 from Arm64.Instr use addSubImm, addSubReg, adr, branchCond, condSelect, logicReg, moveWide
 from Arm64.MacOS.MachO use Image, In, Segment, byteAt, parse, segmentAt
-from Arm64.MacOS.Process use Correct, Event, Process, Started, Status, bytesAt, returned, withX18
+from Arm64.MacOS.Process use
+    Correct, Event, Event-bytes, Inputs, Process, Started, Status, bytesAt, returned, withX18
 from Arm64.MacOS.Safe use
     Safe, Safe-at, Safe-exit, Safe-more, Safe-write, append_assoc, append_nil, blt_of_lt,
     correct_of_safe, going, step_svc
@@ -42,7 +43,9 @@ text = [ 72 # 8, 101 # 8, 108 # 8, 108 # 8, 111 # 8, 32 # 8, 102 # 8, 114 # 8, 1
 
 -- The events are writes to standard output, `out` in all.
 abbrev pub Printed : List Event → List (BitVec 8) → Type 0
-Printed es out = ((e : Event) → e ∈ es → e.fd ≡ 1 # 32) × List.flatMap (λ e. e.bytes) es ≡ out
+Printed es out =
+    ((e : Event) → e ∈ es → (bytes : List (BitVec 8)) × e ≡ Event.wrote (1 # 32) bytes)
+    × List.flatMap Event-bytes es ≡ out
 
 -- `out` is a beginning of the text.
 abbrev pub Beginning : List (BitVec 8) → Type 0
@@ -266,10 +269,11 @@ printed_more : (es : List Event) (i n : Nat) (b : List (BitVec 8))
     → Past es i
     → i + n ≤ 35
     → b ≡ List.map (λ k. List.getD text (i + k) (0 # 8)) (List.range n)
-    → Past (es ++ [ record { fd = 1 # 32; bytes = b } ]) (i + n)
+    → Past (es ++ [ Event.wrote (1 # 32) b ]) (i + n)
+unfolding Event-bytes
 printed_more es i n b past le e =
-    (λ x m. elim (mem_append es _ x m) [ inl h ↦ past.0 x h | inr h ↦ ap (λ x. x.fd) h ],
-      flatMap_append (λ x. x.bytes) es _ ∙ ap₂ (λ p q. p ++ q) past.1 e ∙ grows i n le)
+    (λ x m. elim (mem_append es _ x m) [ inl h ↦ past.0 x h | inr h ↦ (b, h) ],
+      flatMap_append Event-bytes es _ ∙ ap₂ (λ p q. p ++ q) past.1 e ∙ grows i n le)
 
 begins : (i : Nat) → Beginning (List.take i text)
 begins i = (List.drop i text, split i text)
@@ -436,9 +440,8 @@ loop slide (suc k) left i s es bound total more low h loaded pc x8 x2 past =
                             ∙ ap (λ p. p.read)
                                 (perm_text slide s.mem _ h omega (omega (total, hj))))
                     λ sent le.
-                      let out : List Event = es ++ [
-                        record { fd = 1 # 32; bytes = bytesAt s.mem (s.regs.x (8 # 5)) sent },
-                      ] in
+                      let out : List Event =
+                        es ++ [ Event.wrote (1 # 32) (bytesAt s.mem (s.regs.x (8 # 5)) sent) ] in
                       let now : Past out (i + sent) =
                         printed_more es i sent _ past (omega (total, le)) (
                           ap (λ b. bytesAt s.mem b sent) x8
@@ -636,11 +639,11 @@ from_start slide s aligned low h pc =
                 loop slide 35 35 0 (withX18 (wrote s2 (2 # 5) (35 # 64)) w) [] omega refl omega low
                   h loaded pc3 (page slide s.regs.pc aligned low pc) refl (λ e m. elim m [ ], refl)
 
-main_safe : (file : Image) (slide : Addr) (p : Process)
-    → Started helloFile file slide p
+main_safe : (file : Image) (slide : Addr) (inputs : Inputs) (p : Process)
+    → Started helloFile file slide inputs p
     → Safe helloPost 426 p []
 unfolding image
-main_safe file slide p start =
+main_safe file slide inputs p start =
     let same : file ≡ image = some-injective _ _ (sym start.parsed ∙ parsed) in
     subst (λ q. Safe helloPost 426 q [])
       (λ j. record { machine = p.machine; status = sym start.running j })
@@ -655,5 +658,5 @@ main_safe file slide p start =
 -- * it was killed at a write, and has printed a beginning of the text.
 --
 -- It writes nothing to other descriptors, and never faults or leaves the model.
-pub hello_correct : Correct helloFile helloPost
-hello_correct = correct_of_safe helloFile helloPost 426 (ap Option.isSome parsed) main_safe
+pub hello_correct : Correct helloFile λ _. helloPost
+hello_correct = correct_of_safe helloFile (λ _. helloPost) 426 (ap Option.isSome parsed) main_safe

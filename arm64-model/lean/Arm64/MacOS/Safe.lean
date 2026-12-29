@@ -59,11 +59,12 @@ theorem Safe.run {n k : Nat} {p q : Process} {before es : List Event} (h : Safe 
         rw [show n + 1 - (k + 1) = n - k by omega, ← List.append_assoc]
         exact safe
 
-theorem correct_of_safe {f : File} (loadable : (parse f).isSome) (n : Nat)
-    (h : ∀ image slide p, Started f image slide p → Safe post n p []) : Correct f post where
+theorem correct_of_safe {post : Inputs → Post} {f : File} (loadable : (parse f).isSome) (n : Nat)
+    (h : ∀ image slide inputs p, Started f image slide inputs p → Safe (post inputs) n p []) :
+    Correct f post where
   loadable := loadable
   goesOn start run going := by
-    have safe := ((h _ _ _ start).run run).2
+    have safe := ((h _ _ _ _ start).run run).2
     revert safe
     generalize n - _ = left
     intro safe
@@ -73,9 +74,9 @@ theorem correct_of_safe {f : File} (loadable : (parse f).isSome) (n : Nat)
       rcases safe with safe | ⟨can, _⟩
       · exact absurd going safe.1
       · exact can
-  ends start := ⟨n, fun _ _ _ run => ((h _ _ _ start).run run).1⟩
+  ends start := ⟨n, fun _ _ _ run => ((h _ _ _ _ start).run run).1⟩
   result start run ended := by
-    have safe := ((h _ _ _ start).run run).2
+    have safe := ((h _ _ _ _ start).run run).2
     revert safe
     generalize n - _ = left
     intro safe
@@ -152,7 +153,7 @@ theorem Safe.write {k n : Nat} {s : Machine} {before : List Event}
     (size : s.regs.x[2] = .ofNat 64 n) (small : n < 2 ^ 31) (low : s.regs.x[1].toNat + n ≤ 2 ^ 47)
     (readable : s.mem.allows (·.read) s.regs.x[1] n = true)
     (h : ∀ sent, sent ≤ n →
-      let out := before ++ [⟨s.regs.x[0].setWidth 32, bytesAt s.mem s.regs.x[1] sent⟩]
+      let out := before ++ [.wrote (s.regs.x[0].setWidth 32) (bytesAt s.mem s.regs.x[1] sent)]
       (∀ c, Safe post k ⟨returned s c (.ofNat 64 sent) false, .running⟩ out) ∧
       (∀ c errno, errno ≠ 0 → errno.toNat < 4096 →
         Safe post k ⟨returned s c errno true, .running⟩ out) ∧ post .killed out) :
@@ -185,5 +186,48 @@ theorem Safe.write {k n : Nat} {s : Machine} {before : List Event}
     · simp only [Option.pure_def, Option.some.injEq, Prod.mk.injEq] at step
       obtain ⟨rfl, rfl⟩ := step
       exact .done (by simp) kills
+
+/-- A call of `Calls.lean`, which may put anything into memory where it says. -/
+theorem Safe.call {k : Nat} {s : Machine} {before : List Event} {call : Call}
+    (stop : s.step = .error (.exit (.svc 0x80#16)))
+    (known : callOf s.regs.x[16].toNat = some call) (other : s.regs.x[16] ≠ 1#64 ∧ s.regs.x[16] ≠ 4#64)
+    (may : readable s call = true)
+    (some_way : ∃ got answer, fits s got call.fills = true ∧ answers got answer call.fills = true)
+    (h : ∀ (c : Choice) x0 failed, fits s c.got call.fills = true →
+      (if failed then x0 ≠ 0 ∧ x0.toNat < 4096 else answers c.got x0 call.fills = true) →
+      Safe post k ⟨returned { s with mem := filled s c.got call.fills } c x0 failed, .running⟩
+        (before ++ [.asked call.number ((List.range call.count).map (argument s)) (taken s call) c.got
+          x0 failed])) :
+    Safe post (k + 1) ⟨s, .running⟩ before := by
+  have step (c : Choice) : Process.step ⟨s, .running⟩ c = ask s c call := by
+    simp only [Process.step, stop, other.1, other.2, if_false, known, Option.bind_some]
+  obtain ⟨got, answer, fit, right⟩ := some_way
+  refine .inr ⟨⟨{ got, answer }, ?_⟩, fun c es q taken => ?_⟩
+  · simp [step, ask, may, fit, right, guard]
+  · simp only [step, ask, Option.bind_eq_bind, Option.bind_eq_some_iff, guard] at taken
+    obtain ⟨_, first, taken⟩ := taken
+    split at first
+    · next fine =>
+      simp only [Bool.and_eq_true] at fine
+      split at taken
+      · simp only [Option.bind_eq_some_iff] at taken
+        obtain ⟨_, second, taken⟩ := taken
+        split at second
+        · next right =>
+          simp only [Option.pure_def, Option.some.injEq, Prod.mk.injEq] at taken
+          obtain ⟨rfl, rfl⟩ := taken
+          exact h c _ false fine.2 (by simpa using right)
+        · simp at second
+      · next errno _ =>
+        simp only [Option.bind_eq_some_iff] at taken
+        obtain ⟨_, second, taken⟩ := taken
+        split at second
+        · next right =>
+          simp only [Option.pure_def, Option.some.injEq, Prod.mk.injEq] at taken
+          obtain ⟨rfl, rfl⟩ := taken
+          exact h c errno true fine.2 (by simpa using right)
+        · simp at second
+      · simp at taken
+    · simp at first
 
 end Arm64.MacOS

@@ -16,8 +16,8 @@ unfolding Arm64.Unfold.all RattleArm64.Code.put_part RattleArm64.Code.put_number
     RattleArm64.Functions.after_registers RattleArm64.Functions.leave_on_stack
     RattleArm64.Functions.spilled_count RattleArm64.Functions.parameter RattleArm64.Functions.spills
     RattleArm64.Functions.room_code RattleArm64.Functions.link_code RattleArm64.Functions.enter_code
-    RattleArm64.Functions.leave_code RattleArm64.Functions.ask_code RattleArm64.Functions.pass
-    RattleArm64.Functions.keep_code RattleArm64.Functions.statement_code
+    RattleArm64.Functions.leave_code RattleArm64.Functions.ask_code RattleArm64.Functions.quit_code
+    RattleArm64.Functions.pass RattleArm64.Functions.keep_code RattleArm64.Functions.statement_code
     RattleArm64.Functions.can_pass RattleArm64.Functions.statement_compiles
     RattleArm64.Functions.function_code RattleArm64.Functions.function_compiles
     RattleArm64.Functions.lay RattleArm64.Functions.are_laid RattleArm64.Functions.sum_of

@@ -11,7 +11,7 @@ The second command needs the link `x86-model/antt.lib` to `antt/lib`, which `ant
 
 | Module | Contents |
 |---|---|
-| `State`, `Bitmask`, `Prog`, `Instr`, `Encode`, `Decode`, `Float`, `Exec`, `Machine`, `MacOS/MachO`, `MacOS/Process` | The model, each as the Lean file of its name |
+| `State`, `Bitmask`, `Prog`, `Instr`, `Encode`, `Decode`, `Float`, `Exec`, `Machine`, `MacOS/MachO`, `MacOS/Calls`, `MacOS/Process` | The model, each as the Lean file of its name |
 | `Proofs/Decode`, `Proofs/Memory` | `encode_decode`, `decode_injective`, `read_write_same`, `read_write_apart` |
 | `Proofs/Run`, `MacOS/Safe` | One lemma for each kind of instruction in the examples, and the rules for a process |
 | `MacOS/Launch`, `Example/Check` | The assumptions can be met |
@@ -34,6 +34,6 @@ No theorem says that a definition here means the same as its Lean twin, so `../t
 - random instructions with random registers and memory: the whole state after, or the reason for the stop;
 - 40 random words for each of these, near the encodings that the model knows: which of them `decode` accepts;
 - three executables, with each bit of their headers changed in turn: whether `parse` accepts the file, and the segments and entry it finds;
-- runs of these executables from `launch`, with random answers from macOS: the output, status and registers.
+- runs of these executables from `launch`, and of `example/calls.c`, which makes each of the ten other calls with arguments and variables, with random answers from macOS: the events, status and registers.
 
 The script then puts a wrong number in a few of these, which must fail. `Started`, `Runs`, `Correct` and the statements of the theorems were compared by reading only.

@@ -16,7 +16,7 @@ def text : List (BitVec 8) :=
 
 /-- The events are writes to standard output, `out` in all. -/
 def Printed (es : List Event) (out : List (BitVec 8)) : Prop :=
-  (∀ e ∈ es, e.fd = 1#32) ∧ es.flatMap (·.bytes) = out
+  (∀ e ∈ es, ∃ bytes, e = .wrote 1#32 bytes) ∧ es.flatMap (·.bytes) = out
 
 def helloPost (status : Status) (es : List Event) : Prop :=
   ∃ out, Printed es out ∧
@@ -203,13 +203,13 @@ theorem compares {x : BitVec 64} (loaded : CodeAt s.mem (entry slide) main)
       (by simp [withX18, cond, pc, wordAt, BitVec.add_assoc])
 
 theorem printed_more {k : Nat} (past : Past es i) :
-    Past (es ++ [⟨1#32, (text.drop i).take k⟩]) (i + k) := by
+    Past (es ++ [.wrote 1#32 ((text.drop i).take k)]) (i + k) := by
   refine ⟨fun e he => ?_, ?_⟩
   · rcases List.mem_append.mp he with h | h
     · exact past.1 e h
     · simp [List.mem_singleton.mp h]
   · rw [List.flatMap_append, past.2, List.take_add]
-    simp
+    simp [Event.bytes]
 
 /-- The top of the loop, when `i` bytes are out. -/
 theorem loop_safe (loadedImage : image.In helloFile slide m) (low : slide.toNat < 2 ^ 46)
@@ -250,7 +250,7 @@ theorem loop_safe (loadedImage : image.In helloFile slide m) (low : slide.toNat 
       simp only [textAt, BitVec.ofNat_add, BitVec.add_assoc]]
     rw [perm_text loadedImage _ (by omega)]
   intro sent le
-  have out : Past (es ++ [⟨1#32, bytesAt s.mem (textAt slide + .ofNat 64 i) sent⟩]) (i + sent) := by
+  have out : Past (es ++ [.wrote 1#32 (bytesAt s.mem (textAt slide + .ofNat 64 i) sent)]) (i + sent) := by
     rw [text_loaded loadedImage i sent (by omega)]
     exact printed_more past
   simp
@@ -309,9 +309,9 @@ theorem loop_safe (loadedImage : image.In helloFile slide m) (low : slide.toNat 
       (fun positive => absurd positive (by decide))
     exact exits_badly (tm ▸ loaded) tpc out
 
-theorem main_safe {file : Image} {p : Process} (start : Started helloFile file slide p) :
+theorem main_safe {file : Image} {p : Process} {inputs : Inputs} (start : Started helloFile file slide inputs p) :
     Safe helloPost 426 p [] := by
-  obtain ⟨parsed', running, aligned, low, loadedImage, pc, _, _, _, _⟩ := start
+  obtain ⟨parsed', running, aligned, low, loadedImage, pc, _⟩ := start
   obtain rfl : image = file := Option.some.inj (parsed.symm.trans parsed')
   obtain ⟨s, status⟩ := p
   obtain rfl : status = .running := running
@@ -341,7 +341,7 @@ theorem main_safe {file : Image} {p : Process} (start : Started helloFile file s
 - it was killed at a write, and has printed a beginning of the text.
 
 It writes nothing to other descriptors, and never faults or leaves the model. -/
-theorem hello_correct : Correct helloFile helloPost :=
-  correct_of_safe (by rw [parsed]; rfl) 426 fun _ _ _ => main_safe
+theorem hello_correct : Correct helloFile fun _ => helloPost :=
+  correct_of_safe (by rw [parsed]; rfl) 426 fun _ _ _ _ => main_safe
 
 end Arm64.Example

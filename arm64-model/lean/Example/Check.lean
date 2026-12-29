@@ -39,13 +39,14 @@ theorem runs : (fun r : Machine × Option Stop × Nat =>
   decide +kernel
 
 /-- `hello_correct` speaks of something: the file can be started, and it takes at least one step. -/
-theorem hello_starts : ∃ p, MacOS.Started helloFile image 0#64 p ∧ ∃ r, p.step {} = some r := by
-  have start := MacOS.launch_started parsed (by decide +kernel)
+theorem hello_starts : ∃ inputs p, MacOS.Started helloFile image 0#64 inputs p ∧ ∃ r, p.step {} = some r := by
+  have start := MacOS.launch_started (arguments := [[104#8]]) (variables := [[65#8, 61#8]]) parsed
+    (by decide +kernel) (by decide +kernel) (by decide) (by decide)
   obtain ⟨c, r, can⟩ := hello_correct.goesOn start (.refl _) rfl
-  refine ⟨_, start, ?_⟩
+  refine ⟨_, _, start, ?_⟩
   revert can
-  generalize e : (MacOS.launch helloFile image).machine.step = result
-  have first : (MacOS.launch helloFile image).machine.step.toBool = true := by decide +kernel
+  generalize e : (MacOS.launch helloFile image [[104#8]] [[65#8, 61#8]]).machine.step = result
+  have first : (MacOS.launch helloFile image [[104#8]] [[65#8, 61#8]]).machine.step.toBool = true := by decide +kernel
   intro _
   cases result with
   | error _ =>

@@ -2,21 +2,23 @@
 
 -- Runs a program by its meaning, for the test. `evaluates` proves that this gives what `Meaning` says.
 
+from Arm64.MacOS.Calls use Call, Extent, Passed, callOf
 from Arm64.MacOS.Process use Event, Status
 from Prim.Native.Nat use suc, zero, ℕ, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
 from Rattle.assembler.specs.Machine use stored
+from RattleArm64.Assembly use both
 from RattleArm64.Floats use result
 from RattleArm64.Functions use
     Function, Statement, after_registers, leave_on_stack, register_arguments, registered,
     spilled_count
 from RattleArm64.Meaning use
-    Activation, Answers, Bytes, Runs, Wanted, World, entered, frame_at, given_by, leaving_block,
-    written_to
+    Activation, Answers, Bytes, Gives, Returns, Runs, Tells, Wanted, World, answer_of, asked_for,
+    entered, filled, frame_at, given_by, leaving_block, passed_size, written_to
 from RattleMiniProof.Machine.Meaning use after, value
-from X86.Init use addNat, inl, inr, ◌+◌
-from X86.Std.List use get?
-from native.Bool use eqb, leb
-from std.Bool use Bool, cond, false, true
+from X86.Init use BitVec, addNat, inl, inr, ◌#◌, ◌+◌
+from X86.Std.List use get?, length
+from native.Bool use eqb, leb, ltb
+from std.Bool use Bool, cond, false, true, ◌&&◌
 from std.List use List, [], ◌++◌, ◌∷◌
 from std.Option use Option, none, some
 from std.Path use refl, subst, sym, ◌≡◌
@@ -27,6 +29,7 @@ pub data Outcome : Type 0 where
   leaving : (depth : ℕ) → List Event → Bytes → Outcome
   returning : (result : ℕ) → List Event → Bytes → Outcome
   overflowed : List Event → Outcome  -- no room for a frame
+  quitted : (status : ℕ) → List Event → Outcome
   unfinished : Outcome  -- not enough fuel, or something without a meaning
 
 unfoldable pub leaves : Outcome → Outcome
@@ -47,18 +50,29 @@ again other _ = leaves other
 unfoldable pub comes_back : Outcome → (ℕ → Bytes → Bytes) → Outcome
 comes_back (Outcome.returning result out bytes) keep = Outcome.onward out (keep result bytes)
 comes_back (Outcome.overflowed out) _ = Outcome.overflowed out
+comes_back (Outcome.quitted status out) _ = Outcome.quitted status out
 comes_back _ _ = Outcome.unfinished
 
--- How macOS answers a `write` of `size` bytes: how many it writes, and what it says
+-- What macOS puts into memory for one of the other calls, what is then in X0, and whether the call failed
+pub record Reply : Type 0 where
+  pub got : List (BitVec 8)
+  pub x0 : ℕ
+  pub failed : Bool
+
+-- How macOS answers a `write` of `size` bytes: how many it writes, and what it says. How it answers the
+-- others may depend on all that has happened.
 pub record Host : Type 0 where
+  pub asks : List Event → Call → (given : ℕ → ℕ) → Bytes → Reply
   pub sent : (file size : ℕ) → ℕ
   pub answer : (file size : ℕ) → ℕ
   pub is_possible :
       (file size : ℕ) → (sent file size ≤ size) × Answers (sent file size) (answer file size)
 
 -- One that writes everything to the files that are open, and has the error EBADF for all others
-pub simple_host : (is_open : ℕ → Bool) → Host
-simple_host is_open = record {
+pub simple_host :
+    (is_open : ℕ → Bool) (asks : List Event → Call → (given : ℕ → ℕ) → Bytes → Reply) → Host
+simple_host is_open asks = record {
+  asks = asks;
   sent = λ file size. cond (is_open file) size 0;
   answer = λ file size. cond (is_open file) size (2 ^ 64 - 9);
   is_possible = λ file size. go size (is_open file);
@@ -68,6 +82,55 @@ simple_host is_open = record {
         → (cond b size 0 ≤ size) × Answers (cond b size 0) (cond b size (2 ^ 64 - 9))
     go size true = (omega, inl refl)
     go size false = (omega, inr (9, omega, omega, refl))
+
+-- Whether macOS may answer so
+unfoldable pub gives : (given : ℕ → ℕ) → Bytes → (fills : Option Passed) → List (BitVec 8) → Bool
+gives given bytes none got = eqb (length got) 0
+gives given bytes (some it) got = leb (length got) (passed_size given it bytes)
+
+unfoldable pub tells : List (BitVec 8) → (x0 : ℕ) → Extent → Bool
+tells got x0 Extent.path = true
+tells got x0 (Extent.argument _) = eqb x0 (length got)
+tells got x0 (Extent.exactly size) = eqb (length got) size
+
+unfoldable pub returns : (fills : Option Passed) → List (BitVec 8) → (x0 : ℕ) (failed : Bool) → Bool
+returns _ got x0 true = ltb 0 x0 && ltb x0 4096
+returns none got x0 false = ltb x0 (2 ^ 64)
+returns (some it) got x0 false = ltb x0 (2 ^ 64) && tells got x0 it.extent
+
+eqb_true : (a b : ℕ) → eqb a b ≡ true → a ≡ b
+eqb_true a b h = grind
+
+leb_true : (a b : ℕ) → leb a b ≡ true → a ≤ b
+leb_true a b h = grind
+
+ltb_true : (a b : ℕ) → ltb a b ≡ true → a < b
+ltb_true a b h = grind
+
+none_in : (l : List (BitVec 8)) → length l ≡ 0 → l ≡ []
+none_in [] h = refl
+none_in (x ∷ l) h = absurd omega
+
+gives_right : (given : ℕ → ℕ) (bytes : Bytes) (fills : Option Passed) (got : List (BitVec 8))
+    → gives given bytes fills got ≡ true
+    → Gives given bytes fills got
+unfolding gives Gives
+gives_right given bytes none got h = none_in got (eqb_true (length got) 0 h)
+gives_right given bytes (some it) got h = leb_true (length got) (passed_size given it bytes) h
+
+returns_right : (fills : Option Passed) (got : List (BitVec 8)) (x0 : ℕ) (failed : Bool)
+    → returns fills got x0 failed ≡ true
+    → Returns fills got x0 failed
+unfolding returns Returns tells Tells
+returns_right fills got x0 true h = (ltb_true 0 x0 (both h).0, ltb_true x0 4096 (both h).1)
+returns_right none got x0 false h = ltb_true x0 (2 ^ 64) h
+returns_right (some it) got x0 false h =
+    (ltb_true x0 (2 ^ 64) (both h).0, told it.extent (both h).1)
+  where
+    told : (extent : Extent) → tells got x0 extent ≡ true → Tells got x0 extent
+    told Extent.path h = tt
+    told (Extent.argument _) h = eqb_true x0 (length got) h
+    told (Extent.exactly size) h = eqb_true (length got) size h
 
 -- Every call returns to `link`, which a program can't see unless it reads outside of what it wrote.
 mod _ (world : World) (host : Host) (link : ℕ) where
@@ -109,6 +172,19 @@ mod _ (world : World) (host : Host) (link : ℕ) where
       Outcome.onward
         (out ++ [ written_to (is file) (is address) (host.sent (is file) (is size)) bytes ])
         (stored 8 (is to) (host.answer (is file) (is size)) bytes)
+  evaluate (suc fuel) here (Statement.ask number arguments to) out bytes = elim (callOf number) [
+    | some kind ↦
+        let given = given_by world here.pointer bytes arguments in
+        let it = host.asks out kind given bytes in
+        let now = filled given kind.fills it.got bytes in
+        cond (gives given bytes kind.fills it.got && returns kind.fills it.got it.x0 it.failed)
+          (Outcome.onward (out ++ [ asked_for kind given bytes it.got it.x0 it.failed ])
+            (stored 8 (value (frame_at world here.pointer) now to) (answer_of it.x0 it.failed) now))
+          Outcome.unfinished
+    | none ↦ Outcome.unfinished
+  ]
+  evaluate (suc fuel) here (Statement.quit a) out bytes =
+      Outcome.quitted (value (frame_at world here.pointer) bytes a) out
   evaluate (suc fuel) here (Statement.compute op arguments to) out bytes = Outcome.onward out (
       stored 8 (value (frame_at world here.pointer) bytes to)
         (result op (given_by world here.pointer bytes arguments)) bytes)
@@ -121,6 +197,7 @@ mod _ (stops : Status → List Event → Type 0) where
   Meets wanted (Outcome.leaving depth out bytes) = wanted.leaving depth out bytes
   Meets wanted (Outcome.returning result out bytes) = wanted.returning result out bytes
   Meets wanted (Outcome.overflowed out) = stops Status.trapped out
+  Meets wanted (Outcome.quitted status out) = stops (Status.exited (status # 8)) out
   Meets wanted Outcome.unfinished = Unit {0}
 
   then_meets :
@@ -134,6 +211,7 @@ mod _ (stops : Status → List Event → Type 0) where
   then_meets wanted between (Outcome.leaving _ _ _) next it rest = it
   then_meets wanted between (Outcome.returning _ _ _) next it rest = it
   then_meets wanted between (Outcome.overflowed _) next it rest = it
+  then_meets wanted between (Outcome.quitted _ _) next it rest = it
   then_meets wanted between Outcome.unfinished next it rest = tt
 
   block_meets : (wanted : Wanted) (o : Outcome)
@@ -145,6 +223,7 @@ mod _ (stops : Status → List Event → Type 0) where
   block_meets wanted (Outcome.leaving (suc _) _ _) it = it
   block_meets wanted (Outcome.returning _ _ _) it = it
   block_meets wanted (Outcome.overflowed _) it = it
+  block_meets wanted (Outcome.quitted _ _) it = it
   block_meets wanted Outcome.unfinished it = tt
 
   loop_meets :
@@ -159,6 +238,7 @@ mod _ (stops : Status → List Event → Type 0) where
   loop_meets wanted between (Outcome.leaving (suc _) _ _) next it rest = it
   loop_meets wanted between (Outcome.returning _ _ _) next it rest = it
   loop_meets wanted between (Outcome.overflowed _) next it rest = it
+  loop_meets wanted between (Outcome.quitted _ _) next it rest = it
   loop_meets wanted between Outcome.unfinished next it rest = tt
 
   call_meets : (wanted inner : Wanted) (o : Outcome) (keep : ℕ → Bytes → Bytes)
@@ -173,6 +253,7 @@ mod _ (stops : Status → List Event → Type 0) where
   call_meets wanted inner (Outcome.returning result out later) keep done it =
       done result out later it
   call_meets wanted inner (Outcome.overflowed _) keep done it = it
+  call_meets wanted inner (Outcome.quitted _ _) keep done it = it
   call_meets wanted inner Outcome.unfinished keep done it = tt
 
   branch_meets : (wanted : Wanted) (n : ℕ) (a b : Outcome) (test : Bool)
@@ -197,6 +278,13 @@ mod _ (stops : Status → List Event → Type 0) where
     where
       above : (n m : ℕ) → leb n m ≡ false → n ≤ m → ⊥
       above n m is less = grind
+
+  check_meets : (wanted : Wanted) (o : Outcome) (test : Bool)
+      → (test ≡ true → Meets wanted o)
+      → Meets wanted (cond test o Outcome.unfinished)
+  unfolding Meets
+  check_meets wanted o true it = it refl
+  check_meets wanted o false it = tt
 
   mod _ (world : World) (host : Host) (link : ℕ) (small : link < 2 ^ 64) where
     pub evaluates :
@@ -229,6 +317,30 @@ mod _ (stops : Status → List Event → Type 0) where
     evaluates (suc fuel) (Runs.exit done) = done
     evaluates (suc fuel) (Runs.return can done) = done
     evaluates (suc fuel) (Runs.compute can can_store writable done) = done
+    evaluates (suc fuel) (Runs.quit may can done) = done
+    evaluates (suc fuel) {here = here} {wanted = wanted}
+          (Runs.ask {number = number} {arguments = arguments} {to = to} {out = out} {bytes = bytes}
+            kind given may found given_is can can_read can_fill rest) =
+        let Result : Option Call → (ℕ → ℕ) → Outcome = λ o given. elim o [
+          | some kind ↦
+              let it = host.asks out kind given bytes in
+              let now = filled given kind.fills it.got bytes in
+              cond
+                (gives given bytes kind.fills it.got && returns kind.fills it.got it.x0 it.failed)
+                (Outcome.onward (out ++ [ asked_for kind given bytes it.got it.x0 it.failed ]) (
+                  stored 8 (value (frame_at world here.pointer) now to) (answer_of it.x0 it.failed)
+                    now))
+                Outcome.unfinished
+          | none ↦ Outcome.unfinished
+        ] in
+        let it = host.asks out kind given bytes in
+        subst (λ o. Meets wanted (Result o (given_by world here.pointer bytes arguments)))
+          (sym found)
+          (subst (λ given. Meets wanted (Result (some kind) given)) given_is
+            (check_meets wanted _ _ λ ok.
+              (rest it.got it.x0 it.failed _ _
+                (gives_right given bytes kind.fills it.got (both ok).0)
+                (returns_right kind.fills it.got it.x0 it.failed (both ok).1) refl refl).2))
     evaluates (suc fuel) {here = here} {wanted = wanted}
           (Runs.write {file = file} {address = address} {size = size} {to = to} {out = out}
             {bytes = bytes} from count may from_is count_is can few low readable rest) =

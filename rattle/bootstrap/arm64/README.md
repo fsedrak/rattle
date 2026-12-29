@@ -1,6 +1,6 @@
 # A proved arm64 backend, begun
 
-This compiles the small language under the [bootstrap backend](../backend), `RattleMini.Words`, and functions made of it, to arm64 machine words, and proves in AnTT that the words do what the language says. It also makes whole executables for macOS that write and exit, and proves them from the first instruction to the last. The processor is the model of [`arm64-model`](../../../arm64-model/README.md), and what a command means is the same definition that [the x86-64 proof](../proof) uses.
+This compiles the small language under the [bootstrap backend](../backend), `RattleMini.Words`, and functions made of it, to arm64 machine words, and proves in AnTT that the words do what the language says. It also makes whole executables for macOS that use files and their arguments, and proves them from the first instruction to the last. The processor is the model of [`arm64-model`](../../../arm64-model/README.md), and what a command means is the same definition that [the x86-64 proof](../proof) uses.
 
 [`compile.py`](#rattle-programs) compiles Rattle programs with it. **What a Rattle program means is not carried over by a proof**: the step from Rattle's MIR to this language is only tested. The proof starts after it.
 
@@ -14,9 +14,9 @@ This compiles the small language under the [bootstrap backend](../backend), `Rat
 
 This asks for a proof that the program has a meaning, `Called` in [`Meaning.antt`](src/Meaning.antt): that it ends, that it reads and writes only what it may, and that no function changes the two words of its frame that say where to return. A program can't assume anything about where that is. [`Example.antt`](src/Example.antt) has such a proof for a function that calls itself.
 
-`programs_correct`, in [`Theorem/Programs.antt`](src/Theorem/Programs.antt), is about whole programs. If `links` holds of a program, and the program has a meaning wherever macOS puts it (`Means`), then `Correct` of [the model](../../../arm64-model/README.md#what-it-says) holds of its executable, byte for byte: however macOS loads the file and answers its calls, the program never faults, it ends, and how it ends and what it has written are as the meaning says. It exits with the low byte of its first function's result, or SIGPIPE kills it at a write, or SIGTRAP does when there is no stack left for a frame. The meaning has to say something of all of these. A program that may run forever has no meaning here.
+`programs_correct`, in [`Theorem/Programs.antt`](src/Theorem/Programs.antt), is about whole programs. If `links` holds of a program, and the program has a meaning wherever macOS puts it (`Means`), then `Correct` of [the model](../../../arm64-model/README.md#what-it-says) holds of its executable, byte for byte: however macOS loads the file and answers its calls, the program never faults, it ends, and how it ends, what it has written and what else it has asked of macOS are as the meaning says, for the arguments and variables that it was started with. It exits with the low byte of its first function's result, or earlier at `quit`, or SIGPIPE kills it at a write, or SIGTRAP does when there is no stack left for a frame. The meaning has to say something of all of these. A program that may run forever has no meaning here.
 
-[`Example/Hello.antt`](src/Example/Hello.antt) uses it: `hello` prints its text and exits with 0, or exits with 1 or is killed after printing a beginning of it, and never runs out of stack.
+[`Example/Hello.antt`](src/Example/Hello.antt) uses it: `hello` prints its text and exits with 0, or exits with 1 or is killed after printing a beginning of it, and never runs out of stack. `echo`, in [`Example/Echo.antt`](src/Example/Echo.antt), reads up to 16 bytes, prints them, and exits early with the number of its arguments. What is proved of it holds whatever is there to read: that it prints a beginning of just the bytes that `read` gave it.
 
 Floating-point numbers are passed around as their bits. `result`, in [`Floats.antt`](src/Floats.antt), says what each operation gives, to the last bit. [`Proofs/Ieee.antt`](src/Proofs/Ieee.antt) proves that these are the numbers of Rattle's language: each result is the one that Rattle's definition of IEEE 754 gives, and where that is a NaN, it is some NaN. Rattle leaves open which.
 
@@ -28,16 +28,16 @@ The code of each word is also decoded again as it is made, and `compile` gives n
 |---|---|---|
 | Words | numbers, addresses in the frame and of items, the thread's pointer, loads, all unary and binary operators, `choose`, `compare_bytes` | 128-bit division, and operands nested too deep |
 | Commands | all: `skip`, `then`, `branch`, `store`, `store_long`, `copy`, `move_bytes`, `fill_bytes`, `spread` | |
-| Statements | commands, one after another, `branch`, `block`, `loop`, `exit` from any block or loop around it, `call`, `return`, `write`, `compute` | calls through a pointer, results of more than one word, and all other system calls |
+| Statements | commands, one after another, `branch`, `block`, `loop`, `exit` from any block or loop around it, `call`, `return`, `write`, `ask` for ten more system calls on files, `quit`, `compute` | calls through a pointer, results of more than one word, and all other system calls |
 | Floating point (`compute`) | `+`, `-`, `*`, `/`, the least and the greatest, comparisons, fused multiply-add, square root, rounding to a whole number in five ways, conversions between 32 and 64 bits and to and from 64-bit integers | vectors, numbers of 16 bits |
 | Functions | any number of parameters, each a word; they may call each other and themselves | a frame of 2^30 bytes or more, or whose size isn't a multiple of 16; a program of 2^23 instructions or more |
-| Programs | functions, and up to 2^30 bytes of data, with an address for each static | anything from a library, arguments and the environment |
+| Programs | functions, and up to 2^30 bytes of data, with an address for each static. The first function may have up to three parameters: the number of arguments, and the addresses of the tables of arguments and variables | anything from a library |
 
 Operands can be nested 16 deep. `compare_bytes` needs six registers of these.
 
-`call` stores the result, a word, at an address that is computed after the call. `write` does the same with macOS's answer: how many bytes it took, which may be less than all, or 2^64 less the error number.
+`call` stores the result, a word, at an address that is computed after the call. `write` does the same with macOS's answer: how many bytes it took, which may be less than all, or 2^64 less the error number. `ask` is the same for the calls of [the model](../../../arm64-model/README.md#what-it-says): `read`, `pread`, `pwrite`, `openat`, `close`, `lseek`, `fstat`, `fstatat`, `unlinkat` and `renameatx_np`. A program has a meaning only if it is right for every answer that macOS may give, as the model says nothing of what is in files. `quit` ends the program from inside any function.
 
-Threads, and system calls other than `write` and `exit` aren't covered. For those, [`../apple`](../apple/README.md) goes through C and clang, without a proof.
+Threads and other system calls aren't covered. For those, [`../apple`](../apple/README.md) goes through C and clang, without a proof.
 
 `trailing_zeros` and `count_ones` use CTZ and CNT, which need FEAT_CSSC. An M5 Pro has it. `sysctl hw.optional.arm.FEAT_CSSC` tells whether a Mac does.
 
@@ -68,11 +68,13 @@ Threads, and system calls other than `write` and `exit` aren't covered. For thos
 - **Floating point that the processor has no instruction for.** Functions work on the bits, for the remainder of a division, and to go to and from integers of 128 bits.
 - **Atomic operations** are loads and stores, as there is one thread.
 - **Pointers in data.** The start of the program stores them.
+- **Files.** The library asks what x86-64 Linux would answer, so [`Files.antt`](front/src/Files.antt) translates flags, folders, what is known of a file, and errors, as [`runtime.c`](../apple/runtime/runtime.c) does in C.
+- **Arguments and variables.** The start of the program copies them to where the library looks for them.
 - **Panics** end the program with SIGTRAP, as does a stack of more than 64 KiB.
 
-A program that reaches something left out also ends with SIGTRAP: vectors of floating-point numbers, starting or waiting for a thread, any system call but `write`, `read` among them, and `exit` in the middle. `compile.py` lists the functions that have such a statement, by number. A program gets no arguments and no variables.
+A program that reaches something left out also ends with SIGTRAP: vectors of floating-point numbers, starting or waiting for a thread, and listing a folder. `compile.py` lists the functions that have such a statement, by number. A write to a pipe that nobody reads ends the program with SIGPIPE, where on Linux it is an error.
 
-Of the 131 programs that `test/rattle.py` tries, 126 pass. 2 stop with SIGTRAP at something left out, one at files and one at threads. 3 go on after an overflow where they should panic, which is a [known fault](../apple/README.md) of the reference.
+Of the 132 programs that `test/rattle.py` tries, 128 pass. 1 stops with SIGTRAP at something left out, which is threads. 3 go on after an overflow where they should panic, which is a [known fault](../apple/README.md) of the reference.
 
 ## How the code uses registers
 
@@ -130,22 +132,23 @@ macOS runs only signed files. `file`, in [`Program.antt`](src/Program.antt), lea
 | `src/Assembly.antt` | `compile` and `compile_program`: the instructions as machine words, each checked |
 | `src/Quick.antt` | Computes what `Program.antt` says without making any code twice, with a proof that it is the same |
 | `src/Theorem.antt`, `src/Theorem/` | What is proved |
-| `src/Example.antt`, `src/Example/` | A function that calls itself, and a program that prints a line, with proofs about them |
-| `src/Proofs/` | The proof: numbers, memory, single instructions, operators, loops, words, commands, frames, calls, writes, floating point, and what is where in the file and in memory |
+| `src/Example.antt`, `src/Example/` | A function that calls itself, a program that prints a line, and one that prints what it reads, with proofs about them |
+| `src/Proofs/` | The proof: numbers, memory, single instructions, operators, loops, words, commands, frames, calls, system calls, floating point, and what is where in the file and in memory |
 | `src/Unfold.antt` | The definitions that `refl` needs to see that a program links |
 | `build.py` | Makes an executable of a program, and signs it |
 | `compile.py` | Compiles Rattle crates |
 | `front/src/Lower.antt` | A function of MIR as statements. `Draft.antt` has these, which still name functions and data, and `Shorten.antt` changes commands to what the backend takes |
 | `front/src/Floats.antt` | MIR's operations on floating-point numbers |
-| `front/src/Runtime.antt`, `front/src/FloatRoutines.antt` | The functions that every program gets |
+| `front/src/Runtime.antt`, `front/src/Files.antt`, `front/src/FloatRoutines.antt` | The functions that every program gets |
 | `front/src/Link.antt` | Numbers functions, places data, and checks the numbers that `compile.py` gives |
 | `front/src/Emit.antt` | Tells `compile.py` what each function needs |
 | `mount.py` | Lays out the arm64 model in `../../build` so that it shares Rattle's copy of the x86 model's library |
 | `test/all.sh` | Checks the proof without the cache, then runs the tests. It runs `test/rattle.py` only if its front end has been built |
 | `test/programs.py` | Compiles random commands, runs them on this Mac and compares all memory with what the commands mean |
 | `test/functions.py` | Does this for random programs of up to three functions, with recursion, loops, up to twelve arguments and stacks that are too small, and compares the result and the data. One program has an answer that is worked out without AnTT |
-| `test/executables.py` | Makes executables of random programs that also write, and compares output and status with what they mean, on macOS and for some also on the Lean version of the model. It closes files, breaks a pipe, and fills the stack to its last byte and beyond |
+| `test/executables.py` | Makes executables of random programs that also read, write, open files, look at their arguments and variables, and exit anywhere, and compares output and status with what they mean, on macOS and for some also on the Lean version of the model. It closes files, breaks a pipe, and fills the stack to its last byte and beyond |
 | `test/floats.py` | Compiles each of MIR's operations on floating-point numbers, 96 with both formats and all integer types, and compares it with what clang makes of the same in C, on 200,000 operands each |
-| `test/rattle.py` | Compiles the 131 test programs of `../apple/tests.py` and compares output and status with what each should have. Takes about five minutes once the front end is done |
+| `test/files.py` | Makes random calls on files with `front/src/Files.antt` and with `../apple/runtime/runtime.c`, and compares the answers, the errors and the files after |
+| `test/rattle.py` | Compiles the 132 test programs of `../apple/tests.py` and compares output and status with what each should have. Takes about five minutes once the front end is done |
 
 The programs that run out of stack in the tests leave reports in macOS's Console. The tests need an arm64 Mac with Apple's command line tools, and AnTT built in `../../../antt`.

@@ -3,10 +3,12 @@
 from Arm64.Decode use decode
 from Arm64.Instr use Instr
 from Arm64.Instr.Instr use brk, svc
+from Arm64.MacOS.Calls use Call, callOf
 from Arm64.MacOS.MachO use File, Image, guard, parse
 from Arm64.MacOS.Process use
-    Choice, Correct, Event, Process, Reply, Runs, Started, Status, answered, bytesAt, call,
-    continue, plainChoice, returned, step, withX18, write
+    Choice, Correct, Event, Inputs, Process, Reply, Runs, Started, Status, answered, answers, ask,
+    bytesAt, call, continue, event, filled, fits, plainChoice, readable, replied, returned, step,
+    withX18, write
 use Arm64.Machine
 from Arm64.Machine use Machine, Result, Stop, run
 from Arm64.Prog use Exit
@@ -143,31 +145,33 @@ at_end post (suc n) p es (inr h) ended =
     is_none (some a) e t = none-ne-some a (sym e)
 
 -- How long it takes at most may depend on where macOS puts things.
-pub correct_of_each : (f : File) (post : Post)
+pub correct_of_each : (f : File) (post : Inputs → Post)
     → Option.isSome (parse f) ≡ true
-    → ((image : Image) (slide : Addr) (p : Process)
-        → Started f image slide p
-        → (n : Nat) × Safe post n p [])
+    → ((image : Image) (slide : Addr) (inputs : Inputs) (p : Process)
+        → Started f image slide inputs p
+        → (n : Nat) × Safe (post inputs) n p [])
     → Correct f post
 correct_of_each f post loadable h = record {
   loadable = loadable;
-  goesOn = λ image slide p k es q start run going.
-      let (n, safe) = h image slide p start in
-      can_go post (n - k) q es (Safe-run post n k p q [] es safe run).1 going;
-  ends = λ image slide p start.
-      let (n, safe) = h image slide p start in
-      (n, λ k es q run. (Safe-run post n k p q [] es safe run).0);
-  result = λ image slide p k es q start run ended.
-      let (n, safe) = h image slide p start in
-      at_end post (n - k) q es (Safe-run post n k p q [] es safe run).1 ended;
+  goesOn = λ image slide inputs p k es q start run going.
+      let (n, safe) = h image slide inputs p start in
+      can_go (post inputs) (n - k) q es (Safe-run (post inputs) n k p q [] es safe run).1 going;
+  ends = λ image slide inputs p start.
+      let (n, safe) = h image slide inputs p start in
+      (n, λ k es q run. (Safe-run (post inputs) n k p q [] es safe run).0);
+  result = λ image slide inputs p k es q start run ended.
+      let (n, safe) = h image slide inputs p start in
+      at_end (post inputs) (n - k) q es (Safe-run (post inputs) n k p q [] es safe run).1 ended;
 }
 
-pub correct_of_safe : (f : File) (post : Post) (n : Nat)
+pub correct_of_safe : (f : File) (post : Inputs → Post) (n : Nat)
     → Option.isSome (parse f) ≡ true
-    → ((image : Image) (slide : Addr) (p : Process) → Started f image slide p → Safe post n p [])
+    → ((image : Image) (slide : Addr) (inputs : Inputs) (p : Process)
+        → Started f image slide inputs p
+        → Safe (post inputs) n p [])
     → Correct f post
 correct_of_safe f post n loadable h =
-    correct_of_each f post loadable λ image slide p start. (n, h image slide p start)
+    correct_of_each f post loadable λ image slide inputs p start. (n, h image slide inputs p start)
 
 -- ## Rules for one step
 
@@ -240,7 +244,7 @@ Safe-exit post n s before stop number h =
       (λ c. called s c stop ∙ λ j.
         if number j == 1 # 64 then some ([], last)
         else if number j == 4 # 64 then write s c
-        else none)
+        else Option.bind (callOf (BitVec.toNat (number j))) (ask s c))
       λ c.
         Safe-done post n last (before ++ []) (λ e. ended e)
           (subst (post last.status) (sym (append_nil before)) h)
@@ -296,12 +300,11 @@ pub Safe-write : (post : Post) (k n : Nat) (s : Machine) (before : List Event)
     → allows s.mem (λ p. p.read) (s.regs.x (1 # 5)) n ≡ true
     → ((sent : Nat)
         → sent ≤ n
-        → let out : List Event = before ++ [
-          record {
-            fd = Bits.zext 32 (s.regs.x (0 # 5));
-            bytes = bytesAt s.mem (s.regs.x (1 # 5)) sent;
-          },
-        ] in
+        → let out : List Event =
+            before
+            ++ [ Event.wrote
+                  (Bits.zext 32 (s.regs.x (0 # 5)))
+                  (bytesAt s.mem (s.regs.x (1 # 5)) sent) ] in
           ((c : Choice) → Safe post k (going (returned s c (sent # 64) false)) out)
           × ((c : Choice) (errno : BitVec 64)
               → errno ≢ 0 # 64
@@ -314,7 +317,7 @@ Safe-write post k n s before stop number size small low readable h =
     let a : Addr = s.regs.x (1 # 5) in
     let count : BitVec.toNat (s.regs.x (2 # 5)) ≡ n = ap BitVec.toNat size ∙ small_nat n small in
     let out : Nat → List Event =
-      λ sent. [ record { fd = Bits.zext 32 (s.regs.x (0 # 5)); bytes = bytesAt s.mem a sent } ] in
+      λ sent. [ Event.wrote (Bits.zext 32 (s.regs.x (0 # 5))) (bytesAt s.mem a sent) ] in
     let writes : (c : Choice)
         → step (going s) c ≡ guard (Nat.ble c.sent n) (answered s c (out c.sent) c.reply) =
       λ c.
@@ -324,7 +327,7 @@ Safe-write post k n s before stop number size small low readable h =
             then some ([],
                 record { machine = s; status = Status.exited (Bits.zext 8 (s.regs.x (0 # 5))) })
             else if number j == 4 # 64 then write s c
-            else none)
+            else Option.bind (callOf (BitVec.toNat (number j))) (ask s c))
         ∙ (λ j.
             guard
               (Nat.blt (count j) (2 ^ 31)
@@ -351,36 +354,27 @@ Safe-write post k n s before stop number size small low readable h =
     ends : (c : Choice) (e : List Event) (q : Process) (r : Reply)
         → (((c' : Choice)
               → Safe post k (going (returned s c' (c.sent # 64) false)) (
-                  before ++ [
-                    record {
-                      fd = Bits.zext 32 (s.regs.x (0 # 5));
-                      bytes = bytesAt s.mem (s.regs.x (1 # 5)) c.sent;
-                    },
-                  ]))
+                  before
+                  ++ [ Event.wrote
+                        (Bits.zext 32 (s.regs.x (0 # 5)))
+                        (bytesAt s.mem (s.regs.x (1 # 5)) c.sent) ]))
             × ((c' : Choice) (errno : BitVec 64)
                 → errno ≢ 0 # 64
                 → BitVec.toNat errno < 4096
                 → Safe post k (going (returned s c' errno true)) (
-                    before ++ [
-                      record {
-                        fd = Bits.zext 32 (s.regs.x (0 # 5));
-                        bytes = bytesAt s.mem (s.regs.x (1 # 5)) c.sent;
-                      },
-                    ]))
+                    before
+                    ++ [ Event.wrote
+                          (Bits.zext 32 (s.regs.x (0 # 5)))
+                          (bytesAt s.mem (s.regs.x (1 # 5)) c.sent) ]))
             × post Status.killed (
-                before ++ [
-                  record {
-                    fd = Bits.zext 32 (s.regs.x (0 # 5));
-                    bytes = bytesAt s.mem (s.regs.x (1 # 5)) c.sent;
-                  },
-                ]))
+                before
+                ++ [ Event.wrote
+                      (Bits.zext 32 (s.regs.x (0 # 5)))
+                      (bytesAt s.mem (s.regs.x (1 # 5)) c.sent) ]))
         → answered s c
-            [
-              record {
-                fd = Bits.zext 32 (s.regs.x (0 # 5));
-                bytes = bytesAt s.mem (s.regs.x (1 # 5)) c.sent;
-              },
-            ]
+            [ Event.wrote
+                (Bits.zext 32 (s.regs.x (0 # 5)))
+                (bytesAt s.mem (s.regs.x (1 # 5)) c.sent) ]
             r
           ≡ some (e, q)
         → Safe post k q (before ++ e)
@@ -393,3 +387,77 @@ Safe-write post k n s before stop number size small low readable h =
     ends c e q Reply.kills h g =
         subst (λ r. Safe post k r.1 (before ++ r.0)) (some-injective _ _ g)
           (Safe-done post k _ _ (λ e. dead e) h.2)
+
+-- What X0 can be after a call of `Calls.antt`
+unfoldable pub Answered : Call → (got : List (BitVec 8)) (x0 : BitVec 64) (failed : Bool) → Type 0
+Answered kind got x0 false = answers got x0 kind.fills ≡ true
+Answered kind got x0 true = (x0 ≢ 0 # 64) × (BitVec.toNat x0 < 4096)
+
+-- A call of `Calls.antt`, which may put anything into memory where it says
+pub Safe-call : (post : Post) (n : Nat) (s : Machine) (before : List Event) (kind : Call)
+    → Arm64.Machine.step s ≡ Result.error (Stop.exit (Exit.svc (0x80 # 16)))
+    → s.regs.x (16 # 5) ≡ kind.number # 64
+    → callOf (BitVec.toNat (kind.number # 64)) ≡ some kind
+    → (kind.number # 64 == 1 # 64) ≡ false
+    → (kind.number # 64 == 4 # 64) ≡ false
+    → readable s kind ≡ true
+    → (got : List (BitVec 8)) (answer : BitVec 64) → fits s got kind.fills ≡ true
+    → answers got answer kind.fills ≡ true
+    → ((c : Choice) (x0 : BitVec 64) (failed : Bool)
+        → fits s c.got kind.fills ≡ true
+        → Answered kind c.got x0 failed
+        → Safe post n
+            (going (returned (record s { mem = filled s c.got kind.fills }) c x0 failed))
+            (before ++ [ event s kind c.got x0 failed ]))
+    → Safe post (suc n) (going s) before
+unfolding Safe call ask replied Answered guard BitVec.toNat BitVec.ofNat plainChoice
+Safe-call post n s before kind stop number known not_exit not_write may got answer fit right h =
+    let asks : (c : Choice)
+        → step (going s) c ≡ guard (fits s c.got kind.fills) (replied s c kind c.reply) =
+      λ c.
+        called s c stop
+        ∙ (λ j.
+            if number j == 1 # 64
+            then some ([],
+                record { machine = s; status = Status.exited (Bits.zext 8 (s.regs.x (0 # 5))) })
+            else if number j == 4 # 64 then write s c
+            else Option.bind (callOf (BitVec.toNat (number j))) (ask s c))
+        ∙ (λ j.
+            if not_exit j
+            then some ([],
+                record { machine = s; status = Status.exited (Bits.zext 8 (s.regs.x (0 # 5))) })
+            else if not_write j then write s c
+            else Option.bind (known j) (ask s c))
+        ∙ λ j. guard (may j && fits s c.got kind.fills) (replied s c kind c.reply) in
+    let first : Choice = record plainChoice { got = got; answer = answer } in
+    inr ((first,
+        ap Option.isSome (
+          asks first ∙ (λ j. guard (fit j) (replied s first kind Reply.done)) ∙ λ j.
+          guard (right j) (
+            some ([ event s kind got answer false ],
+              going (returned (record s { mem = filled s got kind.fills }) first answer false))))),
+      λ c e q st. let (le, r) = guarded _ _ _ (sym (asks c) ∙ st) in ends c e q c.reply (h c) le r)
+  where
+    nonzero : (e : BitVec 64) → ! (e == 0 # 64) ≡ true → e ≢ 0 # 64
+    nonzero e t is = false≢true (sym (ap (λ b. ! (b == 0 # 64)) is) ∙ t)
+
+    ends : (c : Choice) (e : List Event) (q : Process) (r : Reply)
+        → ((x0 : BitVec 64) (failed : Bool)
+            → fits s c.got kind.fills ≡ true
+            → Answered kind c.got x0 failed
+            → Safe post n
+                (going (returned (record s { mem = filled s c.got kind.fills }) c x0 failed))
+                (before ++ [ event s kind c.got x0 failed ]))
+        → fits s c.got kind.fills ≡ true
+        → replied s c kind r ≡ some (e, q)
+        → Safe post n q (before ++ e)
+    ends c e q Reply.done h le g =
+        let (good, same) = guarded _ _ _ g in
+        subst (λ r. Safe post n r.1 (before ++ r.0)) (some-injective _ _ same)
+          (h c.answer false le good)
+    ends c e q (Reply.fails errno) h le g =
+        let (good, same) = guarded _ _ _ g in
+        subst (λ r. Safe post n r.1 (before ++ r.0)) (some-injective _ _ same)
+          (h errno true le
+            (nonzero errno (and_left _ _ good), Nat.le_of_ble _ _ (and_right _ _ good)))
+    ends c e q Reply.kills h le g = absurd (none-ne-some _ g)

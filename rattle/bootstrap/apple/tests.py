@@ -27,6 +27,10 @@ REFUSED = {
     "todo": "no rule of a macro matches",
 }
 
+# What each program is started with. `programs/inputs.rt` prints it.
+ARGUMENTS = ["two words", ""]
+VARIABLES = {**os.environ, "RATTLE_TEST": "a value"}
+
 # These should end in a panic where an operator overflows. The reference's README says that its code wraps instead.
 WRAPS = {"bowling_night", "dungeon_crawl", "meter_ring_buffer"}
 
@@ -84,7 +88,7 @@ def main():
             continue
         tried += 1
         try:
-            done = subprocess.run([WORK / "program"], input=bytes([index]), capture_output=True, timeout=60, cwd=WORK)
+            done = subprocess.run([WORK / "program", *ARGUMENTS], input=bytes([index]), capture_output=True, timeout=60, cwd=WORK, env=VARIABLES)
             text, returned = done.stdout.decode(errors="replace"), done.returncode
         except subprocess.TimeoutExpired:
             text, returned = "", "nothing in 60 s"

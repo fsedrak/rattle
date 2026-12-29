@@ -11,11 +11,10 @@ from Rattle.object.types use contents-Contents as Kinds
 from RattleArm64.Functions use Function, Statement
 from RattleArm64.Program use Program, page
 from RattleArm64Front.Draft use
-    Draft, Drafted, block, branch, call, call_pointer, call_routine, compute, exit, loop, return,
-    run, then, trap
+    Draft, Drafted, block, branch, call, call_pointer, call_routine, caller_number, compute, exit,
+    loop, return, routine_number, run, then, trap
 from RattleArm64Front.Lower use anywhere, drafted
-from RattleArm64Front.Runtime use
-    caller, caller_number, first_index, pages_size, routine_number, runtime, trapped
+from RattleArm64Front.Runtime use caller, first_index, pages_size, runtime, trapped
 from RattleLanguage.Options use bind, only_if, repeat, traverse, ◌>>=◌
 from RattleLanguage.Value use Callee
 from RattleMini.Chunks use Chunk, Datum, bytes_in, literal, pointer, size_of, total, zeros
@@ -51,16 +50,12 @@ function_for source it = bind (source.functions it.id) λ f.
       | none ↦ some (absent (length f.parameters))
     ]
 
--- The arguments and variables of the program: none. The library looks for the first byte of the arguments, the
--- ends of both, the two arrays of pointers, and the end of the second.
+-- Where the arguments and variables of the program are. `Runtime.start` fills it.
 inputs : Datum
-inputs =
-    let at : ℕ → Chunk = pointer (static_item 2001) in
-    record {
-      chunks = [ at 48, at 48, at 48, at 64, at 72, at 80, zeros 48 ];
-      align = 8;
-      is_writable = true;
-    }
+inputs = record { chunks = [ zeros 48 ]; align = 8; is_writable = true }
+
+inputs_item : Item
+inputs_item = static_item 2001
 
 pub datum_for : Source → Item → Option Datum
 datum_for source (descriptor_item it) = some (descriptor_datum it)
@@ -257,6 +252,7 @@ linked source hints = do
     functions =
         runtime (function_number numbers hints.main) main.gives_word
           (all_pointers numbers first_index contents)
+          (bind (number_of numbers inputs_item) λ n. some (first_index + n))
         ++ (callers (suc hints.most_arguments) 0 first functions known
             ++ map (function numbers) functions);
     initial = map (λ n. n # 8) (repeat 16 0 ++ bytes_from numbers 16 contents);

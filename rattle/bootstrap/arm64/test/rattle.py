@@ -22,7 +22,7 @@ import stage0  # noqa: E402
 import tests  # noqa: E402
 
 # These use something that `../front/` doesn't translate, and should end with SIGTRAP when they reach it.
-LEFT_OUT = {"files": "files", "threads": "threads"}
+LEFT_OUT = {"threads": "threads"}
 
 
 def main():
@@ -57,7 +57,7 @@ def main():
         text, returned = "", refused.get(n)
         if returned is None:
             try:
-                done = subprocess.run([WORK / f"programs/case{n}"], stdin=subprocess.DEVNULL, capture_output=True, timeout=60, cwd=WORK)
+                done = subprocess.run([WORK / f"programs/case{n}", *tests.ARGUMENTS], stdin=subprocess.DEVNULL, capture_output=True, timeout=60, cwd=WORK, env=tests.VARIABLES)
                 text, returned = done.stdout.decode(errors="replace"), done.returncode
             except subprocess.TimeoutExpired:
                 returned = "nothing in 60 s"

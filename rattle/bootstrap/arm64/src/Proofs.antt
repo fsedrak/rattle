@@ -1,6 +1,7 @@
 -- SPDX-License-Identifier: Apache-2.0
 
 pub mod Bulk
+pub mod Calls
 pub mod Commands
 pub mod File
 pub mod Compare

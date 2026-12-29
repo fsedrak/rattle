@@ -220,7 +220,7 @@ def test_of(operation, start, count):
 
 def compiled(all_of_them):
     """The words of the code, and where each operation's function starts"""
-    text = HEADER + "\nall : List Function\nall =\n    runtime 0 true (Statement.run RattleMini.Words.skip) ++ [\n"
+    text = HEADER + "\nall : List Function\nall =\n    runtime 0 true (Statement.run RattleMini.Words.skip) none ++ [\n"
     text += ",\n".join(f"      made [ {', '.join(p)} ] {r} ({it})" for _, p, r, it, _ in all_of_them)
     text += """
     ]

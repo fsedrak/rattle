@@ -4,13 +4,17 @@
 
 from Arm64.Exec use holds
 from Arm64.Instr.Instr use svc
-from Arm64.MacOS.Process use Choice, Event, Status, bytesAt, returned
+from Arm64.MacOS.Calls use Call, Extent, Passed, callOf, calls
+use Arm64.MacOS.Process as Process
+from Arm64.MacOS.Process use Choice, Event, Status, bytesAt, event, fits, readable, returned
+use Arm64.MacOS.Safe as Safe
 from Arm64.Machine use Machine, Result, Stop, run, step
 from Arm64.Prog use Exit
 from Arm64.Proofs.Run use run_movz, wordAt_next
 from Arm64.State use Flags, Memory, allows, put
 from Prim.Native.Nat use suc, zero, ℕ, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
-from RattleArm64.Functions use ask_code
+from RattleArm64.Assembly use both
+from RattleArm64.Functions use ask_code, write_number
 from RattleArm64.Meaning use Answers, written_to
 from RattleArm64.Proofs.Instructions use run_negate_unless
 from RattleArm64.Proofs.Memory use Has, allows_all, next_address
@@ -19,26 +23,71 @@ from RattleArm64.Proofs.Scene use
     put_same, register, stands_at, stands_on, step_bare
 from RattleMiniProof.Machine.Meaning use AllIn
 use X86.Base.Bits
-from X86.Init use BitVec, addBits, addNat, eqBits, inl, inr, if◌then◌else◌, ~~~◌, ◌#◌, ◌+◌, ◌∈◌
-from X86.Proofs.Basics use map_congr_left
+from X86.Init use
+    BitVec, addBits, addNat, eqBits, eqNat, inl, inr, !◌, if◌then◌else◌, ~~~◌, ◌#◌, ◌+◌, ◌==◌, ◌∈◌
+from X86.Proofs.Basics use eq_of_beq, map_congr_left
 use X86.Std.BitVec
 from X86.Std.BitVec use toNat, toNat_lt
 use X86.Std.List
+from native.Bool use eqb, leb, ltb
 from native.Decide use ℕ_discrete
-from std.Bool use Bool, false, true
+from std.Bool use Bool, false, true, ◌&&◌, ◌||◌
 from std.List use List, [], ◌++◌, ◌∷◌
 from std.Logic use ◌≢◌
-from std.Path use ap, refl, ◌∙◌, ◌≡◌
+from std.Option use none, none-ne-some, some, some-injective
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
 
 -- What macOS leaves in X0 and the carry flag after it wrote `sent` bytes
 pub data Came (sent : ℕ) : (x0 : BitVec 64) (failed : Bool) → Type 0 where
   wrote_all : Came sent (sent # 64) false
   failed : (error : BitVec 64) → error ≢ 0 # 64 → toNat error < 4096 → Came sent error true
 
+-- What the proofs need of a call: its number is not that of `write` or `exit`, and its arguments are where
+-- it says.
+unfoldable pub inside : (count : ℕ) → Passed → Bool
+inside count it =
+    ltb it.index count && elim it.extent [ Extent.argument index ↦ ltb index count | _ ↦ true ]
+
+unfoldable pub well_formed : Call → Bool
+well_formed kind =
+    (ltb kind.number (2 ^ 16) && ! (eqb kind.number 1 || eqb kind.number 4))
+    && (leb kind.count 8
+        && (List.all kind.reads (inside kind.count)
+            && elim kind.fills [ some it ↦ inside kind.count it | none ↦ true ]))
+
+found_in : (l : List Call) (n : ℕ) (kind : Call)
+    → List.all l well_formed ≡ true
+    → List.find? (λ call. call.number == n) l ≡ some kind
+    → (well_formed kind ≡ true) × (kind.number ≡ n)
+found_in [] n kind ok is = absurd (none-ne-some kind is)
+found_in (first ∷ rest) n kind ok is =
+    go (found_in rest n kind (both ok).1) (first.number == n) refl is
+  where
+    go :
+        (List.find? (λ call. call.number == n) rest ≡ some kind
+          → (well_formed kind ≡ true) × (kind.number ≡ n))
+        → (b : Bool) → (first.number == n) ≡ b
+        → elim b [ true ↦ some first | false ↦ List.find? (λ call. call.number == n) rest ]
+          ≡ some kind
+        → (well_formed kind ≡ true) × (kind.number ≡ n)
+    go later true same is =
+        let it = some-injective _ _ is in
+        (ap well_formed (sym it) ∙ (both ok).0, ap (λ c. c.number) (sym it) ∙ eq_of_beq _ _ same)
+    go later false other is = later is
+
+all_well : List.all calls well_formed ≡ true
+unfolding calls well_formed inside
+all_well = refl
+
+pub known_call :
+    (n : ℕ) (kind : Call) → callOf n ≡ some kind → (well_formed kind ≡ true) × (kind.number ≡ n)
+unfolding callOf
+known_call n kind is = found_in calls n kind all_well is
+
 -- What the process has to say about a write
-abbrev pub Asked :
+abbrev pub AskedWrite :
     (P : List Event → Machine → Type 0) (stops : Status → List Event → Type 0) → Type 0
-Asked P stops =
+AskedWrite P stops =
     (out : List Event) (s : Machine) (from count : ℕ)
     → step s ≡ Result.error (Stop.exit (Exit.svc (0x80 # 16)))
     → s.regs.x (16 # 5) ≡ 4 # 64
@@ -49,23 +98,54 @@ Asked P stops =
     → allows s.mem (λ p. p.read) (s.regs.x (1 # 5)) count ≡ true
     → ((sent : ℕ) (out' : List Event)
         → sent ≤ count
-        → out' ≡ out ++ [
-          record {
-            fd = Bits.zext 32 (s.regs.x (0 # 5));
-            bytes = bytesAt s.mem (s.regs.x (1 # 5)) sent;
-          },
-        ]
+        → out' ≡ out
+            ++ [ Event.wrote (Bits.zext 32 (s.regs.x (0 # 5)))
+                  (bytesAt s.mem (s.regs.x (1 # 5)) sent) ]
         → stops Status.killed out'
           × ((c : Choice) (x0 : BitVec 64) (failed : Bool)
               → Came sent x0 failed
               → Goes (P out') (returned s c x0 failed)))
     → Goes (P out) s
 
-small_event : (x : BitVec 64) (n : ℕ) → toNat x ≡ n → Bits.zext 32 x ≡ n # 32
+-- The same for the other calls. `got` and `answer` are there to show that something is possible.
+abbrev pub AskedCall : (P : List Event → Machine → Type 0) → Type 0
+AskedCall P =
+    (out : List Event) (s : Machine) (kind : Call)
+    → step s ≡ Result.error (Stop.exit (Exit.svc (0x80 # 16)))
+    → s.regs.x (16 # 5) ≡ kind.number # 64
+    → well_formed kind ≡ true
+    → callOf kind.number ≡ some kind
+    → readable s kind ≡ true
+    → (got : List (BitVec 8)) (answer : BitVec 64) → fits s got kind.fills ≡ true
+    → Process.answers got answer kind.fills ≡ true
+    → ((got : List (BitVec 8)) (c : Choice) (x0 : BitVec 64) (failed : Bool)
+        → fits s got kind.fills ≡ true
+        → Safe.Answered kind got x0 failed
+        → Goes (P (out ++ [ event s kind got x0 failed ]))
+            (returned (record s { mem = Process.filled s got kind.fills }) c x0 failed))
+    → Goes (P out) s
+
+-- And for the end
+abbrev pub AskedEnd :
+    (P : List Event → Machine → Type 0) (stops : Status → List Event → Type 0) → Type 0
+AskedEnd P stops =
+    (out : List Event) (s : Machine)
+    → step s ≡ Result.error (Stop.exit (Exit.svc (0x80 # 16)))
+    → s.regs.x (16 # 5) ≡ 1 # 64
+    → stops (Status.exited (Bits.zext 8 (s.regs.x (0 # 5)))) out
+    → Goes (P out) s
+
+pub record Asked (P : List Event → Machine → Type 0) (stops : Status → List Event → Type 0)
+    : Type 0 where
+  pub writes : AskedWrite P stops
+  pub calls : AskedCall P
+  pub ends : AskedEnd P stops
+
+pub small_event : (x : BitVec 64) (n : ℕ) → toNat x ≡ n → Bits.zext 32 x ≡ n # 32
 unfolding Bits.zext BitVec.setWidth BitVec.ofNat BitVec.toNat
 small_event x n is = BitVec.ext _ _ (omega is)
 
-number_of : (x : BitVec 64) (n : ℕ) → toNat x ≡ n → x ≡ n # 64
+pub number_of : (x : BitVec 64) (n : ℕ) → toNat x ≡ n → x ≡ n # 64
 unfolding BitVec.ofNat BitVec.toNat
 number_of x n is = BitVec.ext _ _ (omega (is, toNat_lt x))
 
@@ -73,13 +153,13 @@ small_number : (n : ℕ) → n < 2 ^ 31 → toNat (n # 64) ≡ n
 unfolding BitVec.ofNat BitVec.toNat
 small_number n small = omega small
 
-above_zero : (x : BitVec 64) → x ≢ 0 # 64 → 0 < toNat x
+pub above_zero : (x : BitVec 64) → x ≢ 0 # 64 → 0 < toNat x
 above_zero x other = elim (ℕ_discrete (toNat x) 0) [
   | yes is ↦ absurd (other (number_of x 0 is))
-  | no some ↦ omega some
+  | no more ↦ omega more
 ]
 
-negated : (x : BitVec 64) → x ≢ 0 # 64 → toNat (~~~ x + 1 # 64) ≡ 2 ^ 64 - toNat x
+pub negated : (x : BitVec 64) → x ≢ 0 # 64 → toNat (~~~ x + 1 # 64) ≡ 2 ^ 64 - toNat x
 unfolding BitVec.~~~◌ BitVec.add BitVec.ofNat BitVec.toNat
 negated x other = omega (above_zero x other, toNat_lt x)
 
@@ -110,7 +190,7 @@ in_range start zero k m = elim m [ ]
 in_range start (suc n) k ◌∈◌.head = (omega, omega)
 in_range start (suc n) k (◌∈◌.tail m) = let r = in_range (suc start) n k m in (omega r.0, omega r.1)
 
-byte_of : (x : BitVec 8) (n : ℕ) → toNat x ≡ n → x ≡ n # 8
+pub byte_of : (x : BitVec 8) (n : ℕ) → toNat x ≡ n → x ≡ n # 8
 unfolding BitVec.ofNat BitVec.toNat
 byte_of x n is = BitVec.ext _ _ (omega (is, toNat_lt x))
 
@@ -127,7 +207,7 @@ bytes_are m bytes a from sent has is low = map_congr_left _ _ (List.range sent) 
     ∙ byte_of _ _ (has (from + i) (omega less))
 
 mod _ (t : Machine) (c : Choice) (x0 : BitVec 64) (failed : Bool) where
-  answer_there : (returned t c x0 failed).regs.x (0 # 5) ≡ x0
+  pub answer_there : (returned t c x0 failed).regs.x (0 # 5) ≡ x0
   unfolding returned
   answer_there =
       let first = put t.regs.x (0 # 5) x0 in
@@ -135,7 +215,7 @@ mod _ (t : Machine) (c : Choice) (x0 : BitVec 64) (failed : Bool) where
       ∙ put_differs first (1 # 5) (0 # 5) c.x1 (differs 0 1 omega omega omega)
       ∙ put_same t.regs.x (0 # 5) x0
 
-  others_stay : (q : ℕ) → 18 < q → q < 32 → register (returned t c x0 failed) q ≡ register t q
+  pub others_stay : (q : ℕ) → 18 < q → q < 32 → register (returned t c x0 failed) q ≡ register t q
   unfolding returned
   others_stay q high low =
       let first = put t.regs.x (0 # 5) x0 in
@@ -144,7 +224,7 @@ mod _ (t : Machine) (c : Choice) (x0 : BitVec 64) (failed : Bool) where
         ∙ put_differs first (1 # 5) (q # 5) c.x1 (differs q 1 low omega omega)
         ∙ put_differs t.regs.x (0 # 5) (q # 5) x0 (differs q 0 low omega omega))
 
-holds_when : (flags : Flags) (failed : Bool)
+pub holds_when : (flags : Flags) (failed : Bool)
     → holds (3 # 4) (record flags { c = failed }) ≡ elim failed [ true ↦ false | false ↦ true ]
 unfolding Arm64.Unfold.all
 holds_when flags true = refl
@@ -165,7 +245,7 @@ mod _ {P : List Event → Machine → Type 0} {stops : Status → List Event →
     (asked : Asked P stops) (at : Setting) where
   pub runs_ask : {i : ℕ} {out : List Event} {bytes : ℕ → ℕ} {s : Machine} (file from count : ℕ)
       → Stands at i bytes s
-      → Lies at.code i ask_code
+      → Lies at.code i (ask_code write_number)
       → register s 0 ≡ file
       → register s 1 ≡ from
       → register s 2 ≡ count
@@ -190,7 +270,7 @@ mod _ {P : List Event → Machine → Type 0} {stops : Status → List Event →
           let nonzero = differs 0 31 omega omega omega in
           let l2 = lies_tail lies in
           let from_is1 : register t 1 ≡ from = same 1 omega omega ∙ from_is in
-          asked out t from count (step_bare at (bare at it1) (lies_head l2) ∙ run_svc t)
+          asked.writes out t from count (step_bare at (bare at it1) (lies_head l2) ∙ run_svc t)
             (number_of _ 4 (number ∙ four)) from_is1 (same 2 omega omega ∙ count_is) few low
             (ap (λ a. allows t.mem (λ p. p.read) a count) (number_of _ from from_is1)
               ∙ allows_all t.mem (λ p. p.read) from count
@@ -199,13 +279,11 @@ mod _ {P : List Event → Machine → Type 0} {stops : Status → List Event →
                     ∙ (at.reads (from + k) (may (from + k) omega omega)).1)
             λ sent out' less events.
               let ready = rest sent out' less (
-                events ∙ λ j. out ++ [
-                  record {
-                    fd = small_event _ file (same 0 omega omega ∙ file_is) j;
-                    bytes =
-                        bytes_are t.mem bytes (t.regs.x (1 # 5)) from sent it1.has from_is1 omega j;
-                  },
-                ]) in
+                events ∙ λ j.
+                out
+                ++ [ Event.wrote (small_event _ file (same 0 omega omega ∙ file_is) j) (
+                      bytes_are t.mem bytes (t.regs.x (1 # 5)) from sent it1.has from_is1 omega
+                        j) ]) in
               (ready.0,
                 λ c x0 failed came.
                   let r = returned t c x0 failed in

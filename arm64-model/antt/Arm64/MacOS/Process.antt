@@ -1,28 +1,30 @@
 -- SPDX-License-Identifier: Apache-2.0
--- A process of macOS with one thread, from the first instruction of `main` to its end. It has two
--- system calls, `write` and `exit`. What the model does not decide, such as how many bytes a write
--- takes, is a `Choice`, and a program is correct only if it is for every choice.
+-- A process of macOS with one thread, from the first instruction of `main` to its end. Its system calls
+-- are `write`, `exit` and those of `Calls.antt`. What the model does not decide, such as how many bytes a
+-- write takes or what a file has in it, is a `Choice`, and a program is correct only if it is for every
+-- choice.
+from Arm64.MacOS.Calls use Call, Extent, Extent-size, Passed, callOf, fill
 from Arm64.MacOS.MachO use File, Image, In, guard, pageBytes, parse, segmentAt
 use Arm64.Machine
 from Arm64.Machine use Machine, Result, Stop
 from Arm64.Prog use Exit
-from Arm64.State use Addr, Flags, Memory, allows, put
+from Arm64.State use Addr, Flags, Memory, Perm, allows, put, read
 from Prim.Native.Nat use ◌<◌, ◌≤◌
 use X86.Base.Bits
 from X86.Init use
     BitVec, Bool, List, Nat, Option, [], addBits, addNat, eqBits, eqNat, false, modNat, mulNat,
-    none, some, subBits, suc, true, !◌, if◌then◌else◌, ◌#◌, ◌%◌, ◌&&◌, ◌++◌, ◌+◌, ◌-◌, ◌==◌, ◌^◌,
-    ◌∷◌, ◌≡◌, ◌≢◌
+    none, some, subBits, suc, true, !◌, if◌then◌else◌, ◌#◌, ◌%◌, ◌&&◌, ◌*◌, ◌++◌, ◌+◌, ◌-◌, ◌==◌,
+    ◌^◌, ◌∷◌, ◌≡◌, ◌≢◌
 use X86.Std.BitVec
 use X86.Std.List
 use X86.Std.Nat
 use X86.Std.Option
 
--- How a write ends. Bytes may be out even if it then fails.
+-- How a system call ends. Bytes may be out even if a write then fails.
 pub data Reply : Type 0 where
   done : Reply
   fails : (errno : BitVec 64) → Reply
-  -- The signal SIGPIPE ends the process, as nobody can read what it writes.
+  -- The signal SIGPIPE ends the process, as nobody can read what it writes. Only for `write`
   kills : Reply
 
 pub record Choice : Type 0 where
@@ -30,6 +32,9 @@ pub record Choice : Type 0 where
   pub x18 : BitVec 64
   -- The bytes that a write has put out
   pub sent : Nat
+  -- What a call of `Calls.antt` has put into memory, and what it answers if it does not fail
+  pub got : List (BitVec 8)
+  pub answer : BitVec 64
   pub reply : Reply
   -- X1 and the flags N, Z and V after a system call
   pub x1 : BitVec 64
@@ -39,6 +44,8 @@ unfoldable pub plainChoice : Choice
 plainChoice = record {
   x18 = 0 # 64;
   sent = 0;
+  got = [];
+  answer = 0 # 64;
   reply = Reply.done;
   x1 = 0 # 64;
   flags = record { n = false; z = false; c = false; v = false };
@@ -53,10 +60,21 @@ pub data Status : Type 0 where
   -- By SIGTRAP, at the instruction `BRK #1`, which `__builtin_trap` becomes
   trapped : Status
 
--- Bytes that went to a file descriptor.
-pub record Event : Type 0 where
-  pub fd : BitVec 32
-  pub bytes : List (BitVec 8)
+-- What passes between the process and macOS
+pub data Event : Type 0 where
+  -- Bytes that went to a file descriptor
+  wrote : (fd : BitVec 32) (bytes : List (BitVec 8)) → Event
+  -- A call of `Calls.antt`: its number, its arguments, what macOS read at each address, a path with its
+  -- last zero, what macOS put into memory, and the answer, or the error if it failed
+  asked :
+      (number : Nat) (arguments : List (BitVec 64)) (taken : List (List (BitVec 8)))
+      (got : List (BitVec 8)) (answer : BitVec 64) (failed : Bool)
+      → Event
+
+-- What a write put out
+unfoldable pub Event-bytes : Event → List (BitVec 8)
+Event-bytes (Event.wrote _ bytes) = bytes
+Event-bytes (Event.asked _ _ _ _ _ _) = []
 
 pub record Process : Type 0 where
   pub machine : Machine
@@ -99,9 +117,79 @@ write s c =
         && Nat.ble (BitVec.toNat a + n) (2 ^ 47)
         && allows s.mem (λ p. p.read) a n)
       (guard (Nat.ble c.sent n) (
-        answered s c
-          [ record { fd = Bits.zext 32 (s.regs.x (0 # 5)); bytes = bytesAt s.mem a c.sent } ]
+        answered s c [ Event.wrote (Bits.zext 32 (s.regs.x (0 # 5))) (bytesAt s.mem a c.sent) ]
           c.reply))
+
+-- An argument of a system call
+unfoldable pub argument : Machine → (index : Nat) → BitVec 64
+argument s index = s.regs.x (index # 5)
+
+-- Whether macOS may use `n` bytes from `a` in the way that `right` says
+unfoldable pub usable : Memory → (right : Perm → Bool) → Addr → Nat → Bool
+usable m right a n =
+    (Nat.blt n (2 ^ 31) && Nat.ble (BitVec.toNat a + n) (2 ^ 47)) && allows m right a n
+
+-- How many bytes are at an address that the program passes
+unfoldable pub sizeOf : Machine → Passed → Nat
+sizeOf s it = Extent-size s.mem (argument s) (argument s it.index) it.extent
+
+-- Whether a call may have put `got` where it says
+unfoldable pub fits : Machine → (got : List (BitVec 8)) → Option Passed → Bool
+fits s got none = List.length got == 0
+fits s got (some it) =
+    usable s.mem (λ p. p.write) (argument s it.index) (sizeOf s it)
+    && Nat.ble (List.length got) (sizeOf s it)
+
+-- Memory after that
+unfoldable pub filled : Machine → (got : List (BitVec 8)) → Option Passed → Memory
+filled s got none = s.mem
+filled s got (some it) = fill s.mem (argument s it.index) got
+
+unfoldable pub answersAs : (got : List (BitVec 8)) → BitVec 64 → Extent → Bool
+answersAs got answer Extent.path = true
+answersAs got answer (Extent.argument _) = answer == List.length got # 64
+answersAs got answer (Extent.exactly n) = List.length got == n
+
+-- Whether this can be the answer if the call does not fail
+unfoldable pub answers : (got : List (BitVec 8)) → BitVec 64 → Option Passed → Bool
+answers got answer none = true
+answers got answer (some it) = answersAs got answer it.extent
+
+-- What macOS read for a call
+unfoldable pub taken : Machine → Call → List (List (BitVec 8))
+taken s kind = List.map (λ it. bytesAt s.mem (argument s it.index) (sizeOf s it)) kind.reads
+
+-- Whether macOS may read all of it
+unfoldable pub readable : Machine → Call → Bool
+readable s kind =
+    List.all kind.reads λ it. usable s.mem (λ p. p.read) (argument s it.index) (sizeOf s it)
+
+unfoldable pub event :
+    Machine → Call → (got : List (BitVec 8)) (answer : BitVec 64) (failed : Bool) → Event
+event s kind =
+    Event.asked kind.number (List.map (argument s) (List.range kind.count)) (taken s kind)
+
+-- What a call leaves, by its reply.
+unfoldable pub replied : Machine → Choice → Call → Reply → Option (List Event × Process)
+replied s c kind Reply.done = guard (answers c.got c.answer kind.fills) (
+    some ([ event s kind c.got c.answer false ],
+      record {
+        machine = returned (record s { mem = filled s c.got kind.fills }) c c.answer false;
+        status = Status.running;
+      }))
+replied s c kind (Reply.fails errno) =
+    guard (! (errno == 0 # 64) && Nat.blt (BitVec.toNat errno) 4096) (
+      some ([ event s kind c.got errno true ],
+        record {
+          machine = returned (record s { mem = filled s c.got kind.fills }) c errno true;
+          status = Status.running;
+        }))
+replied s c kind Reply.kills = none
+
+-- A call of `Calls.antt`. The model leaves out addresses that the program may not use so. What macOS puts
+-- into memory may be there even if the call then fails.
+unfoldable pub ask : Machine → Choice → Call → Option (List Event × Process)
+ask s c kind = guard (readable s kind && fits s c.got kind.fills) (replied s c kind c.reply)
 
 -- The system call that X16 names
 unfoldable pub call : Machine → Choice → Option (List Event × Process)
@@ -109,7 +197,7 @@ call s c =
     if s.regs.x (16 # 5) == 1 # 64
     then some ([], record { machine = s; status = Status.exited (Bits.zext 8 (s.regs.x (0 # 5))) })
     else if s.regs.x (16 # 5) == 4 # 64 then write s c
-    else none
+    else Option.bind (callOf (BitVec.toNat (s.regs.x (16 # 5)))) (ask s c)
 
 unfoldable pub continue : Machine → Choice → Result Machine → Option (List Event × Process)
 continue s c (Result.ok t) =
@@ -139,9 +227,33 @@ pub data Runs : Process → Nat → List Event → Process → Type 0 where
 abbrev pub stackBytes : Nat
 stackBytes = 65536
 
+-- What a program is started with: the arguments, of which the first is usually its name, and the
+-- variables of its environment. They are in the `room` bytes from SP up.
+pub record Inputs : Type 0 where
+  pub arguments : List (List (BitVec 8))
+  pub variables : List (List (BitVec 8))
+  pub room : Nat
+
+-- At `table` are the addresses of these texts, and then a zero. Each text ends with its only zero. All of
+-- it is between `low` and `high`.
+pub record Table (m : Memory) (low high table : Nat) (texts : List (List (BitVec 8))) : Type 0 where
+  pub above : low ≤ table
+  pub below : table + 8 * List.length texts + 8 ≤ high
+  pub each : (i : Nat) (text : List (BitVec 8))
+      → List.get? texts i ≡ some text
+      → (a : Nat) × (read m ((table + 8 * i) # 64) 8 ≡ a # 64)
+        × (low ≤ a)
+        × (a + List.length text < high)
+        × ((k : Nat) (b : BitVec 8)
+            → List.get? text k ≡ some b
+            → (m.byte ((a + k) # 64) ≡ b) × (b ≢ 0 # 8))
+        × (m.byte ((a + List.length text) # 64) ≡ 0 # 8)
+  pub last : read m ((table + 8 * List.length texts) # 64) 8 ≡ 0 # 64
+
 -- dyld has just called `main` of the file, which is loaded `slide` bytes above its addresses.
 -- Nothing is assumed of the other registers and the rest of memory.
-pub record Started (f : File) (image : Image) (slide : Addr) (p : Process) : Type 0 where
+pub record Started (f : File) (image : Image) (slide : Addr) (inputs : Inputs) (p : Process)
+    : Type 0 where
   pub parsed : parse f ≡ some image
   pub running : p.status ≡ Status.running
   pub slideAligned : BitVec.toNat slide % pageBytes ≡ 0
@@ -162,23 +274,51 @@ pub record Started (f : File) (image : Image) (slide : Addr) (p : Process) : Typ
       → i < stackBytes
       → Option.isSome (segmentAt image a) ≡ true
       → p.machine.regs.x (31 # 5) - suc i # 64 ≢ slide + a # 64
+  pub roomLow : BitVec.toNat (p.machine.regs.x (31 # 5)) + inputs.room < 2 ^ 47
+  pub room : (i : Nat)
+      → i < inputs.room
+      → p.machine.mem.perm (p.machine.regs.x (31 # 5) + i # 64)
+        ≡ record { read = true; write = true; exec = false }
+  -- So are the inputs.
+  pub roomApart : (i a : Nat)
+      → i < inputs.room
+      → Option.isSome (segmentAt image a) ≡ true
+      → p.machine.regs.x (31 # 5) + i # 64 ≢ slide + a # 64
+  pub few : List.length inputs.arguments < 2 ^ 31
+  -- `main` has them as `argc`, `argv` and `envp`, of which the first is an `int`.
+  pub count : Bits.zext 32 (p.machine.regs.x (0 # 5)) ≡ List.length inputs.arguments # 32
+  pub arguments :
+      Table p.machine.mem
+        (BitVec.toNat (p.machine.regs.x (31 # 5)))
+        (BitVec.toNat (p.machine.regs.x (31 # 5)) + inputs.room)
+        (BitVec.toNat (p.machine.regs.x (1 # 5)))
+        inputs.arguments
+  pub variables :
+      Table p.machine.mem
+        (BitVec.toNat (p.machine.regs.x (31 # 5)))
+        (BitVec.toNat (p.machine.regs.x (31 # 5)) + inputs.room)
+        (BitVec.toNat (p.machine.regs.x (2 # 5)))
+        inputs.variables
 
 -- However macOS loads the file and answers its calls, the program never leaves what the model
--- describes, ends after a bounded number of steps, and `post` holds of its status and output.
-pub record Correct (f : File) (post : Status → List Event → Type 0) : Type 0 where
+-- describes, ends after a bounded number of steps, and `post` holds of what it was started with, its
+-- status and its events.
+pub record Correct (f : File) (post : Inputs → Status → List Event → Type 0) : Type 0 where
   pub loadable : Option.isSome (parse f) ≡ true
   pub goesOn :
-      (image : Image) (slide : Addr) (p : Process) (n : Nat) (es : List Event) (q : Process)
-      → Started f image slide p
+      (image : Image) (slide : Addr) (inputs : Inputs) (p : Process) (n : Nat) (es : List Event)
+      (q : Process)
+      → Started f image slide inputs p
       → Runs p n es q
       → q.status ≡ Status.running
       → (c : Choice) × Option.isSome (step q c) ≡ true
-  pub ends : (image : Image) (slide : Addr) (p : Process)
-      → Started f image slide p
+  pub ends : (image : Image) (slide : Addr) (inputs : Inputs) (p : Process)
+      → Started f image slide inputs p
       → (most : Nat) × ((n : Nat) (es : List Event) (q : Process) → Runs p n es q → n ≤ most)
   pub result :
-      (image : Image) (slide : Addr) (p : Process) (n : Nat) (es : List Event) (q : Process)
-      → Started f image slide p
+      (image : Image) (slide : Addr) (inputs : Inputs) (p : Process) (n : Nat) (es : List Event)
+      (q : Process)
+      → Started f image slide inputs p
       → Runs p n es q
       → q.status ≢ Status.running
-      → post q.status es
+      → post inputs q.status es

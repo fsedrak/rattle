@@ -261,7 +261,7 @@ meaning functions room given = elim functions [
   | f ∷ rest ↦
       cond (leb (f.size + 16) room)
         (seen
-          (evaluate (world (f ∷ rest) room) (simple_host λ _. false) 12345 {FUEL}
+          (evaluate (world (f ∷ rest) room) (simple_host (λ _. false) λ _ _ _ _. record {{ got = []; x0 = 1; failed = true }}) 12345 {FUEL}
             (record {{ pointer = {TOP} - 16; size = f.size }}) f.body []
             (entered ({TOP} - 16) {OLD} 12345 (spilled_count f.parameters) (argument given)
               first_byte)))

@@ -17,8 +17,10 @@ from Rattle.assembler.specs.Instructions use Bits64, Width
 from RattleArm64.Code use command_compiles, compiles
 from RattleArm64.Functions use parameter, spilled_count
 from RattleArm64Front.Draft use
-    Draft, Drafted, Routine, block, branch, call, call_pointer, call_routine, divide, exit, loop,
-    map_pages, remap_pages, return, run, then, trap, unmap_pages, write_file, ◌⨾◌
+    Draft, Drafted, Routine, block, branch, call, call_pointer, call_routine, close_file, divide,
+    exit, exit_program, long_status, loop, map_pages, open_file, read_at, read_file, remap_pages,
+    remove_file, rename_file, return, run, seek, status_at, status_of, then, trap, unmap_pages,
+    write_at, write_file, ◌⨾◌
 from RattleArm64Front.Floats use float
 from RattleArm64Front.Shorten use all_in_order, division_of, in_order, short, with_results
 from RattleArm64Front.Slots use Slots, keep, result_place, slots_after, slots_size
@@ -175,13 +177,32 @@ mod _ (places : Places) (context : Context) (plan : Plan) (slots : Slots) where
         λ passed. some (call_routine routine (map passed_word passed) (result_place slots home))
 
   system_call : String → List Operand → Home → Option Draft
-  system_call name operands home = elim (is_named name "write") [
-    | true ↦ words write_file operands home
-    | false ↦ elim (is_named name "report") [
-      | true ↦ words write_file (M.constant Ty.usize 2 ∷ operands) home
-      | false ↦ none
-    ]
+  system_call name operands home = choice [
+    ("write", write_file, [], 3),
+    ("report", write_file, [ M.constant Ty.usize 2 ], 2),
+    ("exit_group", exit_program, [], 1),
+    ("read", read_file, [], 3),
+    ("pread64", read_at, [], 4),
+    ("pwrite64", write_at, [], 4),
+    ("open", open_file, [ M.constant Ty.usize (2 ^ 32 - 100) ], 3),
+    ("openat", open_file, [], 4),
+    ("close", close_file, [], 1),
+    ("lseek", seek, [], 3),
+    ("fstat", status_of, [], 2),
+    ("newfstatat", status_at, [], 4),
+    ("statx", long_status, [], 5),
+    ("renameat2", rename_file, [], 5),
+    ("unlinkat", remove_file, [], 3),
   ]
+    where
+      -- The routine for each, what it has as its first arguments, and how many Linux takes. After those
+      -- the library passes the sizes of paths, which are only for proofs.
+      choice : List (String × Routine × List Operand × ℕ) → Option Draft
+      choice [] = none
+      choice ((known, routine, given, count) ∷ rest) = elim (is_named name known) [
+        | true ↦ words routine (given ++ take count operands) home
+        | false ↦ choice rest
+      ]
 
   intrinsic : Intrinsic → List Operand → Home → Option Draft
   intrinsic M.map_pages [ a ] home = words map_pages [ a ] home
@@ -215,7 +236,7 @@ mod _ (places : Places) (context : Context) (plan : Plan) (slots : Slots) where
       change _ w address [ new ] =
           bind (updated ty home op (load w address) new) λ it. some (store w address it)
       change _ _ _ _ = none
-  intrinsic (M.system_call name) operands home = system_call name (take 6 operands) home
+  intrinsic (M.system_call name) operands home = system_call name operands home
   intrinsic _ _ _ = none
 
   special : Rvalue → Home → Option Draft

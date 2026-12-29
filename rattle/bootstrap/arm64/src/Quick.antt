@@ -109,6 +109,8 @@ mod _ (places : Places) (starts : ℕ → ℕ) (count size stop : ℕ) where
   quick_same (Statement.call _ _ _) _ _ = refl
   quick_same (Statement.return _) _ _ = refl
   quick_same (Statement.write _ _ _ _) _ _ = refl
+  quick_same (Statement.ask _ _ _) _ _ = refl
+  quick_same (Statement.quit _) _ _ = refl
   quick_same (Statement.compute _ _ _) _ _ = refl
 
 -- ---- Functions
