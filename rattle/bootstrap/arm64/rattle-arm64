@@ -1,0 +1,134 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
+"""rattle-arm64 FILE [-o OUTPUT] [--run [ARGUMENT...]]: makes a macOS executable for arm64 of one Rattle program.
+
+FILE has its `main`, which may give nothing, a u8, an ExitCode or a Result<(), _>. The modules that it names by `mod it;`
+are beside it, as usual. OUTPUT is FILE without its ending unless given. The program can use `std`.
+
+This is compile.py for one program, and its README.md says what that covers. Nothing proves that the executable does
+what the source means, and contracts and borrows aren't checked. What it has done is kept in WORK, which is
+build/arm64-programs if it isn't set. So the first program takes about an hour, and later ones a few minutes at most."""
+import fcntl
+import os
+import re
+import shutil
+import sys
+import time
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+sys.path[:0] = [str(HERE), str(HERE.parent / "apple")]
+sys.dont_write_bytecode = True
+import compile as arm64  # noqa: E402
+import stage0  # noqa: E402
+
+LIBRARY = "core os access heap global alloc std".split()
+MAIN = re.compile(r"^((?:pub(?:\([^)]*\))?\s+)?fn\s+)main(\s*\(\s*\)[ \t]*(?:->[ \t]*([^{\n]*?))?[ \t]*(?:\{|$))", re.M)
+MODULE = re.compile(r"^[ \t]*(?:pub(?:\([^)]*\))?\s+)?mod\s+(\w+)\s*;", re.M)
+RENAMED = "main_of_the_source"
+# What the reference takes as a `main` gives a u8 or an ExitCode.
+GIVES_NOTHING = f"\nfn main() -> u8 {{ {RENAMED}(); 0 }}\n"
+GIVES_RESULT = (
+    f"\nfn main() -> u8 {{ match {RENAMED}() {{ Ok(()) => 0,"
+    ' Err(error) => { eprintln!("Error: {error:?}"); 1 } } }\n'
+)
+
+
+def with_main(text, file):
+    """The source, with a `main` that the reference takes. No line gets another number."""
+    found = MAIN.search(text)
+    if not found:
+        stage0.fail(f"{file} has no `fn main()`")
+    gives = (found[3] or "()").strip()
+    if re.fullmatch(r"u8|(\w+::)*ExitCode", gives):
+        return text
+    if gives != "()" and not re.match(r"(\w+::)*Result<\s*\(\)\s*[,>]", gives):
+        stage0.fail(f"`main` gives {gives}. It may give nothing, a u8, an ExitCode or a Result<(), _>")
+    text = MAIN.sub(rf"\1{RENAMED}\2", text, count=1)
+    return text.rstrip("\n") + (GIVES_NOTHING if gives == "()" else GIVES_RESULT)
+
+
+def copy_sources(file, folder):
+    """Copies the program's files alone, as the front end takes every one that is in the folder."""
+    shutil.rmtree(folder, ignore_errors=True)
+    folder.mkdir(parents=True)
+    (folder / "main.rt").write_text(with_main(file.read_text(), file))
+    left = [(file.read_text(), Path())]
+    while left:
+        text, inside = left.pop()
+        for name in MODULE.findall(text):
+            path = inside / name
+            module = file.parent / path.with_suffix(".rt")
+            if not module.is_file():
+                stage0.fail(f"there is no {module} for `mod {name};`")
+            to = folder / path.with_suffix(".rt")
+            if not to.exists():
+                to.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(module, to)
+                left.append((module.read_text(), path))
+
+
+def arguments():
+    given = sys.argv[1:]
+    run, passed = False, []
+    if "--run" in given:
+        at = given.index("--run")
+        run, given, passed = True, given[:at], given[at + 1 :]
+    output = None
+    if "-o" in given:
+        at = given.index("-o")
+        output = given[at + 1 : at + 2]
+        del given[at : at + 2]
+    if len(given) != 1 or given[0].startswith("-") or output == []:
+        raise SystemExit(__doc__)
+    file = Path(given[0]).resolve()
+    if not file.is_file():
+        stage0.fail(f"there is no file {file}")
+    output = Path(output[0]).absolute() if output else file.with_suffix("")
+    if output == file:
+        stage0.fail("the output would replace the source. Name another one by -o")
+    if output.is_dir():
+        stage0.fail(f"{output} is a folder. Name another output by -o")
+    return file, output, run, passed
+
+
+def main():
+    file, output, run, passed = arguments()
+    work = Path(os.environ.get("WORK") or stage0.ROOT / "build/arm64-programs").resolve()
+    work.mkdir(parents=True, exist_ok=True)
+    began = time.time()
+    with open(work / "lock", "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)  # one program at a time
+        if not (work / "Crate_std").exists():
+            stage0.say("The standard library isn't compiled yet. That takes about an hour, once.")
+        copy_sources(file, work / "own-source")
+        lines = [f'{it} "{stage0.ROOT}/library/{it}/src/lib.rt" {" ".join(LIBRARY[:n])}' for n, it in enumerate(LIBRARY)]
+        (work / "crates").write_text("\n".join([*lines, "program own-source/main.rt os std", ""]))
+        arm64.prepare()
+        project = arm64.Project(work)
+        refused = work / "skipped"
+        refused.unlink(missing_ok=True)
+        failed = None
+        try:
+            stage0.front_end(project, list(stage0.read_crates(work / "crates")))
+            if project.path("Main").read_text().strip() == "0":
+                stage0.fail("the front end didn't take `main`")
+            first = arm64.first_item(project)
+            left = arm64.compile_program(project, output, first, arm64.survey(project, "Whole", ["Whole"], [first]))
+        except SystemExit as error:
+            failed = error
+        text = refused.read_text() if refused.exists() else ""
+        own = re.findall(r"^skipped \d+ program::(.*?): (.*)$", text, re.M)
+        for name, why in own:
+            stage0.say(f"not compiled: {name.replace(RENAMED, 'main')}: {why}")
+        if failed:
+            raise SystemExit("error: the program needs what isn't compiled, so there is no executable") if own else failed
+    if left:
+        stage0.say(f"{len(left)} functions have a statement that isn't compiled. A program that reaches one ends with SIGTRAP.")
+    stage0.say(f"wrote {output} in {time.time() - began:.0f} s. That it does what the source means is tested, not proved.")
+    if run:
+        os.execv(output, [str(output), *passed])
+
+
+if __name__ == "__main__":
+    main()

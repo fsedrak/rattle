@@ -70,6 +70,14 @@ Other system calls aren't covered. For those, [`../apple`](../apple/README.md) g
 ## Rattle programs
 
 ```
+./rattle-arm64 hello.rt --run
+```
+
+This makes the executable `hello` of one program and runs it. The program may use `std` and have more modules beside it, and its `main` may give nothing, a `u8`, an `ExitCode` or a `Result<(), _>`. The first time takes about an hour, for the standard library, and after that a program takes one or two minutes. If the front end refuses a function, this says which one and why, but not on which line.
+
+`compile.py` does the same for any list of crates:
+
+```
 ./compile.py --unproved CRATES OUTPUT
 ```
 
@@ -169,6 +177,7 @@ macOS runs only signed files. `file`, in [`Program.antt`](src/Program.antt), lea
 | `src/Proofs/` | The proof: numbers, memory, single instructions, operators, loops, words, commands, frames, calls, system calls, floating point, atomic operations, starting threads and waiting, what the other threads may do meanwhile, and what is where in the file and in memory |
 | `src/Unfold.antt` | The definitions that `refl` needs to see that a program links |
 | `build.py` | Makes an executable of a program, and signs it |
+| `rattle-arm64` | Compiles one Rattle program |
 | `compile.py` | Compiles Rattle crates |
 | `front/src/Lower.antt` | A function of MIR as statements. `Draft.antt` has these, which still name functions and data, and `Shorten.antt` changes commands to what the backend takes |
 | `front/src/Floats.antt` | MIR's operations on floating-point numbers |
