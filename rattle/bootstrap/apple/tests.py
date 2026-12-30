@@ -7,6 +7,7 @@ is kept in WORK, which is build/apple-tests if it isn't set. It takes an hour an
 """
 
 import os
+import random
 import re
 import shutil
 import signal
@@ -33,9 +34,6 @@ REFUSED = {
 ARGUMENTS = ["two words", ""]
 VARIABLES = {**os.environ, "RATTLE_TEST": "a value"}
 
-# These should end in a panic where an operator overflows. The reference's README says that its code wraps instead.
-WRAPS = {"bowling_night", "dungeon_crawl", "meter_ring_buffer"}
-
 
 def cases():
     """Each program's name, source, and the output and status that it should have."""
@@ -59,6 +57,74 @@ def cases():
             yield f"threads/{name}", file, "returns 0", None
         else:
             yield f"threads/{name}", file, output.read_text() if output.exists() else "", 0
+
+
+# ---- What `programs/operators.rt` computes
+
+WIDTHS = [8, 16, 32, 64, 128, 64]
+
+
+def result(kind, op, a, b):
+    """What the program should print, or why it should stop. The number of a type is its place in `operators.rt`."""
+    width, signed = WIDTHS[kind % 6], kind >= 6
+    least, most = (-(1 << width - 1), (1 << width - 1) - 1) if signed else (0, (1 << width) - 1)
+
+    def wrapped(n):
+        return (n - least) % (1 << width) + least
+
+    if op in "/%":
+        if b == 0:
+            return "division by zero"
+        quotient = abs(a) // abs(b) * (-1 if (a < 0) != (b < 0) else 1)
+        # `MIN % -1` overflows as well.
+        return "arithmetic overflow" if quotient > most else quotient if op == "/" else a - quotient * b
+    if op in "lrL":
+        if not 0 <= b < width:
+            return "arithmetic overflow"
+        return a >> b if op == "r" else wrapped(a << b)
+    if op == "w":
+        return wrapped((a + b) * 3)
+    steps = {"+": [a + b], "-": [a - b], "*": [a * b], "n": [-a], "a": [abs(a)], "=": [a + b, a + b - 1, (a + b - 1) * 2]}[op]
+    if all(least <= it <= most for it in steps):
+        return steps[-1]
+    return "attempt to negate with overflow" if op == "a" else "arithmetic overflow"  # the library looks at `abs` itself
+
+
+def check_operators(start, seed=1):
+    """Compares the operators on every type of integer, near its limits and between. `start` runs the program."""
+    r, cases, stops, wrong = random.Random(seed), 0, 0, []
+    for kind in range(12):
+        width, signed = WIDTHS[kind % 6], kind >= 6
+        least, most = (-(1 << width - 1), (1 << width - 1) - 1) if signed else (0, (1 << width) - 1)
+        root = 1 << width // 2
+        edges = {least, least + 1, 0, 1, 2, 3, most // 2, most // 2 + 1, most - 1, most, root - 1, root, root + 1}
+        edges |= {-it for it in edges if signed and -it >= least} | {r.randint(least, most) for _ in range(3)}
+        edges = sorted(it for it in edges if least <= it <= most)
+        for op in "+-*/%lrLw=" + ("na" if signed else ""):
+            if op in "na":
+                pairs = [(a, 0) for a in edges]
+            elif op in "lrL":
+                amounts = {0, 1, width // 2, width - 1, width, width + 1, 255, 256} | ({-1, -width} if op != "l" else set())
+                amounts |= {1 << 64, 1 << 100, -(1 << 127)} if op == "L" else set()
+                pairs = [(a, b) for a in r.sample(edges, 6) for b in sorted(amounts)]
+            else:
+                pairs = [(a, b) for a in edges for b in edges]
+            fine = [it for it in pairs if not isinstance(result(kind, op, *it), str)]
+            bad = [it for it in pairs if isinstance(result(kind, op, *it), str)]
+            # A program that stops can show only one overflow, so there are fewer of these.
+            for group in [fine, *([it] for it in r.sample(bad, min(len(bad), 12)))]:
+                if not group:
+                    continue
+                wanted = [result(kind, op, *it) for it in group]
+                stop = wanted[-1] if isinstance(wanted[-1], str) else None
+                out, err, status = start([str(kind), op, *(str(n) for it in group for n in it)])
+                expected = ("", f"panicked: {stop}\n", -signal.SIGTRAP) if stop else ("".join(f"{it}\n" for it in wanted), "", 0)
+                cases, stops = cases + len(group), stops + bool(stop)
+                if (out, err, status) != expected:
+                    wrong.append(f"type {kind}, {op}, {group[:3]}: {out[:80]!r} {err[:80]!r} {status}, not {tuple(map(str, expected))}"[:400])
+    print(f"{cases} results of operators on integers, {stops} of them an overflow or a division by zero, {len(wrong)} differ")
+    print("".join(f"  {it}\n" for it in wrong[:10]), end="")
+    return len(wrong)
 
 
 def write_sources(found):
@@ -93,7 +159,7 @@ def main():
     write_sources(found)
     build = [sys.executable, HERE / "stage0.py", "--unproved", WORK / "crates", WORK / "program"]
     subprocess.run(build, env={**os.environ, "WORK": str(WORK / "steps")}, check=True)
-    tried, failures, wrapped = 0, 0, []
+    tried, failures = 0, 0
     for index, (name, _, expected, status) in enumerate(found):
         if sys.argv[1:] and not any(it in name for it in sys.argv[1:]):
             continue
@@ -105,15 +171,18 @@ def main():
             text, returned = "", "nothing in 60 s"
         if status is None:
             text += f"returns {returned}"
-        same = "".join(text.split()) == "".join(expected.split())
-        if not same and name.split("/")[-1] in WRAPS:
-            wrapped.append(name)
-        elif not same:
+        same = "".join(text.split()) == "".join(expected.split()) and (status is None or returned == status)
+        if not same:
             failures += 1
             print(f"{name}: status {returned}\n  has      {text[:300]!r}\n  expected {expected[:300]!r}")
-    print(f"{tried - failures - len(wrapped)} of {tried} programs pass, and {failures} fail")
-    for name in wrapped:
-        print(f"also wrong: {name}, which goes on after an overflow, a known fault of the reference")
+        if name.endswith("/operators"):
+
+            def start(arguments):
+                done = subprocess.run([WORK / "program", *arguments], input=bytes([index]), capture_output=True, timeout=60)
+                return done.stdout.decode(), done.stderr.decode(), done.returncode
+
+            failures += check_operators(start) > 0
+    print(f"{tried - failures} of {tried} programs pass, and {failures} fail")
     for name, reason in REFUSED.items():
         print(f"not tried: {name}, since {reason}")
     return failures > 0

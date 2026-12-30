@@ -1,0 +1,101 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- When an operator of MIR has no result: a number that doesn't fit its type, a division by zero, or a shift by
+-- the width or more. MIR leaves open what a program does then, and in the Rust dialect it should panic. This
+-- says how it can be told, so that both backends for macOS stop the program first.
+--
+-- Only operators that are `strict` can have none, as `+` is. `wrapping_add` and the like always have a result.
+-- Floats, casts and vectors aren't looked at.
+
+from Prim.Native.Nat use ℕ, ◌-◌, ◌^◌
+from RattleDenotation.Context use Context, concrete
+from RattleLanguage.Options use bind, ◌>>=◌
+from RattleLanguage.Syntax use
+    BinaryOp, IntTy, Operand, Rvalue, Ty, abs, add, binary, constant, div, mul, neg, rem, shl, shr,
+    strict, sub, unary
+from RattleLanguage.Value use is_signed, width
+from RattleMini.Arithmetic use
+    add_overflows, div_overflows, equal, is_long, mul_overflows, sub_overflows
+from RattleMini.Arithmetic.Terms use either, opposite
+from RattleMini.Numbers use Number, literal
+from RattleMini.Operands use Reader
+from RattleMini.Statements.Scalars use as_int
+use RattleMini.Words as Words
+from RattleMini.Words use Word, is_below, is_equal, number
+from native.Bool use eqb, ltb
+from std.Bool use Bool, cond, not, true, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+
+pub data Reason : Type 0 where
+  overflow by_zero : Reason
+
+-- As the runtimes know it
+pub reason_number : Reason → ℕ
+reason_number overflow = 0
+reason_number by_zero = 1
+
+pub record Fault : Type 0 where
+  pub test : Word  -- 0 if all is well
+  pub reason : Reason
+
+fault_if : (is_possible : Bool) → Word → Reason → List Fault
+fault_if is_possible test reason = cond is_possible [ record { test = test; reason = reason } ] []
+
+-- Most amounts and many divisors are constants, which take no test.
+may_be : (is_bad : (bits : ℕ) → Bool) → Operand → Bool
+may_be is_bad (constant _ bits) = is_bad bits
+may_be _ _ = true
+
+mod _ (reader : Reader) (ty : IntTy) where
+  negation : Operand → Option (List Fault)
+  negation a =
+      bind (reader.number a) λ x. some (fault_if true (sub_overflows ty (literal 0) x) overflow)
+
+  -- Only the least number divided by -1 overflows.
+  division : (a b : Operand) → Option (List Fault)
+  division a b = do
+    x ← reader.number a
+    y ← reader.number b
+    let minus_one = may_be (eqb (2 ^ width ty - 1)) b
+    some (
+        fault_if (may_be (eqb 0) b) (equal ty y (literal 0)) by_zero
+        ++ fault_if (is_signed ty && minus_one) (div_overflows ty x y) overflow)
+
+  -- A negative amount is large as a word.
+  shift : (amount : Operand) → Option (List Fault)
+  shift amount = do
+    own ← reader.type amount >>= as_int
+    n ← reader.number amount
+    let low = Words.binary is_below (number (width ty - 1)) n.low
+    let is_past =
+        cond (is_long own) (either low (opposite (Words.binary is_equal n.high (number 0)))) low
+    some (fault_if (may_be (λ bits. not (ltb bits (width ty))) amount) is_past overflow)
+
+  of_two : (Number → Number → Word) → (a b : Operand) → Option (List Fault)
+  of_two overflows a b =
+      bind (reader.number a)
+        λ x. bind (reader.number b) λ y. some (fault_if true (overflows x y) overflow)
+
+  of_binary : BinaryOp → (a b : Operand) → Option (List Fault)
+  of_binary (add strict) a b = of_two (add_overflows ty) a b
+  of_binary (sub strict) a b = of_two (sub_overflows ty) a b
+  of_binary (mul strict) a b = of_two (mul_overflows ty) a b
+  of_binary (div strict) a b = division a b
+  of_binary (rem strict) a b = division a b
+  of_binary (shl strict) _ b = shift b
+  of_binary (shr strict) _ b = shift b
+  of_binary _ _ _ = some []
+
+-- Each is to be tested before the next one, and all of them before the value is computed.
+pub faults : Context → Reader → Rvalue → List Fault
+faults context reader rvalue = elim (found rvalue) [ some it ↦ it | none ↦ [] ]
+  where
+    integer : Ty → Option IntTy
+    integer ty = concrete context ty >>= as_int
+
+    found : Rvalue → Option (List Fault)
+    found (binary op ty a b) = bind (integer ty) λ own. of_binary reader own op a b
+    found (unary neg ty a) = bind (integer ty) λ own. negation reader own a
+    found (unary (abs strict) ty a) = bind (integer ty) λ own. negation reader own a
+    found _ = some []

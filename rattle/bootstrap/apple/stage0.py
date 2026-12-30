@@ -386,7 +386,7 @@ def joined(text):
 def emit_all(project):
     first = project.evaluate("First", "List String", "first_need Whole", ["Whole"], project.back)
     main = re.search(r"function_item .*?(?=[;\"]|$)", joined(first))[0].strip()
-    texts_of, wanted, count = {}, [main], 0
+    texts_of, wanted = {}, [main]
 
     while wanted:
         say(f"backend: {len(wanted)} items")
@@ -394,21 +394,28 @@ def emit_all(project):
         batches = []
         for at in range(0, len(wanted), size):
             batch = wanted[at : at + size]
-            count += 1
-            key = hashlib.sha256("\n".join(batch).encode()).hexdigest()[:16]
-            batches.append((f"Emit{key}", batch))
+            batches.append(batch)
 
-        def emit(call, gibibytes):
-            name, batch = call
-            found = joined(
-                project.evaluate(name, "List String", f"emit Whole [ {', '.join(batch)} ]", ["Whole"], project.back, gibibytes)
-            ).split(SEPARATOR)
+        def emit(batch, gibibytes):
+            name = "Emit" + hashlib.sha256("\n".join(batch).encode()).hexdigest()[:16]
+            term = f"emit Whole [ {', '.join(batch)} ]"
+            try:
+                text = project.evaluate(name, "List String", term, ["Whole"], project.back, gibibytes)
+            except OutOfRoom as error:
+                # AnTT can print only so long a list.
+                if len(batch) == 1 or "too deep to print" not in str(error):
+                    raise
+                half = len(batch) // 2
+                emit(batch[:half], gibibytes)
+                emit(batch[half:], gibibytes)
+                return
+            found = joined(text).split(SEPARATOR)
             if len(found) != len(batch) + 1 or found[-1]:
                 fail(f"{name} has {len(found) - 1} texts for {len(batch)} items")
             texts_of.update(zip(batch, found))
 
         each(emit, batches)
-        needs = {it for _, batch in batches for item in batch for it in NAMED.findall(texts_of[item])}
+        needs = {it for batch in batches for item in batch for it in NAMED.findall(texts_of[item])}
         wanted = sorted(needs - texts_of.keys() - {INPUTS})
     missing = [item for item, text in texts_of.items() if text.startswith("missing")]
     if missing:

@@ -30,6 +30,7 @@ pub data Routine : Type 0 where
   -- The address, what the word there should be, whether there is a limit, and the limit in nanoseconds
   wait_for_word : Routine
   wake_waiting : Routine  -- the address, and how many
+  stop : Routine  -- says that an operator had no result, by a `reason_number`, and ends the program
 
 -- ---- Their numbers
 
@@ -64,6 +65,7 @@ routine_number exit_program = 26
 routine_number start_thread = 27
 routine_number wait_for_word = 28
 routine_number wake_waiting = 29
+routine_number stop = 37
 
 -- These are only for the others: Linux's answer for macOS's, what macOS knows of a file, Linux's struct for
 -- macOS's, and what the program is started with.
@@ -103,7 +105,7 @@ main_number = 36
 
 -- Of the function that calls another by its number, with this many arguments
 abbrev pub caller_number : (arguments : ℕ) → ℕ
-caller_number arguments = 37 + arguments
+caller_number arguments = 38 + arguments
 
 -- ---- Drafts
 

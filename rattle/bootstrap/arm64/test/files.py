@@ -19,7 +19,7 @@ sys.path.insert(0, str(HERE.parent))
 from build import executable, numbers  # noqa: E402
 
 FRONT, RUNTIME = HERE.parent / "front", HERE.parent.parent / "apple/runtime"
-MAIN = 39  # `caller_number 2`, after two that only a thread would use
+MAIN = 40  # `caller_number 2`, after two that only a thread would use
 STEPS, ROOM = 60, 256  # calls in a program, and bytes for what each gives
 FOLDER = 2**32 - 100  # where the program runs
 # Nothing changes these, so all that is known of them must be the same.

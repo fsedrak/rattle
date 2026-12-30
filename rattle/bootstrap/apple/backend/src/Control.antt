@@ -7,9 +7,10 @@
 from Prim.Native.Nat use suc, zero, ℕ, ◌-◌
 from Prim.Native.String use String, ◌++◌ as append
 from Rattle.assembler.specs.Instructions use Bits64
+from RattleApple.Overflow use Fault, faults, reason_number
 from RattleApple.Statements use
     atomic, atomic_store, fetch, float, function_call, passed_text, routine
-from RattleApple.Text use Text, empty, frame, n, t, ◌⋅◌
+from RattleApple.Text use Text, empty, frame, joined, n, t, ◌⋅◌
 from RattleApple.Words use command, value
 from RattleDenotation.Context use Context, concrete
 from RattleDenotation.Denotation use context_of
@@ -48,6 +49,16 @@ labeled depth body =
 
 overflow : Text
 overflow = t "rattle_overflow();\n"
+
+stops : List Fault → Text
+stops [] = empty
+stops (it ∷ rest) =
+    t "if("
+    ⋅ value it.test
+    ⋅ t ")rattle_stop("
+    ⋅ n (reason_number it.reason)
+    ⋅ t ");\n"
+    ⋅ stops rest
 
 mod _ (places : Places) (context : Context) (plan : Plan) (result : Concrete) where
   words : (function : String) → List Operand → (more : List Passed) → Home → Option Text
@@ -115,7 +126,8 @@ mod _ (places : Places) (context : Context) (plan : Plan) (result : Concrete) wh
   mutual
     pub statement_text : Statement → (top inside : ℕ) → Option Text
     statement_text (assign to rvalue) top _ =
-        simply (assign to rvalue) λ _. bind (plan.home to) λ home. special rvalue home
+        joined (some (stops (faults context (Operands.reader context plan places) rvalue)))
+          (simply (assign to rvalue) λ _. bind (plan.home to) λ home. special rvalue home)
     statement_text (M.call to name arguments) top _ = call_statement to name arguments top
     statement_text (with_storage pointer ty body) top inside = do
       it ← begin_storage pointer ty top

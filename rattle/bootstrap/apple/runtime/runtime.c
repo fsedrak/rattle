@@ -59,6 +59,13 @@ static W answer(int64_t result) { return result < 0 ? failed(linux_error(errno))
 
 void rattle_overflow(void) { __builtin_trap(); }
 void rattle_panic(void) { __builtin_trap(); }
+
+// An operator had no result. `reason` is the `reason_number` of `backend/src/Overflow.antt`.
+void rattle_stop(W reason) {
+  static const char *const texts[] = {"panicked: arithmetic overflow\n", "panicked: division by zero\n"};
+  (void)!write(2, texts[reason], strlen(texts[reason]));
+  __builtin_trap();
+}
 W sys_exit_group(W status) { _exit((int)(status & 0xff)); }
 
 // ---- Pages, of 16 KiB here. The library only gives back whole mappings.

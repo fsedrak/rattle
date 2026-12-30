@@ -13,6 +13,7 @@
     "Rattle.runtime_theory": "../../../build/mounts/runtime_theory",
     "Rattle.x64_refinement": "../../../build/mounts/x64_refinement",
     "Rattle.x86_processor": "../../../build/mounts/x86_processor",
+    "RattleApple": "../../apple/backend",
     "RattleArm64": "..",
     "RattleBehavior": "../../../compiler/backend/refinement/behavior",
     "RattleDenotation": "../../../logic/semantics/denotation",

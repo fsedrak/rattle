@@ -47,7 +47,7 @@ def main():
             refused[n] = str(error)
 
     stage0.each(build, chosen)
-    passed, failures, wrapped = 0, 0, []
+    passed, failures = 0, 0
     for n in chosen:
         name, _, expected, status = found[n]
         text, returned = "", refused.get(n)
@@ -60,17 +60,19 @@ def main():
         if status is None:
             text += f"returns {returned}"
         same = "".join(text.split()) == "".join(expected.split()) and (status is None or returned == status)
-        short = name.split("/")[-1]
+        if same and name.endswith("/operators"):
+
+            def start(arguments):
+                done = subprocess.run([WORK / f"programs/case{n}", *arguments], capture_output=True, timeout=60)
+                return done.stdout.decode(), done.stderr.decode(), done.returncode
+
+            same = tests.check_operators(start) == 0
         if same:
             passed += 1
-        elif short in tests.WRAPS and returned == 0:
-            wrapped.append(name)
         else:
             failures += 1
             print(f"{n} {name}: status {returned}\n  has      {text[:300]!r}\n  expected {expected[:300]!r}\n  left out {left.get(n)}")
     print(f"{passed} of {len(chosen)} programs pass, and {failures} fail")
-    for name in wrapped:
-        print(f"also wrong: {name}, which goes on after an overflow, a known fault of the reference")
     return failures > 0
 
 

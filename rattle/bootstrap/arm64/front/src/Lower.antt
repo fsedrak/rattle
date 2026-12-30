@@ -16,14 +16,15 @@
 from Prim.Native.Nat use max, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
 from Prim.Native.String use String
 from Rattle.assembler.specs.Instructions use Bits64, Width
+from RattleApple.Overflow use Fault, faults, reason_number
 from RattleArm64.Atomics use Atomic
 from RattleArm64.Code use command_compiles, compiles
 from RattleArm64.Functions use parameter, spilled_count
 from RattleArm64Front.Draft use
     Draft, Drafted, Routine, block, branch, call, call_pointer, call_routine, close_file, divide,
     exit, exit_program, long_status, loop, map_pages, open_file, read_at, read_file, remap_pages,
-    remove_file, rename_file, return, run, seek, share, start_thread, status_at, status_of, then,
-    trap, unmap_pages, wait_for_word, wake_waiting, write_at, write_file, ◌⨾◌
+    remove_file, rename_file, return, run, seek, share, start_thread, status_at, status_of, stop,
+    then, trap, unmap_pages, wait_for_word, wake_waiting, write_at, write_file, ◌⨾◌
 from RattleArm64Front.Floats use float
 from RattleArm64Front.Shorten use all_in_order, division_of, in_order, short, with_results
 from RattleArm64Front.Slots use Slots, keep, result_place, slots_after, slots_size
@@ -217,6 +218,14 @@ mod _ (places : Places) (context : Context) (plan : Plan) (slots : Slots) where
     | none ↦ or_left_out (other tt)
   ]
 
+  stops : List Fault → Draft
+  stops [] = run skip
+  stops (it ∷ rest) =
+      command slots (short (store Bits64 slots.old it.test))
+      ⨾ branch (load Bits64 slots.old)
+          (call_routine stop [ number (reason_number it.reason) ] slots.unused) (run skip)
+      ⨾ stops rest
+
   begin_storage : (pointer : ℕ) → Ty → (top : ℕ) → Option (Draft × ℕ)
   begin_storage pointer ty top = do
     home ← plan.home pointer
@@ -251,7 +260,8 @@ mod _ (places : Places) (context : Context) (plan : Plan) (slots : Slots) where
     mutual
       statement_draft : Statement → (top : ℕ) → Draft
       statement_draft (M.assign to rvalue) top =
-          simply (M.assign to rvalue) λ _. bind (plan.home to) λ home. special rvalue home
+          stops (faults context (Operands.reader context plan places) rvalue)
+          ⨾ simply (M.assign to rvalue) λ _. bind (plan.home to) λ home. special rvalue home
       statement_draft (M.call to name arguments) top =
           or_left_out (call_statement to name arguments top)
       statement_draft (M.with_storage pointer ty body) top = elim (begin_storage pointer ty top) [

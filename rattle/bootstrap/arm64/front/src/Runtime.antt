@@ -8,6 +8,7 @@
 -- another, and only the last can be given back.
 
 from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
+from Prim.Native.String use String
 from Rattle.assembler.specs.Instructions use Bits32, Bits64, Bits8
 from RattleArm64.Atomics use Atomic
 from RattleArm64.Functions use Function, Statement, parameter, spilled_count
@@ -21,6 +22,7 @@ from RattleArm64Front.Files use
 from RattleArm64Front.FloatRoutines use from_long_function, remainder_function, to_long_function
 from RattleArm64Front.Short use at, function, give, nothing, set, when, ◌minus◌, ◌plus◌, ◌⨟◌
 from RattleIeee.Float use binary32, binary64
+from RattleLemmas.Text use codes
 from RattleMini.Control use round_up
 from RattleMini.Item use static_item
 use RattleMini.Words as Words
@@ -404,6 +406,30 @@ inputs_function =
       ⨟ give_place 5 pointers
       ⨟ give 0)
 
+-- A text of up to 32 bytes, at the frame's last four words before `below 16`
+text_stored : List ℕ → Statement
+text_stored it =
+    let part : ℕ → Statement = λ k.
+      Statement.run
+        (store Bits64 (below (48 - 8 * k)) (number (little (take 8 (drop (8 * k) it))))) in
+    part 0 ⨟ part 1 ⨟ part 2 ⨟ part 3
+  where
+    little : List ℕ → ℕ
+    little [] = 0
+    little (byte ∷ rest) = byte + 256 * little rest
+
+-- An operator had no result: 0 is an overflow, and 1 a division by zero, as in `RattleApple.Overflow`.
+stop_function : Function
+stop_function =
+    let say : String → Statement = λ it.
+      text_stored (codes it)
+      ⨟ Statement.write (number 2) (below 48) (number (length (codes it))) (below 56) in
+    function 1 64 (
+      Statement.branch (at 8) (say "panicked: division by zero\n")
+        (say "panicked: arithmetic overflow\n")
+      ⨟ trapped
+      ⨟ give 0)
+
 -- What the thread of `main` runs. A result that is no word is a byte at an address.
 main_function : (main : ℕ) (gives_word : Bool) → Function
 main_function main gives_word = function 1 32 (
@@ -450,4 +476,4 @@ runtime main gives_word first inputs own = [ start first inputs, trap, alone 1 m
     status_at_function, long_status_function, rename_function, remove_function,
     function 1 16 (Statement.quit (at 8)), start_function own, wait_function, wake_function,
     lock_function, unlock_function, thread_function own, map_function, unmap_function,
-    remap_function, main_function main gives_word ]
+    remap_function, main_function main gives_word, stop_function ]

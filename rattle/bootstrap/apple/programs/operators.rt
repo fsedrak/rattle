@@ -1,0 +1,82 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//= returns 0
+
+// Computes with the operators as its arguments say: a type, an operator, and then pairs of numbers. An operator
+// that overflows ends it. `../tests.py` compares the results with Python's, and starts it with other arguments first.
+
+#![dialect(Rust)]
+
+use std::str::FromStr;
+
+fn read<T: FromStr>(word: &str) -> T {
+    match word.parse::<T>() {
+        Ok(it) => it,
+        Err(_) => panic!("no number"),
+    }
+}
+
+macro_rules! compute {
+    ($T:ident $op:ident $a:ident $b:ident) => {{
+        let a: $T = read(&$a);
+        match $op {
+            b'+' => println!("{}", a + read::<$T>(&$b)),
+            b'-' => println!("{}", a - read::<$T>(&$b)),
+            b'*' => println!("{}", a * read::<$T>(&$b)),
+            b'/' => println!("{}", a / read::<$T>(&$b)),
+            b'%' => println!("{}", a % read::<$T>(&$b)),
+            b'l' => println!("{}", a << read::<u32>(&$b)),
+            b'r' => println!("{}", a >> read::<i32>(&$b)),
+            b'L' => println!("{}", a << read::<i128>(&$b)),
+            b'w' => println!("{}", a.wrapping_add(read::<$T>(&$b)).wrapping_mul(3)),
+            b'=' => {
+                let mut it = a;
+                it += read::<$T>(&$b);
+                it -= 1;
+                it *= 2;
+                println!("{it}")
+            }
+            _ => panic!("no such operator"),
+        }
+    }};
+}
+
+macro_rules! compute_signed {
+    ($T:ident $op:ident $a:ident $b:ident) => {{
+        if $op == b'n' {
+            println!("{}", -read::<$T>(&$a))
+        } else if $op == b'a' {
+            println!("{}", read::<$T>(&$a).abs())
+        } else {
+            compute!($T $op $a $b)
+        }
+    }};
+}
+
+fn main() -> u8 {
+    let words: Vec<String> = std::env::args().collect();
+    if words.len() < 5 {
+        return 0;
+    }
+    let (kind, op) = (read::<u8>(&words[1]), words[2].as_bytes()[0]);
+    let mut at = 3;
+    while at + 1 < words.len() {
+        let (a, b) = (&words[at], &words[at + 1]);
+        match kind {
+            0 => compute!(u8 op a b),
+            1 => compute!(u16 op a b),
+            2 => compute!(u32 op a b),
+            3 => compute!(u64 op a b),
+            4 => compute!(u128 op a b),
+            5 => compute!(usize op a b),
+            6 => compute_signed!(i8 op a b),
+            7 => compute_signed!(i16 op a b),
+            8 => compute_signed!(i32 op a b),
+            9 => compute_signed!(i64 op a b),
+            10 => compute_signed!(i128 op a b),
+            _ => compute_signed!(isize op a b),
+        }
+        at += 2;
+    }
+    0
+}

@@ -20,10 +20,10 @@ The code is for the Mac that compiles it: `-mcpu=apple-m5` on an M5, for example
 - It checks no borrows or contracts, as stage 0 doesn't.
 - A program sees x86-64 Linux: `std::env::consts` says so, and `runtime/runtime.c` translates the system calls.
 - The reference knows only the few system calls that the compiler makes, which are for files. So a program can use files, the standard streams, its arguments and the heap, but no clock, socket or child process.
-- Its other [known faults](../../reference/README.md#known-faults) are here too. One matters most for ordinary programs: an operator that overflows should panic in the Rust dialect, and here it wraps and goes on.
+- Its other [known faults](../../reference/README.md#known-faults) are here too, but one: it leaves open what an operator that overflows does, and here that ends the program, as below.
 - Inline assembly and vector intrinsics are x86's, so a function with them isn't compiled, and overflows if it is called.
 
-A panic prints its message and ends the process with SIGTRAP.
+A panic prints its message and ends the process with SIGTRAP. So does an operator on integers that has no result: one that overflows, a division by zero, or a shift by the width or more. [`backend/src/Overflow.antt`](backend/src/Overflow.antt) says when that is. It looks at the operators of both dialects, as MIR has the same for them. `wrapping_add` and the like wrap as they should. A plain cast isn't looked at. In the Rust dialect `as` keeps the low bits.
 
 ## How it works
 
@@ -34,6 +34,6 @@ A panic prints its message and ends the process with SIGTRAP.
 | `backend/` | The printer, in AnTT. It shares `../backend`'s layouts, frames and `Words`, a small language of loads, stores and arithmetic. |
 | `runtime/rattle.h` | That small language in C, with atomics and floats |
 | `runtime/runtime.c` | Pages, threads, waiting and system calls, over macOS's libSystem |
-| `tests.py` | Runs `programs/`, the reference's test programs, `tests/first_programs` and `tests/library/threads` |
+| `tests.py` | Runs `programs/`, the reference's test programs, `tests/first_programs` and `tests/library/threads`. Compares some 28,000 results of operators on integers with Python's |
 
 Each local variable is an array of bytes, which clang moves to registers. A result that isn't a word goes where the last argument points. Every atomic is sequentially consistent, whatever order the source asks for, since x86's stores are stronger than ARM's.

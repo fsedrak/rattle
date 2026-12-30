@@ -145,6 +145,7 @@ F W fconvert64(W a) { return b32((float)f64(a)); }
 
 _Noreturn void rattle_overflow(void);
 _Noreturn void rattle_panic(void);
+_Noreturn void rattle_stop(W reason) __attribute__((cold));
 W rattle_map_pages(W size);
 W rattle_unmap_pages(W start, W size);
 W rattle_remap_pages(W start, W old_size, W new_size);
