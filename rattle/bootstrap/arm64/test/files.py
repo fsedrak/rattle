@@ -19,7 +19,7 @@ sys.path.insert(0, str(HERE.parent))
 from build import executable, numbers  # noqa: E402
 
 FRONT, RUNTIME = HERE.parent / "front", HERE.parent.parent / "apple/runtime"
-MAIN = 27  # `caller_number 0`
+MAIN = 39  # `caller_number 2`, after two that only a thread would use
 STEPS, ROOM = 60, 256  # calls in a program, and bytes for what each gives
 FOLDER = 2**32 - 100  # where the program runs
 # Nothing changes these, so all that is known of them must be the same.
@@ -99,12 +99,15 @@ from std.Option use none
 place : (static offset : ℕ) → Word
 place static offset = binary Words.add (address_of (static_item static)) (number offset)
 
+unused : Function
+unused = record {{ parameters = 0; size = 0; body = give 0 }}
+
 made : Function → Program
 made main = record {{
-  functions = runtime {MAIN} true nothing none ++ [ main ];
-  initial = map (λ n. n # 8) [ {', '.join(map(str, bytes(16) + SENT + TEXTS))} ];
+  functions = runtime {MAIN} true nothing none 0 ++ [ unused, unused, main ];
+  initial = map (λ n. n # 8) [ {', '.join(map(str, bytes(64) + SENT + TEXTS))} ];
   size = 32768 + pages_size;
-  statics = [ 0, 32768, 16, {16 + ROOM}, 4096 ];
+  statics = [ 0, 32768, 24576, 64, {64 + ROOM}, 4096 ];
 }}
 """
 
@@ -113,10 +116,10 @@ def in_antt(which, calls):
     lines = []
     for i, (name, given) in enumerate(calls):
         at = i * (8 + ROOM)
-        words = [f"place 3 {OFFSETS[a[1]]}" if isinstance(a, tuple) else {"sent": "place 2 0", "room": f"place 4 {at + 8}"}.get(a) or f"number {a}"
+        words = [f"place 4 {OFFSETS[a[1]]}" if isinstance(a, tuple) else {"sent": "place 3 0", "room": f"place 5 {at + 8}"}.get(a) or f"number {a}"
                  for a in given]
-        lines.append(f"Statement.call (routine_number {CALLS[name][0]}) [ {', '.join(words)} ] (place 4 {at})")
-    lines += [f"Statement.call (routine_number write_file) [ number 1, place 4 0, number {RESULTS} ] (below 8)", "give 0"]
+        lines.append(f"Statement.call (routine_number {CALLS[name][0]}) [ {', '.join(words)} ] (place 5 {at})")
+    lines += [f"Statement.call (routine_number write_file) [ number 1, place 5 0, number {RESULTS} ] (below 8)", "give 0"]
     parts, text = [lines[i:i + 10] for i in range(0, len(lines), 10)], ""
     for k, part in enumerate(parts):
         text += f"\npart{which}_{k} : Statement\npart{which}_{k} =\n    " + "\n    ⨟ ".join(part) + "\n"

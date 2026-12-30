@@ -104,7 +104,7 @@ Other system calls aren't covered. For those, [`../apple`](../apple/README.md) g
 
 A program that reaches something left out also ends with SIGTRAP: vectors of floating-point numbers, and listing a folder. `compile.py` lists the functions that have such a statement, by number. A write to a pipe that nobody reads ends the program with SIGPIPE, where on Linux it is an error.
 
-`test/rattle.py` tries the test programs of Rattle and its library, 14 of them with threads or atomic operations. 3 programs go on after an overflow where they should panic, which is a [known fault](../apple/README.md) of the reference.
+Of the 144 programs that `test/rattle.py` tries, 141 pass, among them all 14 that use threads or atomic operations. 3 go on after an overflow where they should panic, which is a [known fault](../apple/README.md) of the reference. Two more of the library's tests with threads aren't tried, as the reference refuses them: it has no `nanosleep`, so a program can't sleep.
 
 ## How the code uses registers
 
@@ -183,6 +183,6 @@ macOS runs only signed files. `file`, in [`Program.antt`](src/Program.antt), lea
 | `test/floats.py` | Compiles each of MIR's operations on floating-point numbers, 96 with both formats and all integer types, and compares it with what clang makes of the same in C, on 200,000 operands each |
 | `test/files.py` | Makes random calls on files with `front/src/Files.antt` and with `../apple/runtime/runtime.c`, and compares the answers, the errors and the files after |
 | `test/threads.py` | Runs the program with two threads, and one whose nine threads count in one place, 500 times each |
-| `test/rattle.py` | Compiles the 132 test programs of `../apple/tests.py` and compares output and status with what each should have. Takes about five minutes once the front end is done |
+| `test/rattle.py` | Compiles the 144 test programs of `../apple/tests.py` and compares output and status with what each should have. Takes about five minutes once the front end is done |
 
 The programs that run out of stack in the tests leave reports in macOS's Console. The tests need an arm64 Mac with Apple's command line tools, and AnTT built in `../../../antt`.

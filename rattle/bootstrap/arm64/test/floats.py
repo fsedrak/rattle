@@ -99,7 +99,7 @@ made parameters result it =
       variables = [ result ];
       body = M.seq (M.assign n it) (M.seq (M.return (M.copy n)) M.skip);
     } in
-    function no_entries (
+    function no_entries [] (
       elim (drafted declarations anywhere source (record { id = 0; generic_args = [] })) [
         | some f ↦ f
         | none ↦ absent n
@@ -220,7 +220,7 @@ def test_of(operation, start, count):
 
 def compiled(all_of_them):
     """The words of the code, and where each operation's function starts"""
-    text = HEADER + "\nall : List Function\nall =\n    runtime 0 true (Statement.run RattleMini.Words.skip) none ++ [\n"
+    text = HEADER + "\nall : List Function\nall =\n    runtime 0 true (Statement.run RattleMini.Words.skip) none 0 ++ [\n"
     text += ",\n".join(f"      made [ {', '.join(p)} ] {r} ({it})" for _, p, r, it, _ in all_of_them)
     text += """
     ]
