@@ -34,6 +34,6 @@ A panic prints its message and ends the process with SIGTRAP.
 | `backend/` | The printer, in AnTT. It shares `../backend`'s layouts, frames and `Words`, a small language of loads, stores and arithmetic. |
 | `runtime/rattle.h` | That small language in C, with atomics and floats |
 | `runtime/runtime.c` | Pages, threads, waiting and system calls, over macOS's libSystem |
-| `tests.py` | Runs `programs/`, the reference's test programs and `tests/first_programs` |
+| `tests.py` | Runs `programs/`, the reference's test programs, `tests/first_programs` and `tests/library/threads` |
 
 Each local variable is an array of bytes, which clang moves to registers. A result that isn't a word goes where the last argument points. Every atomic is sequentially consistent, whatever order the source asks for, since x86's stores are stronger than ARM's.

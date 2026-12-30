@@ -12,7 +12,7 @@ from std.Bool use false, true
 
 pub record Slots : Type 0 where
   pub unused : Word  -- where a result goes that nothing reads
-  pub old : Word  -- what an atomic operation finds
+  pub old : Word  -- a number that an operation still needs
   pub results : Word  -- four words, for a division
 
 pub slots_after : (depth : ℕ) → Slots

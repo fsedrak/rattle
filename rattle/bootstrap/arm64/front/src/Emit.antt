@@ -10,7 +10,8 @@
 from Prim.Native.Nat use suc, zero, ℕ, ◌+◌
 from Prim.Native.String use String
 from RattleArm64Front.Draft use
-    Draft, block, branch, call, call_pointer, call_routine, compute, loop, return, run, then, trap
+    Draft, block, branch, call, call_pointer, call_routine, compute, loop, return, run, share,
+    start_thread, then, trap
 from RattleArm64Front.Link use datum_for, function_for
 from RattleLanguage.Options use all
 from RattleMini.Chunks use Datum, is_zero, needs_in
@@ -71,6 +72,10 @@ in_draft (call it arguments to) rest =
 in_draft (call_pointer function arguments to) rest =
     line "calls" [ decimal (length arguments) ]
       (in_word function (in_words arguments (in_word to rest)))
+-- A new thread calls its function with one argument.
+in_draft (call_routine start_thread arguments to) rest =
+    line "calls" [ "1" ] (in_words arguments (in_word to rest))
+in_draft (share _ _ arguments to) rest = in_words arguments (in_word to rest)
 in_draft (call_routine _ arguments to) rest = in_words arguments (in_word to rest)
 in_draft (compute _ arguments to) rest = in_words arguments (in_word to rest)
 in_draft _ rest = rest

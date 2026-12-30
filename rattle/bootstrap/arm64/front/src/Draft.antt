@@ -3,6 +3,8 @@
 -- Functions before they are linked: `RattleArm64.Functions`, but calls and words name items.
 
 from Prim.Native.Nat use ℕ, ◌+◌
+from Rattle.assembler.specs.Instructions use Width
+from RattleArm64.Atomics use Atomic
 from RattleArm64.Floats use Operation
 from RattleIeee.Float use Format, binary32, binary64
 from RattleLanguage.Value use Callee
@@ -24,6 +26,10 @@ pub data Routine : Type 0 where
   read_file read_at write_at open_file close_file seek : Routine
   status_of status_at long_status rename_file remove_file : Routine
   exit_program : Routine
+  start_thread : Routine  -- its function, one argument and how large its stack is, or 0
+  -- The address, what the word there should be, whether there is a limit, and the limit in nanoseconds
+  wait_for_word : Routine
+  wake_waiting : Routine  -- the address, and how many
 
 -- ---- Their numbers
 
@@ -55,6 +61,9 @@ routine_number long_status = 23
 routine_number rename_file = 24
 routine_number remove_file = 25
 routine_number exit_program = 26
+routine_number start_thread = 27
+routine_number wait_for_word = 28
+routine_number wake_waiting = 29
 
 -- These are only for the others: Linux's answer for macOS's, what macOS knows of a file, Linux's struct for
 -- macOS's, and what the program is started with.
@@ -70,9 +79,31 @@ status_number = 13
 abbrev pub inputs_number : ℕ
 inputs_number = 14
 
+-- For what threads share: the lock, what a thread runs, and what the routines for pages do under the lock
+abbrev pub lock_number : ℕ
+lock_number = 30
+
+abbrev pub unlock_number : ℕ
+unlock_number = 31
+
+abbrev pub thread_number : ℕ
+thread_number = 32
+
+abbrev pub map_number : ℕ
+map_number = 33
+
+abbrev pub unmap_number : ℕ
+unmap_number = 34
+
+abbrev pub remap_number : ℕ
+remap_number = 35
+
+abbrev pub main_number : ℕ
+main_number = 36
+
 -- Of the function that calls another by its number, with this many arguments
 abbrev pub caller_number : (arguments : ℕ) → ℕ
-caller_number arguments = 27 + arguments
+caller_number arguments = 37 + arguments
 
 -- ---- Drafts
 
@@ -88,6 +119,8 @@ pub data Draft : Type 0 where
   -- The word is the function's number, which stands where x86-64 has its address.
   call_pointer : (function : Word) (arguments : List Word) (to : Word) → Draft
   compute : Operation → (arguments : List Word) (to : Word) → Draft
+  -- The address is the last argument.
+  share : Atomic → Width → (arguments : List Word) (to : Word) → Draft
   call_routine : Routine → (arguments : List Word) (to : Word) → Draft
   -- Ends the program with SIGTRAP. `is_left_out` is whether the source goes on here.
   trap : (is_left_out : Bool) → Draft

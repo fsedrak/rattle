@@ -1,0 +1,74 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//= 5000 5000 1
+//= 128 64
+//= true 42
+//= 2001000
+//= returns 0
+
+// More threads one after another than could ever have a stack at once, each with thread-local data that starts
+// afresh, then many at once that take and give back pages, one that can't start, and a deep stack in `main`.
+
+#![dialect(Rust)]
+
+use std::cell::{Cell, RefCell};
+use std::lang::rust::native::thread::{self, Builder};
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+static DROPS: AtomicUsize = AtomicUsize::new(0);
+
+struct Counted(usize);
+
+impl Drop for Counted {
+    fn drop(&mut self) {
+        DROPS.fetch_add(self.0, Ordering::SeqCst);
+    }
+}
+
+thread_local! {
+    static USES: Cell<usize> = Cell::new(0);
+    static KEPT: RefCell<Vec<Counted>> = RefCell::new(Vec::new());
+}
+
+fn use_locals() -> usize {
+    KEPT.with(|it| it.borrow_mut().push(Counted(1)));
+    USES.with(|it| {
+        it.set(it.get() + 1);
+        it.get()
+    })
+}
+
+// Large enough for pages of its own
+fn fill(byte: u8) -> usize {
+    let block = vec![byte; 300_000 + byte as usize * 5000];
+    block.iter().filter(|it| **it != byte).count()
+}
+
+fn deep(depth: u64) -> u64 {
+    let row = [depth; 64];
+    if depth == 0 { 0 } else { deep(depth - 1) + row[(depth % 64) as usize] }
+}
+
+fn main() -> u8 {
+    use_locals();
+    let mut total = 0;
+    for _ in 0..5000 {
+        total += thread::spawn(use_locals).join();
+    }
+    println!("{total} {} {}", DROPS.load(Ordering::SeqCst), USES.with(|it| it.get()));
+
+    let (mut good, mut wrong) = (0, 0);
+    for _ in 0..2 {
+        let handles: Vec<_> = (0..64u8).map(|byte| thread::spawn(move || (0..10).map(|_| fill(byte)).sum::<usize>())).collect();
+        for handle in handles {
+            wrong += handle.join();
+            good += 1;
+        }
+    }
+    println!("{good} {}", 64 + wrong);
+
+    let refused = Builder::new().stack_size(1 << 50).spawn(|| 1).is_err();
+    println!("{refused} {}", Builder::new().stack_size(1 << 24).spawn(|| 42).unwrap().join());
+    println!("{}", deep(2000));
+    0
+}

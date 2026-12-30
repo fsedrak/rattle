@@ -8,9 +8,12 @@
 -- another, and only the last can be given back.
 
 from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
-from Rattle.assembler.specs.Instructions use Bits64, Bits8
+from Rattle.assembler.specs.Instructions use Bits32, Bits64, Bits8
+from RattleArm64.Atomics use Atomic
 from RattleArm64.Functions use Function, Statement, parameter, spilled_count
-from RattleArm64Front.Draft use inputs_number, map_pages, routine_number, trap_number
+from RattleArm64Front.Draft use
+    caller_number, inputs_number, lock_number, main_number, map_number, map_pages, remap_number,
+    routine_number, thread_number, trap_number, unlock_number, unmap_number, unmap_pages
 from RattleArm64Front.Files use
     answer_function, close_function, long_status_function, look_function, open_function,
     read_at_function, read_function, remove_function, rename_function, seek_function,
@@ -24,7 +27,7 @@ use RattleMini.Words as Words
 from RattleMini.Words use
     Word, address_of, below, binary, choose, is_below, is_equal, load, number, store
 from native.List use drop, length, take
-from std.Bool use Bool, cond
+from std.Bool use Bool, cond, false, true
 from std.List use List, [], ◌++◌, ◌∷◌
 from std.Option use Option, none, some
 
@@ -35,8 +38,15 @@ used_index = 0
 abbrev pub pages_index : ℕ
 pages_index = 1
 
+abbrev pub block_index : ℕ  -- the first thread's block, see `Threads`
+block_index = 2
+
 abbrev pub first_index : ℕ  -- of the program's own
-first_index = 2
+first_index = 3
+
+-- The first static also has the lock and the threads that have nothing to do. The program's data comes after.
+abbrev pub words_size : ℕ
+words_size = 64
 
 abbrev pub pages_size : ℕ
 pages_size = 2 ^ 29
@@ -62,6 +72,39 @@ in_pages : Word → Word
 in_pages size =
     binary Words.and ((size plus binary is_equal size (number 0)) plus number 16383)
       (number (2 ^ 64 - 16384))
+
+-- 0 if nobody has the lock, 1 if a thread has it, and 2 if others may wait for it as well
+lock : Word
+lock = used plus number 8
+
+lock_function : Function
+lock_function = function 0 16 (
+    Statement.share Atomic.exchange Bits32 [ number 0, number 1, lock ] (below 8)
+    ⨟ Statement.loop (
+        when (binary is_equal (at 8) (number 0)) (Statement.exit 0)
+        ⨟ Statement.share Atomic.swap Bits32 [ number 2, lock ] (below 8)
+        ⨟ when (at 8) (Statement.wait lock (number 2) (number 0) (below 16)))
+    ⨟ give 0)
+
+unlock_function : Function
+unlock_function = function 0 16 (
+    Statement.share Atomic.swap Bits32 [ number 0, lock ] (below 8)
+    ⨟ when (binary is_equal (at 8) (number 2)) (Statement.wake false lock (below 16))
+    ⨟ give 0)
+
+parameters_up_to : (count : ℕ) → List Word
+parameters_up_to zero = []
+parameters_up_to (suc index) = parameters_up_to index ++ [ parameter index ]
+
+-- Does the same as this function, while no other thread does so.
+alone : (parameters it : ℕ) → Function
+alone parameters it =
+    let result = 8 * suc parameters in
+    function parameters (round_up (result + 8) 16) (
+      Statement.call lock_number [] (below (result + 8))
+      ⨟ Statement.call it (parameters_up_to parameters) (below result)
+      ⨟ Statement.call unlock_number [] (below (result + 8))
+      ⨟ Statement.return (at result))
 
 map_function : Function
 map_function = function 1 32 (
@@ -92,7 +135,7 @@ remap_function = function 3 48 (
         when (binary is_below (number pages_size) (at 32 plus in_pages (at 24))) (give 0)
         ⨟ Statement.run (store Bits64 used (at 32 plus in_pages (at 24)))
         ⨟ Statement.return (at 8))
-    ⨟ Statement.call (routine_number map_pages) [ at 24 ] (below 40)
+    ⨟ Statement.call map_number [ at 24 ] (below 40)
     ⨟ when (at 40) (Statement.run (Words.move_bytes (at 40) (at 8) (at 16)))
     ⨟ Statement.return (at 40))
 
@@ -145,10 +188,6 @@ divide_function =
 
 -- ---- Calls through a pointer
 
-parameters_up_to : (count : ℕ) → List Word
-parameters_up_to zero = []
-parameters_up_to (suc index) = parameters_up_to index ++ [ parameter index ]
-
 -- Finds a number among these, which rise.
 search : (fuel : ℕ) (wanted : Word) (call : ℕ → Statement) → List ℕ → Statement
 search zero _ _ _ = trapped
@@ -174,6 +213,133 @@ caller arguments functions =
           Statement.call k (parameters_up_to arguments) (below result)
           ⨟ Statement.return (at result))
         functions)
+
+-- ---- Threads
+
+-- A thread's pointer points to its block: some words, and then its own data, which starts as zeros. Its stack
+-- is below that. When its function has returned it waits for another one, as no thread can be ended.
+block_state : ℕ  -- 0 if it has nothing to do
+block_state = 0
+
+block_function : ℕ
+block_function = 8
+
+block_argument : ℕ
+block_argument = 16
+
+block_next : ℕ  -- of those that have nothing to do
+block_next = 24
+
+block_stack : ℕ  -- how large that is
+block_stack = 32
+
+abbrev pub block_size : ℕ  -- of these words
+block_size = 64
+
+-- The first thread that has nothing to do, or 0
+idle : Word
+idle = used plus number 16
+
+-- Stays 0
+never : Word
+never = used plus number 24
+
+field : (block offset : ℕ) → Word
+field block offset = at block plus number offset
+
+put : (to value : Word) → Statement
+put to value = Statement.run (store Bits64 to value)
+
+wake_block : (block unused : ℕ) → Statement
+wake_block block unused =
+    Statement.share Atomic.store Bits32 [ number 1, field block block_state ] (below unused)
+    ⨟ Statement.wake false (field block block_state) (below unused)
+
+-- What a thread runs. Its argument is its block. A pointer to a function is just past the function's number.
+thread_function : (own : ℕ) → Function
+thread_function own =
+    let block : ℕ = 8 in
+    let unused : ℕ = 16 in
+    let state : ℕ = 24 in
+    function 1 32 (
+      Statement.loop (
+        Statement.call (caller_number 1) [ load Bits64 (field block block_argument),
+            load Bits64 (load Bits64 (field block block_function) minus number 8) ]
+          (below unused)
+        ⨟ Statement.run (Words.fill_bytes (field block block_size) (number 0) (number own))
+        ⨟ Statement.share Atomic.store Bits32 [ number 0, field block block_state ] (below unused)
+        ⨟ Statement.call lock_number [] (below unused)
+        ⨟ put (field block block_next) (load Bits64 idle)
+        ⨟ put idle (at block)
+        ⨟ Statement.call unlock_number [] (below unused)
+        ⨟ Statement.loop (
+            Statement.share Atomic.load Bits32 [ field block block_state ] (below state)
+            ⨟ when (at state) (Statement.exit 0)
+            ⨟ Statement.wait (field block block_state) (number 0) (number 0) (below unused))))
+
+-- What Rust gives a thread that doesn't ask, and what each gets besides
+default_stack : ℕ
+default_stack = 2 ^ 21
+
+spare_stack : ℕ
+spare_stack = 2 ^ 16
+
+-- Gives a thread that has nothing to do this function, or starts one. macOS may write into 512 bytes of the
+-- frame meanwhile.
+start_function : (own : ℕ) → Function
+start_function own =
+    let size : ℕ = 32 in
+    let link : ℕ = 40 in  -- where the address of the block is
+    let block : ℕ = 48 in
+    let base : ℕ = 56 in
+    let started : ℕ = 64 in
+    let whole : Word = at size plus in_pages (number (block_size + own)) in
+    let give_job : Statement =
+      put (field block block_function) (at 8) ⨟ put (field block block_argument) (at 16) in
+    function 3 576 (
+      when (binary is_below (number pages_size) (at 24)) (give 0)
+      ⨟ set size (in_pages (choose (at 24) (at 24) (number default_stack) plus number spare_stack))
+      ⨟ Statement.call lock_number [] (below started)
+      ⨟ set link idle
+      ⨟ Statement.loop (
+          set block (load Bits64 (at link))
+          ⨟ when (binary is_equal (at block) (number 0)) (Statement.exit 0)
+          ⨟ when
+              (binary is_equal (binary is_below (load Bits64 (field block block_stack)) (at size))
+                (number 0))
+              (put (at link) (load Bits64 (field block block_next)) ⨟ Statement.exit 0)
+          ⨟ set link (field block block_next))
+      ⨟ Statement.call unlock_number [] (below started)
+      ⨟ when (at block) (give_job ⨟ wake_block block started ⨟ give 1)
+      ⨟ Statement.call (routine_number map_pages) [ whole ] (below base)
+      ⨟ when (binary is_equal (at base) (number 0)) (give 0)
+      ⨟ set block (at base plus at size)
+      ⨟ give_job
+      ⨟ put (field block block_stack) (at size)
+      ⨟ Statement.start thread_number [ at block, at base, at block, at block, below 576 ]
+          (below started)
+      ⨟ when (at started) (give 1)
+      ⨟ Statement.call (routine_number unmap_pages) [ at base, whole ] (below started)
+      ⨟ give 0)
+
+-- Any wait may end early, as Linux's may. macOS takes a limit in microseconds, less than 2^32 of them.
+wait_function : Function
+wait_function = function 4 48 (
+    set 40 (number 0)
+    ⨟ when (at 24) (
+        when (binary is_equal (at 32) (number 0)) (give 0)
+        ⨟ set 40 (binary Words.divide (at 32) (number 1000) plus number 1)
+        ⨟ when (binary is_below (number (2 ^ 32 - 1)) (at 40)) (set 40 (number (2 ^ 32 - 1))))
+    ⨟ Statement.wait (at 8) (Words.unary (Words.zero_extend Bits32) (at 16)) (at 40) (below 48)
+    ⨟ give 0)
+
+wake_function : Function
+wake_function = function 2 32 (
+    set 24 (Words.unary (Words.zero_extend Bits32) (at 16))
+    ⨟ when (binary is_equal (at 24) (number 0)) (give 0)
+    ⨟ Statement.branch (binary is_equal (at 24) (number 1)) (Statement.wake false (at 8) (below 32))
+        (Statement.wake true (at 8) (below 32))
+    ⨟ give 0)
 
 -- ---- The start
 
@@ -238,26 +404,50 @@ inputs_function =
       ⨟ give_place 5 pointers
       ⨟ give 0)
 
--- Runs `first`, and then `main`. A result that is no word is a byte at an address. `inputs` is the static for
--- what the program is started with, if it uses that.
-start : (main : ℕ) (gives_word : Bool) (first : Statement) (inputs : Option ℕ) → Function
-start main gives_word first inputs = function 3 64 (
-    first
-    ⨟ elim inputs [
-      | some index ↦
-          Statement.call inputs_number [ at 16, at 24, address_of (static_item index) ] (below 32)
-      | none ↦ nothing
-    ]
-    ⨟ set 64 (number 0)
-    ⨟ cond gives_word (Statement.call main [] (below 32) ⨟ Statement.return (at 32))
-        (Statement.call main [ below 64 ] (below 32) ⨟ Statement.return (load Bits8 (below 64))))
+-- What the thread of `main` runs. A result that is no word is a byte at an address.
+main_function : (main : ℕ) (gives_word : Bool) → Function
+main_function main gives_word = function 1 32 (
+    set 24 (number 0)
+    ⨟ cond gives_word (Statement.call main [] (below 16) ⨟ Statement.quit (at 16))
+        (Statement.call main [ below 24 ] (below 16) ⨟ Statement.quit (load Bits8 (below 24))))
 
--- In the order of their numbers
-pub runtime : (main : ℕ) (gives_word : Bool) (first : Statement) (inputs : Option ℕ) → List Function
-runtime main gives_word first inputs = [ start main gives_word first inputs, trap, map_function,
-    unmap_function, remap_function, write_function, divide_function, remainder_function,
+-- As much as macOS gives the first thread
+main_stack : ℕ
+main_stack = 2 ^ 23
+
+-- Runs `first`, and then `main`, which ends the program. The backend is only sure of 64 KiB of stack in the first
+-- thread, so that starts another one for `main` and waits. The other also has 0 as the thread's pointer.
+-- `inputs` is the static for what the program is started with, if it uses that.
+start : (first : Statement) (inputs : Option ℕ) → Function
+start first inputs =
+    let base : ℕ = 40 in
+    let started : ℕ = 48 in
+    function 3 560 (
+      first
+      ⨟ elim inputs [
+        | some index ↦
+            Statement.call inputs_number [ at 16, at 24, address_of (static_item index) ] (below 32)
+        | none ↦ nothing
+      ]
+      ⨟ Statement.call (routine_number map_pages) [ number main_stack ] (below base)
+      ⨟ when (at base) (
+          Statement.start main_number
+            [ number 0, at base, at base plus number main_stack, number 0, below 560 ]
+            (below started)
+          ⨟ when (at started)
+              (Statement.loop (Statement.wait never (number 0) (number 0) (below started))))
+      ⨟ Statement.call main_number [ number 0 ] (below 32)
+      ⨟ give 0)
+
+-- In the order of their numbers. `own` is how much data each thread has of its own.
+pub runtime :
+    (main : ℕ) (gives_word : Bool) (first : Statement) (inputs : Option ℕ) (own : ℕ) → List Function
+runtime main gives_word first inputs own = [ start first inputs, trap, alone 1 map_number,
+    alone 2 unmap_number, alone 3 remap_number, write_function, divide_function, remainder_function,
     from_long_function binary32, from_long_function binary64, to_long_function, answer_function,
     look_function, status_function, inputs_function, read_function, read_at_function,
     write_at_function, open_function, close_function, seek_function, status_of_function,
     status_at_function, long_status_function, rename_function, remove_function,
-    function 1 16 (Statement.quit (at 8)) ]
+    function 1 16 (Statement.quit (at 8)), start_function own, wait_function, wake_function,
+    lock_function, unlock_function, thread_function own, map_function, unmap_function,
+    remap_function, main_function main gives_word ]

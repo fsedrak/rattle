@@ -89,18 +89,22 @@ Other system calls aren't covered. For those, [`../apple`](../apple/README.md) g
 
 - **Calls through a pointer.** A pointer to a function is its number. A function for each count of arguments finds the number in a search tree of direct calls. A number that isn't there traps.
 - **Results of more than one word.** The caller passes the address for the result as one more argument.
-- **Pages.** The program has 512 MiB of its own memory for them, which macOS gives it as it is used. Only the last pages taken can be given back.
+- **Pages.** The program has 512 MiB of its own memory for them, which macOS gives it as it is used. Only the last pages taken can be given back. One thread at a time takes or returns pages, under a lock.
 - **Divisions of 128 bits.** A function subtracts and shifts.
 - **Floating point that the processor has no instruction for.** Functions work on the bits, for the remainder of a division, and to go to and from integers of 128 bits.
-- **Atomic operations** are still plain loads and stores and not `share`, as this doesn't start threads yet.
+- **Atomic operations** are `share`, in the one order that all threads see, whatever order the source asks for. So a fence is nothing.
+- **Threads.** A thread's stack comes from the pages, 2 MiB if the program doesn't say, so there is room for about 240 at once. When its function returns, the thread waits to be given another one, as only then can its stack be used again. If there is no room, or macOS refuses, the library gets an error.
+- **Thread-local variables** are in a block of zeros that each thread has, at the end of its stack. The block is cleared before the thread gets another function.
+- **Waiting.** A wait with a limit is rounded up to microseconds, and ends after 71 minutes at the latest. The library then waits again. Waking some but not all of several waiting threads wakes all.
 - **Pointers in data.** The start of the program stores them.
 - **Files.** The library asks what x86-64 Linux would answer, so [`Files.antt`](front/src/Files.antt) translates flags, folders, what is known of a file, and errors, as [`runtime.c`](../apple/runtime/runtime.c) does in C.
 - **Arguments and variables.** The start of the program copies them to where the library looks for them.
-- **Panics** end the program with SIGTRAP, as does a stack of more than 64 KiB.
+- **`main`** runs in a thread of its own with 8 MiB of stack, as the proof is only sure of 64 KiB in the first thread. That one waits until the program ends.
+- **Panics** end the program with SIGTRAP, as does a stack that is full.
 
-A program that reaches something left out also ends with SIGTRAP: vectors of floating-point numbers, starting or waiting for a thread, and listing a folder. `compile.py` lists the functions that have such a statement, by number. A write to a pipe that nobody reads ends the program with SIGPIPE, where on Linux it is an error.
+A program that reaches something left out also ends with SIGTRAP: vectors of floating-point numbers, and listing a folder. `compile.py` lists the functions that have such a statement, by number. A write to a pipe that nobody reads ends the program with SIGPIPE, where on Linux it is an error.
 
-Of the 132 programs that `test/rattle.py` tries, 128 pass. 1 stops with SIGTRAP at something left out, which is threads. 3 go on after an overflow where they should panic, which is a [known fault](../apple/README.md) of the reference.
+`test/rattle.py` tries the test programs of Rattle and its library, 14 of them with threads or atomic operations. 3 programs go on after an overflow where they should panic, which is a [known fault](../apple/README.md) of the reference.
 
 ## How the code uses registers
 

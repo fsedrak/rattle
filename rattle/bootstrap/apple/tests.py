@@ -25,6 +25,8 @@ REFUSED = {
     "grocery_receipt": "a name isn't found",
     "sequences": "a function returns an `impl Iterator`",
     "todo": "no rule of a macro matches",
+    "detaching": "it doesn't know `nanosleep`",
+    "notices": "a method isn't found, and it doesn't know `nanosleep`",
 }
 
 # What each program is started with. `programs/inputs.rt` prints it.
@@ -48,6 +50,15 @@ def cases():
         # Here a panic ends the program with SIGTRAP.
         panics = "status = PANICKED" in (file.parent.parent / "BUILD.bazel").read_text()
         yield f"first_programs/{name}", file, (file.parent.parent / "expected.txt").read_text(), -signal.SIGTRAP if panics else 0
+    # Bazel runs these for x86-64. `orderings` should not compile.
+    for file in sorted((ROOT / "tests/library/threads").glob("*.rt")):
+        name, output = file.stem, file.with_suffix(".stdout")
+        if name == "orderings" or name in REFUSED:
+            continue
+        if "fn main() -> u8" in file.read_text():
+            yield f"threads/{name}", file, "returns 0", None
+        else:
+            yield f"threads/{name}", file, output.read_text() if output.exists() else "", 0
 
 
 def write_sources(found):
@@ -104,7 +115,7 @@ def main():
     for name in wrapped:
         print(f"also wrong: {name}, which goes on after an overflow, a known fault of the reference")
     for name, reason in REFUSED.items():
-        print(f"not tried: first_programs/{name}, since {reason}")
+        print(f"not tried: {name}, since {reason}")
     return failures > 0
 
 

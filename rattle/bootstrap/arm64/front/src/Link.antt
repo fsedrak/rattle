@@ -12,9 +12,10 @@ from RattleArm64.Functions use Function, Statement
 from RattleArm64.Program use Program, page
 from RattleArm64Front.Draft use
     Draft, Drafted, block, branch, call, call_pointer, call_routine, caller_number, compute, exit,
-    loop, return, routine_number, run, then, trap
+    loop, return, routine_number, run, share, then, trap
 from RattleArm64Front.Lower use anywhere, drafted
-from RattleArm64Front.Runtime use caller, first_index, pages_size, runtime, trapped
+from RattleArm64Front.Runtime use
+    block_index, block_size, caller, first_index, pages_size, runtime, trapped, words_size
 from RattleLanguage.Options use bind, only_if, repeat, traverse, ◌>>=◌
 from RattleLanguage.Value use Callee
 from RattleMini.Chunks use Chunk, Datum, bytes_in, literal, pointer, size_of, total, zeros
@@ -79,6 +80,15 @@ pub record Hints : Type 0 where
   pub most_arguments : ℕ  -- of a call through a pointer
   pub numbers : Entries  -- of each function, and of each piece of data, in these lists
 
+-- Where each thread has its own data, by how far it is from what the thread's pointer points to. Before it are
+-- a few words of `Runtime.antt`. Also gives where the last of it ends.
+locals_from : (from : ℕ) → List Item → List Datum → List (ℕ × ℕ) × ℕ
+locals_from from (local_item id ∷ rest) (it ∷ others) =
+    let here = round_up from (max 1 it.align) in
+    let later = locals_from (here + total it.chunks) rest others in ((id, here) ∷ later.0, later.1)
+locals_from from (_ ∷ rest) (_ ∷ others) = locals_from from rest others
+locals_from from _ _ = ([], from)
+
 mod _ (numbers : Entries) where
   number_of : Item → Option ℕ
   number_of item =
@@ -94,58 +104,72 @@ mod _ (numbers : Entries) where
   data_index : Item → ℕ
   data_index item = elim (number_of item) [ some n ↦ first_index + n | none ↦ nowhere ]
 
+  local_offset : List (ℕ × ℕ) → (id : ℕ) → ℕ
+  local_offset [] id = nowhere
+  local_offset ((known, offset) ∷ rest) id = elim (eqb known id) [
+    | true ↦ offset
+    | false ↦ local_offset rest id
+  ]
+
   function_number : Item → ℕ
   function_number item = elim (number_of item) [ some n ↦ n | none ↦ nowhere ]
 
-  placed : Word → Word
-  placed (address_of item) = address_of (static_item (data_index item))
-  placed (load w a) = load w (placed a)
-  placed (RattleMini.Words.unary op a) = RattleMini.Words.unary op (placed a)
-  placed (binary op a b) = binary op (placed a) (placed b)
-  placed (RattleMini.Words.choose test a b) =
-      RattleMini.Words.choose (placed test) (placed a) (placed b)
-  placed (RattleMini.Words.compare_bytes a b count) =
-      RattleMini.Words.compare_bytes (placed a) (placed b) (placed count)
-  placed it = it
+  mod _ (locals : List (ℕ × ℕ)) where
+    -- A thread's own data is at the thread's pointer, which is 0 in the first thread.
+    placed : Word → Word
+    placed RattleMini.Words.thread_pointer =
+        RattleMini.Words.choose RattleMini.Words.thread_pointer RattleMini.Words.thread_pointer
+          (address_of (static_item block_index))
+    placed (address_of (local_item id)) = number (local_offset locals id)
+    placed (address_of item) = address_of (static_item (data_index item))
+    placed (load w a) = load w (placed a)
+    placed (RattleMini.Words.unary op a) = RattleMini.Words.unary op (placed a)
+    placed (binary op a b) = binary op (placed a) (placed b)
+    placed (RattleMini.Words.choose test a b) =
+        RattleMini.Words.choose (placed test) (placed a) (placed b)
+    placed (RattleMini.Words.compare_bytes a b count) =
+        RattleMini.Words.compare_bytes (placed a) (placed b) (placed count)
+    placed it = it
 
-  placed_command : Command → Command
-  placed_command (RattleMini.Words.then a b) =
-      RattleMini.Words.then (placed_command a) (placed_command b)
-  placed_command (RattleMini.Words.branch test a b) =
-      RattleMini.Words.branch (placed test) (placed_command a) (placed_command b)
-  placed_command (store w to a) = store w (placed to) (placed a)
-  placed_command (RattleMini.Words.store_long to a b) =
-      RattleMini.Words.store_long (placed to) (placed a) (placed b)
-  placed_command (RattleMini.Words.copy size to from) =
-      RattleMini.Words.copy size (placed to) (placed from)
-  placed_command (RattleMini.Words.move_bytes to from count) =
-      RattleMini.Words.move_bytes (placed to) (placed from) (placed count)
-  placed_command (RattleMini.Words.fill_bytes to byte count) =
-      RattleMini.Words.fill_bytes (placed to) (placed byte) (placed count)
-  placed_command (RattleMini.Words.spread to size count) =
-      RattleMini.Words.spread (placed to) size count
-  placed_command RattleMini.Words.skip = RattleMini.Words.skip
+    placed_command : Command → Command
+    placed_command (RattleMini.Words.then a b) =
+        RattleMini.Words.then (placed_command a) (placed_command b)
+    placed_command (RattleMini.Words.branch test a b) =
+        RattleMini.Words.branch (placed test) (placed_command a) (placed_command b)
+    placed_command (store w to a) = store w (placed to) (placed a)
+    placed_command (RattleMini.Words.store_long to a b) =
+        RattleMini.Words.store_long (placed to) (placed a) (placed b)
+    placed_command (RattleMini.Words.copy size to from) =
+        RattleMini.Words.copy size (placed to) (placed from)
+    placed_command (RattleMini.Words.move_bytes to from count) =
+        RattleMini.Words.move_bytes (placed to) (placed from) (placed count)
+    placed_command (RattleMini.Words.fill_bytes to byte count) =
+        RattleMini.Words.fill_bytes (placed to) (placed byte) (placed count)
+    placed_command (RattleMini.Words.spread to size count) =
+        RattleMini.Words.spread (placed to) size count
+    placed_command RattleMini.Words.skip = RattleMini.Words.skip
 
-  statement : Draft → Statement
-  statement (run it) = Statement.run (placed_command it)
-  statement (then a b) = Statement.then (statement a) (statement b)
-  statement (branch test a b) = Statement.branch (placed test) (statement a) (statement b)
-  statement (block a) = Statement.block (statement a)
-  statement (loop a) = Statement.loop (statement a)
-  statement (exit depth) = Statement.exit depth
-  statement (return a) = Statement.return (placed a)
-  statement (call it arguments to) =
-      Statement.call (function_number (function_item it)) (map placed arguments) (placed to)
-  statement (call_pointer function arguments to) =
-      Statement.call (caller_number (length arguments)) (map placed (arguments ++ [ function ]))
-        (placed to)
-  statement (call_routine routine arguments to) =
-      Statement.call (routine_number routine) (map placed arguments) (placed to)
-  statement (compute op arguments to) = Statement.compute op (map placed arguments) (placed to)
-  statement (trap _) = trapped
+    statement : Draft → Statement
+    statement (run it) = Statement.run (placed_command it)
+    statement (then a b) = Statement.then (statement a) (statement b)
+    statement (branch test a b) = Statement.branch (placed test) (statement a) (statement b)
+    statement (block a) = Statement.block (statement a)
+    statement (loop a) = Statement.loop (statement a)
+    statement (exit depth) = Statement.exit depth
+    statement (return a) = Statement.return (placed a)
+    statement (call it arguments to) =
+        Statement.call (function_number (function_item it)) (map placed arguments) (placed to)
+    statement (call_pointer function arguments to) =
+        Statement.call (caller_number (length arguments)) (map placed (arguments ++ [ function ]))
+          (placed to)
+    statement (call_routine routine arguments to) =
+        Statement.call (routine_number routine) (map placed arguments) (placed to)
+    statement (compute op arguments to) = Statement.compute op (map placed arguments) (placed to)
+    statement (share op w arguments to) = Statement.share op w (map placed arguments) (placed to)
+    statement (trap _) = trapped
 
-  pub function : Drafted → Function
-  function it = record { parameters = it.parameters; size = it.size; body = statement it.body }
+    pub function : Drafted → Function
+    function it = record { parameters = it.parameters; size = it.size; body = statement it.body }
 
   -- ---- Data
 
@@ -239,10 +263,13 @@ linked source hints = do
   let first = caller_number (suc hints.most_arguments)
   let known = ordered (reached numbers hints.filled)
   let contents = map (λ it. record it { chunks = map (linked_chunk numbers) it.chunks }) filled
-  -- The first two statics are the routines'. The pages are last.
-  let of_data = places_from numbers 16 contents
+  -- The first three statics are the routines': some words, the pages, and what the first thread has as its own.
+  -- The last two of these are at the end.
+  let locals = locals_from block_size hints.empty empty
+  let of_data = places_from numbers words_size contents
   let of_empty = places_from numbers of_data.1 empty
-  let pages = round_up of_empty.1 page
+  let block = round_up of_empty.1 page
+  let pages = round_up (block + locals.1) page
   _ ←
       only_if
         (are_numbered numbers first hints.functions
@@ -252,10 +279,10 @@ linked source hints = do
     functions =
         runtime (function_number numbers hints.main) main.gives_word
           (all_pointers numbers first_index contents)
-          (bind (number_of numbers inputs_item) λ n. some (first_index + n))
+          (bind (number_of numbers inputs_item) λ n. some (first_index + n)) (locals.1 - block_size)
         ++ (callers (suc hints.most_arguments) 0 first functions known
-            ++ map (function numbers) functions);
-    initial = map (λ n. n # 8) (repeat 16 0 ++ bytes_from numbers 16 contents);
+            ++ map (function numbers locals.0) functions);
+    initial = map (λ n. n # 8) (repeat words_size 0 ++ bytes_from numbers words_size contents);
     size = pages + pages_size;
-    statics = 0 ∷ (pages ∷ (of_data.0 ++ of_empty.0));
+    statics = 0 ∷ (pages ∷ (block ∷ (of_data.0 ++ of_empty.0)));
   })
